@@ -13,6 +13,9 @@ use std::env::var;
 #[derive(Clone)]
 pub(super) struct Model {
     turn: Turn,
+    // Signed and encrypted provider state is valid only for this model's
+    // live tool round. Keep it out of transcript, disk, and frontend events.
+    replay: Arc<Mutex<BTreeMap<String, Replay>>>,
     provider: String,
     name: String,
 }
@@ -59,6 +62,7 @@ impl Model {
         let (provider, name) = target.split_once(':').unwrap_or(("openai", target));
         ensure!(!name.is_empty(), "Specify provider:model");
         Ok(Self {
+            replay: Default::default(),
             provider: provider.into(),
             name: name.into(),
             turn,
@@ -160,6 +164,7 @@ impl Model {
             &cache,
             &app.session,
             app.settings.effort.get(&app.model),
+            &self.replay.lock().unwrap(),
         )?;
         let mut req = req.header("Accept", "text/event-stream");
         if info["use_responses_lite"] == true {
@@ -196,6 +201,12 @@ impl Model {
         ensure!(response.finished, "Stream interrupted before completion");
         self.turn
             .emit(Event::Usage(response.input, response.output));
+        if let Some(call) = response.calls.values().next() {
+            self.replay
+                .lock()
+                .unwrap()
+                .insert(call.key.clone(), std::mem::take(&mut response.replay));
+        }
         response.finish()
     }
 }
@@ -207,6 +218,7 @@ fn encode(
     cache: &V,
     session: &str,
     effort: Option<&String>,
+    replay: &BTreeMap<String, Replay>,
 ) -> Result<V> {
     let mut system = r.preamble.unwrap_or_default();
     let mut messages = vec![];
@@ -266,6 +278,17 @@ fn encode(
                 "user"
             }
             Message::Assistant { content, .. } => {
+                let round = content.iter().find_map(|part| match part {
+                    AssistantContent::ToolCall(call) => replay.get(&call.id),
+                    _ => None,
+                });
+                if let Some(state) = round {
+                    match w {
+                        Responses => messages.extend_from_slice(&state.blocks),
+                        Claude | Google => blocks.extend_from_slice(&state.blocks),
+                        Chat => {}
+                    }
+                }
                 for part in content.iter() {
                     match part {
                         AssistantContent::Text(t) => match w {
@@ -299,6 +322,11 @@ fn encode(
                     let mut item = json!({"role":"assistant","content":text});
                     if !calls.is_empty() {
                         item["tool_calls"] = json!(calls)
+                    }
+                    if let Some(state) = round {
+                        for (key, value) in &state.fields {
+                            item[key] = json!(value);
+                        }
                     }
                     messages.push(item);
                 }
@@ -345,7 +373,13 @@ fn encode(
     };
     if !tools.is_empty() {
         if w == Google {
-            b["request"]["tools"] = json!([{"functionDeclarations":tools}])
+            b["request"]["tools"] = json!([{"functionDeclarations":tools}]);
+            let mode = if name.starts_with("claude") {
+                "VALIDATED"
+            } else {
+                "AUTO"
+            };
+            b["request"]["toolConfig"]["functionCallingConfig"] = json!({"mode":mode});
         } else {
             b["tools"] = json!(tools)
         }
@@ -377,7 +411,13 @@ struct Call {
     sig: Option<String>,
 }
 #[derive(Default)]
+struct Replay {
+    fields: BTreeMap<String, String>,
+    blocks: Vec<V>,
+}
+#[derive(Default)]
 struct Decoder {
+    replay: Replay,
     text: String,
     calls: BTreeMap<u64, Call>,
     input: u64,
@@ -400,6 +440,15 @@ impl Decoder {
             Chat => {
                 let choice = &v["choices"][0];
                 let d = &choice["delta"];
+                for field in ["reasoning_text", "reasoning_opaque", "reasoning_content"] {
+                    if let Some(part) = d[field].as_str() {
+                        self.replay
+                            .fields
+                            .entry(field.into())
+                            .or_default()
+                            .push_str(part);
+                    }
+                }
                 delta += d["content"].as_str().unwrap_or("");
                 if let Some(arr) = d["tool_calls"].as_array() {
                     for t in arr {
@@ -427,6 +476,12 @@ impl Decoder {
                 if kind == "response.output_text.delta" {
                     delta += v["delta"].as_str().unwrap_or("")
                 }
+                if kind == "response.output_item.done"
+                    && v["item"]["type"] == "reasoning"
+                    && v["item"]["encrypted_content"].is_string()
+                {
+                    self.replay.blocks.push(v["item"].clone());
+                }
                 if kind == "response.output_item.done" && v["item"]["type"] == "function_call" {
                     let t = &v["item"];
                     self.calls.insert(
@@ -446,6 +501,14 @@ impl Decoder {
             }
             Claude => {
                 match kind {
+                    "content_block_start"
+                        if matches!(
+                            v["content_block"]["type"].as_str(),
+                            Some("thinking" | "redacted_thinking")
+                        ) =>
+                    {
+                        self.replay.blocks.push(v["content_block"].clone());
+                    }
                     "content_block_start" if v["content_block"]["type"] == "tool_use" => {
                         let t = &v["content_block"];
                         self.calls.insert(
@@ -459,6 +522,16 @@ impl Decoder {
                     }
                     "content_block_delta" => {
                         let d = &v["delta"];
+                        if let Some(block) = self.replay.blocks.last_mut() {
+                            for k in ["thinking", "signature"] {
+                                if let Some(chunk) = d[k].as_str() {
+                                    let mut value =
+                                        block[k].take().as_str().unwrap_or("").to_owned();
+                                    value.push_str(chunk);
+                                    block[k] = V::String(value);
+                                }
+                            }
+                        }
                         delta += d["text"].as_str().unwrap_or("");
                         if let Some(args) = d["partial_json"].as_str() {
                             self.calls.entry(index).or_default().args += args
@@ -483,6 +556,7 @@ impl Decoder {
                 if let Some(parts) = c["content"]["parts"].as_array() {
                     for part in parts {
                         if part["thought"] == true {
+                            self.replay.blocks.push(part.clone());
                             continue;
                         }
                         delta += part["text"].as_str().unwrap_or("");
@@ -608,6 +682,19 @@ mod tests {
                 assert_eq!(call.signature.as_deref(), Some("sig"))
             }
         }
+    }
+    #[test]
+    fn signed_blocks_stay_off_the_text_channel() {
+        let mut d = Decoder::default();
+        for frame in [
+            json!({"type":"content_block_start","content_block":{"type":"thinking","thinking":""}}),
+            json!({"type":"content_block_delta","delta":{"thinking":"fixture"}}),
+            json!({"type":"content_block_delta","delta":{"signature":"marker"}}),
+        ] {
+            assert_eq!(d.feed(Claude, &frame).unwrap(), "");
+        }
+        assert_eq!(d.replay.blocks[0]["signature"], "marker");
+        assert!(d.text.is_empty());
     }
     #[test]
     fn incomplete_streams_fail() {
