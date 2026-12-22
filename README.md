@@ -146,4 +146,8 @@ Ultron includes the tools listed in Clanker’s tool guide and its slash command
 
 Run `./scripts/check.sh` for formatting, Clippy with warnings denied, tests and the release build. The end-to-end test uses a local streaming server. It exercises real Rig tool calls, persistence and undo without account credentials. CI builds Linux, macOS and Windows artifacts. Pushing a version tag such as `v0.1.0` also packages the binaries and checksums into a GitHub release. `ultron --check-update` uses the authenticated GitHub CLI to display the latest release.
 
-Clanker's MIT notice is retained in [LICENSE](LICENSE). The supplied face artwork is included for this private project.
+## License
+
+Ultron’s original code and documentation use the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE), based on the [upstream template](https://github.com/the-shop/mitnc). The identifier is `LicenseRef-MITNC-1.0`.
+
+Clanker material retains its [original MIT notice](LICENSE-CLANKER). Third-party dependencies and the supplied face artwork remain subject to their respective rights.
