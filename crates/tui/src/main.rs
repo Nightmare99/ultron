@@ -219,6 +219,9 @@ async fn main() -> Result<()> {
                     let _ = send.send(answer);
                 }
             }
+            Event::CacheUsage { read, written } => {
+                eprintln!("    Cache · {read} read · {written} written")
+            }
             Event::FileChange(change) => eprintln!("    {}", change.summary()),
             Event::Tool(name, args) => eprintln!("  › {name} {args}"),
             Event::Result(name, out) => {

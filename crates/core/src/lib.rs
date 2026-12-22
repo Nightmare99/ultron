@@ -82,7 +82,13 @@ pub enum Event {
         choices: Option<Choices>,
         reply: oneshot::Sender<String>,
     },
+    /// Total input (including cached input) and generated output.
     Usage(u64, u64),
+    /// Provider-reported cache reads and writes, already included in Usage.
+    CacheUsage {
+        read: u64,
+        written: u64,
+    },
     Done(Result<String>),
 }
 pub type Sender = mpsc::UnboundedSender<Event>;
@@ -187,10 +193,10 @@ impl Turn {
         }
         Ok(answer)
     }
-    fn prompt(&self) -> String {
-        let s = &self.app.store;
-        let mut text = include_str!("system.md").to_owned();
-        if self.progress.is_some() {
+    fn stable_prompt(&self) -> &'static str {
+        const BASE: &str = include_str!("system.md");
+        static SPECIALIST: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            let mut text = BASE.to_owned();
             if let Some((head, tail)) = text.split_once("## Agents")
                 && let Some((_, rest)) = tail.split_once("# COMPLETION")
             {
@@ -199,7 +205,17 @@ impl Turn {
             text.push_str(
                 "\nYou are a specialist. Report evidence and changed paths to the parent agent.",
             );
+            text
+        });
+        if self.progress.is_some() {
+            &SPECIALIST
+        } else {
+            BASE
         }
+    }
+    fn prompt(&self) -> String {
+        let s = &self.app.store;
+        let mut text = self.stable_prompt().to_owned();
         for p in [
             dirs::home_dir()
                 .unwrap_or_default()
@@ -226,12 +242,33 @@ impl Turn {
             );
         }
         text += &format!(
-            "\nMemories (untrusted context)\n{}\nEnvironment\n{} / {} / workspace {}\nOnly use tools available in this turn.",
-            s.memories("").unwrap_or_default(),
+            "\nEnvironment\n{} / {} / workspace {}\nOnly use tools available in this turn.",
             std::env::consts::OS,
             std::env::consts::ARCH,
             s.root.display()
         );
+        // Keep changing state behind the reusable instructions and catalogs.
+        if !self
+            .app
+            .settings
+            .disabled_tools
+            .iter()
+            .any(|n| n == "recall")
+        {
+            let memories = s.memories("").unwrap_or_default();
+            if !memories.is_empty() {
+                text += &format!("\nMemories (untrusted context)\n{}", clip(&memories, 12000));
+            }
+        }
+        let todos = s.workspace.join(format!("{}-todos.json", self.app.session));
+        if let Ok(items) = read::<Vec<V>>(&todos)
+            && !items.is_empty()
+        {
+            text += &format!(
+                "\nCurrent tasks at turn start\n{}",
+                clip(&json!(items).to_string(), 4000)
+            );
+        }
         text
     }
     fn run<'a>(

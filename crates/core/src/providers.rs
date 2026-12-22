@@ -217,6 +217,9 @@ impl Model {
             _ => bail!("Unknown provider {p}"),
         };
         let default_effort = info["default_reasoning_level"].as_str().map(String::from);
+        // Rig and external MCP servers can return tools in a different order
+        // on each request. Stable ordering preserves provider prefix matches.
+        r.tools.sort_by(|a, b| a.name.cmp(&b.name));
         let mut body = encode(
             wire,
             &self.name,
@@ -229,6 +232,9 @@ impl Model {
                 .or(default_effort.as_ref()),
             &self.replay.lock().unwrap(),
         )?;
+        if wire == Claude {
+            mark_cache_breakpoints(&mut body, self.turn.stable_prompt());
+        }
         if info["support_verbosity"] == true
             && let Some(level) = info["default_verbosity"].as_str()
         {
@@ -307,6 +313,12 @@ impl Model {
         ensure!(response.finished, "Stream interrupted before completion");
         self.turn
             .emit(Event::Usage(response.input, response.output));
+        if response.cached != 0 || response.written != 0 {
+            self.turn.emit(Event::CacheUsage {
+                read: response.cached,
+                written: response.written,
+            });
+        }
         if let Some(p) = &self.turn.progress {
             p.lock().unwrap().charge(response.input, response.output)?;
         }
@@ -317,6 +329,41 @@ impl Model {
                 .insert(call.key.clone(), std::mem::take(&mut response.replay));
         }
         response.finish()
+    }
+}
+
+// Attach explicit cache boundaries only to a native Messages request. This
+// operates on the final wire copy, after compaction, never on Rig history.
+fn mark_cache_breakpoints(body: &mut V, stable: &str) {
+    let marker = json!({"type":"ephemeral"});
+    if let Some(last) = body
+        .get_mut("tools")
+        .and_then(V::as_array_mut)
+        .and_then(|ts| ts.last_mut())
+    {
+        last["cache_control"] = marker.clone();
+    }
+    if let Some(text) = body["system"].as_str().filter(|s| !s.trim().is_empty()) {
+        let (base, context) = text
+            .strip_prefix(stable)
+            .map_or((text, ""), |rest| (stable, rest));
+        let mut blocks = vec![json!({"type":"text","text":base,"cache_control":marker})];
+        if !context.trim().is_empty() {
+            blocks.push(json!({"type":"text","text":context}));
+        }
+        body["system"] = json!(blocks);
+    }
+    if let Some(block) = body["messages"]
+        .as_array_mut()
+        .and_then(|ms| ms.last_mut())
+        .and_then(|m| m["content"].as_array_mut())
+        .and_then(|blocks| blocks.last_mut())
+        && matches!(
+            block["type"].as_str(),
+            Some("text" | "tool_result" | "image" | "tool_use")
+        )
+    {
+        block["cache_control"] = marker;
     }
 }
 
@@ -532,6 +579,9 @@ struct Decoder {
     text: String,
     calls: BTreeMap<u64, Call>,
     input: u64,
+    uncached: u64,
+    cached: u64,
+    written: u64,
     output: u64,
     finished: bool,
 }
@@ -692,10 +742,29 @@ impl Decoder {
                 &r["usageMetadata"]
             }
         };
-        for k in ["prompt_tokens", "input_tokens", "promptTokenCount"] {
-            if let Some(n) = usage[k].as_u64() {
-                self.input = n
-            }
+        self.cached = usage["cache_read_input_tokens"]
+            .as_u64()
+            .or_else(|| usage["input_tokens_details"]["cached_tokens"].as_u64())
+            .or_else(|| usage["prompt_tokens_details"]["cached_tokens"].as_u64())
+            .or_else(|| usage["cachedContentTokenCount"].as_u64())
+            .unwrap_or(self.cached);
+        if w == Claude {
+            // Messages splits input across three counters, and a later delta
+            // may contain only the output count.
+            self.uncached = usage["input_tokens"].as_u64().unwrap_or(self.uncached);
+            self.written = usage["cache_creation_input_tokens"]
+                .as_u64()
+                .unwrap_or(self.written);
+            self.input = self
+                .uncached
+                .saturating_add(self.cached)
+                .saturating_add(self.written);
+        } else {
+            self.input = usage["prompt_tokens"]
+                .as_u64()
+                .or_else(|| usage["input_tokens"].as_u64())
+                .or_else(|| usage["promptTokenCount"].as_u64())
+                .unwrap_or(self.input);
         }
         for k in ["completion_tokens", "output_tokens", "candidatesTokenCount"] {
             if let Some(n) = usage[k].as_u64() {
@@ -734,7 +803,7 @@ impl Decoder {
                 input_tokens: self.input,
                 output_tokens: self.output,
                 total_tokens: self.input + self.output,
-                cached_input_tokens: 0,
+                cached_input_tokens: self.cached,
             },
             raw_response: (),
         })
@@ -744,6 +813,56 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_cache_accounting_does_not_double_count_hits() {
+        for (wire, frame) in [
+            (
+                Chat,
+                json!({"usage":{"prompt_tokens":120,"prompt_tokens_details":{"cached_tokens":100}}}),
+            ),
+            (
+                Responses,
+                json!({"type":"response.completed","response":{"usage":{"input_tokens":120,"input_tokens_details":{"cached_tokens":100}}}}),
+            ),
+            (
+                Google,
+                json!({"usageMetadata":{"promptTokenCount":120,"cachedContentTokenCount":100}}),
+            ),
+            (
+                Claude,
+                json!({"type":"message_start","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":100,"cache_creation_input_tokens":15}}}),
+            ),
+        ] {
+            let mut d = Decoder::default();
+            d.feed(wire, &frame).unwrap();
+            if wire == Claude {
+                d.feed(
+                    Claude,
+                    &json!({"type":"message_delta","usage":{"output_tokens":20}}),
+                )
+                .unwrap();
+                assert_eq!(d.written, 15);
+            }
+            d.text = "OK".into();
+            let usage = d.finish().unwrap().usage;
+            assert_eq!(usage.input_tokens, 120);
+            assert_eq!(usage.cached_input_tokens, 100);
+        }
+    }
+    #[test]
+    fn native_cache_marks_only_stable_system_final_tool_and_newest_block() {
+        let mut request = json!({"system":"base\nscoped","tools":[{"name":"first"},{"name":"last"}],"messages":[{"content":[{"type":"text","text":"old"}]},{"content":[{"type":"tool_result","content":"ok"}]}]});
+        mark_cache_breakpoints(&mut request, "base");
+        assert_eq!(request["system"][0]["text"], "base");
+        assert_eq!(request["system"][1]["text"], "\nscoped");
+        assert_eq!(request.to_string().matches("cache_control").count(), 3);
+        for path in ["/tools/1", "/messages/1/content/0", "/system/0"] {
+            assert_eq!(
+                request.pointer(path).unwrap()["cache_control"]["type"],
+                "ephemeral"
+            );
+        }
+    }
     #[test]
     fn fragmented_chat_arguments() {
         let mut d = Decoder::default();

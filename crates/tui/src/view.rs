@@ -1032,6 +1032,8 @@ pub fn render(f: &mut Frame, a: &mut App) {
         "YOLO".into()
     } else if a.b.shell_approved() {
         "shell approved".into()
+    } else if a.cache_read > 0 && width as usize > footer.width() + 36 {
+        format!("{} tokens · {} cached", a.tokens, a.cache_read)
     } else if a.tokens > 0 {
         format!("{} tokens", a.tokens)
     } else {

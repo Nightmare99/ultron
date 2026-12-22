@@ -50,6 +50,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("rename", "Name this conversation"),
     ("new", "Start a new conversation"),
     ("logs", "View diagnostic logs"),
+    ("usage", "View token and prompt cache usage"),
     ("mcp", "Test MCP servers and list tools"),
     ("config", "Open settings"),
     ("settings", "Open settings"),
@@ -108,6 +109,9 @@ pub struct App {
     pub expanded: bool,
     pub png: Option<Vec<u8>>,
     pub tokens: u64,
+    pub input_tokens: u64,
+    pub cache_read: u64,
+    pub cache_written: u64,
     pub branch: String,
     pub panel: Option<(String, String)>,
     pub loop_goal: Option<String>,
@@ -173,6 +177,9 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         expanded: false,
         png: None,
         tokens: 0,
+        input_tokens: 0,
+        cache_read: 0,
+        cache_written: 0,
         branch,
         panel: None,
         loop_goal: None,
@@ -468,7 +475,14 @@ impl App {
                 self.streaming = false;
                 self.log.push((format!("› {n}"), args))
             }
-            Event::Usage(i, o) => self.tokens += i + o,
+            Event::Usage(i, o) => {
+                self.tokens += i + o;
+                self.input_tokens += i;
+            }
+            Event::CacheUsage { read, written } => {
+                self.cache_read += read;
+                self.cache_written += written;
+            }
             Event::Compaction(Compaction::Finished { summarized, kept }) => {
                 self.compacting = None;
                 self.note(format!(
@@ -855,7 +869,7 @@ impl App {
                 self.b.reset(None)?;
                 self.updates.clear();
                 self.log.clear();
-                self.tokens = 0;
+                self.tokens = 0;self.input_tokens=0;self.cache_read=0;self.cache_written=0;
                 self.png = None
             }
             "/help" => {
@@ -941,7 +955,7 @@ impl App {
                 self.updates.clear();
                 self.log = session.transcript;
                 self.scroll = 0;
-                self.tokens = 0;
+                self.tokens = 0;self.input_tokens=0;self.cache_read=0;self.cache_written=0;
             }
             "/import" => {
                 if let Some((source, key)) = arg.split_once(' ') {
@@ -993,6 +1007,7 @@ impl App {
                 }))
             }
 
+            "/usage"=>self.panel("Tokens · since opening this conversation",format!("Input   {}\nOutput  {}\nTotal   {}\n\nCache reads    {}\nCache writes   {}\n\nCache counts are included in input when reported by the provider.",self.input_tokens,self.tokens-self.input_tokens,self.tokens,self.cache_read,self.cache_written)),
             "/logs" => self.panel("Logs", self.b.logs()?),
             "/transcript" => self.panel(
                 "Activity",
@@ -1359,6 +1374,7 @@ impl App {
                                 | "/steer"
                                 | "/stop"
                                 | "/logs"
+                                | "/usage"
                                 | "/changes"
                         )
                     ) || text == "/loop off"
