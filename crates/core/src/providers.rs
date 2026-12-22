@@ -68,7 +68,14 @@ impl Model {
             turn,
         })
     }
-    async fn complete(&self, r: CompletionRequest) -> Result<CompletionResponse<()>> {
+    async fn complete(&self, mut r: CompletionRequest) -> Result<CompletionResponse<()>> {
+        if let Some(p) = &self.turn.progress {
+            let mut progress = p.lock().unwrap();
+            progress.check()?;
+            if let Some(instructions) = progress.instructions() {
+                r.chat_history.push(Message::user(instructions));
+            }
+        }
         let app = &self.turn.app;
         let p = self.provider.as_str();
         let options = app.options();
@@ -232,13 +239,16 @@ impl Model {
             }
             let v: V = serde_json::from_str(&data)?;
             let delta = response.feed(wire, &v)?;
-            if !self.turn.child && !delta.is_empty() {
+            if self.turn.progress.is_none() && !delta.is_empty() {
                 self.turn.emit(Event::Text(delta));
             }
         }
         ensure!(response.finished, "Stream interrupted before completion");
         self.turn
             .emit(Event::Usage(response.input, response.output));
+        if let Some(p) = &self.turn.progress {
+            p.lock().unwrap().charge(response.input, response.output)?;
+        }
         if let Some(call) = response.calls.values().next() {
             self.replay
                 .lock()

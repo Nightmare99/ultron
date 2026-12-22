@@ -4426,6 +4426,7 @@ dependencies = [
  "globset",
  "htmd",
  "ignore",
+ "nix 0.29.0",
  "pdf-extract",
  "portable-pty",
  "regex",

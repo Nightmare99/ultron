@@ -4,7 +4,7 @@ use rig::{
     tool::{ToolDyn, ToolError},
     wasm_compat::WasmBoxedFuture,
 };
-use tokio::sync::watch;
+
 pub(super) struct Tool {
     pub def: ToolDefinition,
     pub turn: Turn,
@@ -39,6 +39,7 @@ impl ToolDyn for Tool {
             if visible {
                 t.emit(Event::Tool(self.name(), clip(summary, 160)));
             }
+            let summary = summary.to_string();
             let operation = async {
                 ensure!(!t.tx.is_closed(), "Cancelled");
                 if let Some(remote) = &self.remote {
@@ -60,6 +61,9 @@ impl ToolDyn for Tool {
             if out.starts_with("Error:") {
                 t.app
                     .log("ERROR", &format!("tool {} failed", self.def.name));
+            }
+            if let Some(p) = &t.progress {
+                p.lock().unwrap().record(&self.def.name, &summary, &out);
             }
             if visible {
                 t.emit(Event::Result(self.name(), clip(&out, 4000)));
@@ -115,7 +119,7 @@ const SPECS: &[(&str, &str, &str)] = &[
     (
         "bash_background",
         "Launch background job",
-        "command name? input? pty?",
+        "command name? input? pty? timeout?",
     ),
     ("bash_status", "Check job status", "job_id"),
     ("bash_output", "Read output tail", "job_id"),
@@ -159,21 +163,25 @@ const SPECS: &[(&str, &str, &str)] = &[
     (
         "spawn_subagent",
         "Delegate to a configured agent. isolation may be worktree",
-        "name task background? isolation?",
+        "name task background? isolation? timeout_seconds? max_tokens?",
     ),
-    ("subagent_status", "Inspect run", "id"),
-    ("subagent_wait", "Wait for run", "id"),
+    ("subagent_status", "Inspect one or all tasks", "task_id?"),
+    (
+        "subagent_wait",
+        "Wait up to 60 seconds for progress",
+        "task_id timeout_seconds?",
+    ),
     (
         "subagent_message",
         "Send follow-up instructions",
-        "id message",
+        "task_id message",
     ),
-    ("subagent_stop", "Cancel run", "id"),
+    ("subagent_stop", "Cancel run", "task_id"),
 ];
 pub fn list(t: &Turn) -> Vec<Box<dyn ToolDyn>> {
     let mut tools: Vec<Box<dyn ToolDyn>> = vec![];
     for &(name, description, spec) in SPECS {
-        if (t.child && name.contains("subagent"))
+        if (t.progress.is_some() && (name.contains("subagent") || name.starts_with("bash_")))
             || t.app.settings.disabled_tools.iter().any(|n| n == name)
         {
             continue;
@@ -189,8 +197,9 @@ pub fn list(t: &Turn) -> Vec<Box<dyn ToolDyn>> {
                 "todos" => {
                     json!({"type":"array","items":{"type":"object","properties":{"content":{"type":"string"},"active_form":{"type":"string"},"status":{"type":"string"}},"required":["content","status"]}})
                 }
-                "offset" | "limit" | "max_depth" | "context" | "timeout" | "index"
-                | "max_results" | "fetch_top" | "max_length" | "start_line" | "end_line" => {
+                "timeout_seconds" | "max_tokens" | "offset" | "limit" | "max_depth" | "context"
+                | "timeout" | "index" | "max_results" | "fetch_top" | "max_length"
+                | "start_line" | "end_line" => {
                     json!({"type":"integer"})
                 }
                 "ignore_case" | "auto" | "preview" | "pty" | "background" => {
@@ -211,7 +220,7 @@ pub fn list(t: &Turn) -> Vec<Box<dyn ToolDyn>> {
     }
     tools
 }
-fn arg<'a>(a: &'a V, k: &str) -> Result<&'a str> {
+pub(super) fn arg<'a>(a: &'a V, k: &str) -> Result<&'a str> {
     a[k].as_str().with_context(|| format!("Missing {k}"))
 }
 fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
@@ -422,7 +431,7 @@ async fn dispatch(t: &Turn, n: &str, a: V) -> Result<String> {
         }
         "web_read" | "web_search" => web::run(n, &a).await,
         n if n.starts_with("bash_") || n == "execute_shell" => jobs::execute(t, n, &a).await,
-        n if n.contains("subagent") => delegate(t, n, &a).await,
+        n if n.contains("subagent") => agents::delegate(t, n, &a).await,
         n if n.starts_with("todo_") => {
             let path = s.workspace.join(format!("{}-todos.json", t.app.session));
             let mut list: Vec<V> = read(&path)?;
@@ -468,183 +477,6 @@ async fn dispatch(t: &Turn, n: &str, a: V) -> Result<String> {
         _ => files(t, n, &a),
     }
 }
-pub struct Run {
-    pub title: String,
-    pub state: watch::Receiver<String>,
-    steer: mpsc::UnboundedSender<String>,
-    pub abort: tokio::task::AbortHandle,
-}
-/// Overlay the working tree without staging or committing anything in the parent.
-async fn snapshot(source: &Store, target: &Store) -> Result<()> {
-    for args in [
-        vec![
-            "diff",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            "HEAD",
-            "--",
-            ".",
-        ],
-        vec![
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "-z",
-            "--",
-            ".",
-        ],
-    ] {
-        let result = tokio::process::Command::new("git")
-            .args(args)
-            .current_dir(&source.root)
-            .output()
-            .await?;
-        ensure!(result.status.success(), "Unable to enumerate local changes");
-        for rel in result.stdout.split(|b| *b == 0).filter(|b| !b.is_empty()) {
-            let name = std::str::from_utf8(rel)?;
-            let Ok(src) = source.path(name) else { continue };
-            let dst = target.path(name)?;
-            if src.is_file() {
-                fs::create_dir_all(dst.parent().context("Missing worktree directory")?)?;
-                fs::copy(src, dst)?;
-            } else if !src.exists() && dst.is_file() {
-                fs::remove_file(dst)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
-    let runs = &t.app.shared.runs;
-    let key = if n == "spawn_subagent" {
-        let name = arg(a, "name")?;
-        let entry = t
-            .app
-            .store
-            .catalog("agents")
-            .remove(name)
-            .context("Unknown agent")?;
-        t.emit(Event::Notice(format!("Starting {name}")));
-        let mut child = t.clone();
-        child.child = true;
-        child.cancel = Default::default();
-        child.app.session = id();
-        child.id = id();
-        let key = child.app.session.clone();
-        let mut task = arg(a, "task")?.to_string();
-        let title = format!("{name} · {task}");
-        if let Some(model) = entry.meta["model"].as_str() {
-            child.app.model = model.into()
-        }
-        let allow = entry
-            .meta
-            .get("tools")
-            .map(|v| serde_json::from_value::<Vec<String>>(v.clone()))
-            .transpose()?;
-        if a["isolation"] == "worktree" {
-            let prefix = tokio::process::Command::new("git")
-                .args(["rev-parse", "--show-prefix"])
-                .current_dir(&t.app.store.root)
-                .output()
-                .await?;
-            ensure!(
-                prefix.status.success() && prefix.stdout.iter().all(u8::is_ascii_whitespace),
-                "Worktree isolation needs a Git repository root"
-            );
-            let dir = t.app.store.home.join("trees").join(&key);
-            fs::create_dir_all(dir.parent().unwrap())?;
-            let result = tokio::process::Command::new("git")
-                .current_dir(&t.app.store.root)
-                .args(["worktree", "add", "--detach"])
-                .arg(&dir)
-                .arg("HEAD")
-                .output()
-                .await?;
-            ensure!(result.status.success(), "Git worktree creation failed");
-            child.app.store = Store::new(dir, t.app.store.home.clone())?;
-            snapshot(&t.app.store, &child.app.store).await?;
-        }
-        child.app.shared = Default::default();
-        let (send, state) = watch::channel("running".to_string());
-        let (steer, mut inbox) = mpsc::unbounded_channel();
-        let prompt = format!(
-            "{}\nSpecialist instructions\n{}",
-            child.prompt(),
-            entry.text
-        );
-        let handle = tokio::spawn(async move {
-            let _cancel_on_drop = child.cancel.clone().drop_guard();
-            let mut history = vec![];
-            loop {
-                let result = child
-                    .run(
-                        &mut history,
-                        Message::user(task),
-                        prompt.clone(),
-                        allow.clone(),
-                    )
-                    .await;
-                if let Ok(next) = inbox.try_recv() {
-                    task = next;
-                    continue;
-                }
-                let summary = result.unwrap_or_else(|e| format!("Failed: {e:#}"));
-                let changes = child
-                    .app
-                    .store
-                    .changes(&child.app.session)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|c| c.path.display().to_string())
-                    .collect::<Vec<_>>();
-                child.emit(Event::Notice(format!(
-                    "Agent {} finished",
-                    child.app.session
-                )));
-                let _ = send.send(format!(
-                    "{summary}\nWorkspace {} · changes {changes:?}",
-                    child.app.store.root.display()
-                ));
-                break;
-            }
-        });
-        runs.lock().unwrap().insert(
-            key.clone(),
-            Run {
-                title,
-                state,
-                steer,
-                abort: handle.abort_handle(),
-            },
-        );
-        if a["background"] == true {
-            return Ok(format!("id: {key}"));
-        }
-        key
-    } else {
-        arg(a, "id")?.into()
-    };
-    let mut state = {
-        let map = runs.lock().unwrap();
-        let run = map.get(&key).context("Unknown agent")?;
-        if n == "subagent_stop" {
-            run.abort.abort();
-            return Ok("Stopped".into());
-        }
-        if n == "subagent_message" {
-            run.steer.send(arg(a, "message")?.into())?;
-            return Ok("Queued".into());
-        }
-        run.state.clone()
-    };
-    if n != "subagent_status" && *state.borrow() == "running" {
-        state.changed().await.context("Agent stopped")?;
-    }
-    Ok(state.borrow().clone())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,7 +490,7 @@ mod tests {
                 app: Backend::open(store).unwrap(),
                 tx,
                 id: id(),
-                child: false,
+                progress: None,
                 cancel: Default::default(),
             },
         )

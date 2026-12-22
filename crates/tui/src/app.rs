@@ -33,6 +33,9 @@ const COMMANDS: &[(&str, &str)] = &[
     ("skill", "Load a skill"),
     ("workflow", "Run a saved prompt"),
     ("agents", "Review specialist runs"),
+    ("tasks", "Review specialist runs"),
+    ("stop", "Stop a task by ID"),
+    ("steer", "Send a task ID and follow-up"),
     ("loop", "Repeat a goal until interrupted"),
     ("memories", "Search memories"),
     ("remember", "Save a workspace memory"),
@@ -64,6 +67,7 @@ pub struct App {
     pub started: Instant,
     pub intro: bool,
     pub motion: bool,
+    reduced: bool,
     pub question: Option<(String, bool, Answer)>,
     pub expanded: bool,
     pub png: Option<Vec<u8>>,
@@ -94,7 +98,8 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         .filter(|(r, _)| r == "You")
         .map(|(_, t)| t.clone())
         .collect();
-    let motion = b.settings.motion && !no_motion && std::env::var_os("REDUCE_MOTION").is_none();
+    let reduced = no_motion || std::env::var_os("REDUCE_MOTION").is_some();
+    let motion = b.settings.motion && !reduced;
     Ok(App {
         logo: view::load_logo(&b.settings.logo).ok(),
         cache: Default::default(),
@@ -108,6 +113,7 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         task: None,
         scroll: 0,
         started: Instant::now(),
+        reduced,
         intro: motion,
         motion,
         question: None,
@@ -162,6 +168,22 @@ pub async fn start(b: Backend, no_motion: bool) -> Result<()> {
             if a.started.elapsed() > Duration::from_millis(1450) {
                 a.intro = false
             }
+            if let Some((title, body)) = &mut a.panel
+                && title.starts_with("Tasks  ")
+            {
+                let snapshot = a.b.agents();
+                if !snapshot.is_empty() && snapshot != *body {
+                    *body = snapshot;
+                    dirty = true;
+                }
+            }
+            if a.question
+                .as_ref()
+                .is_some_and(|(_, _, reply)| reply.is_closed())
+            {
+                a.answer(String::new());
+                dirty = true;
+            }
             if dirty || a.intro || a.task.is_some() {
                 terminal.draw(|f| view::render(f, &mut a))?;
                 dirty = false
@@ -200,6 +222,7 @@ pub async fn start(b: Backend, no_motion: bool) -> Result<()> {
         }
         Ok(())
     })();
+    a.b.stop_agents();
     drop(capture);
     ratatui::restore();
     result?;
@@ -462,6 +485,7 @@ impl App {
                 s.configure(&self.b.settings)?;
             }
             "/motion" => {
+                anyhow::ensure!(!self.reduced, "Motion disabled for this session");
                 self.motion = !self.motion;
                 self.b.settings.motion = self.motion;
                 s.configure(&self.b.settings)?;
@@ -501,7 +525,9 @@ impl App {
             "/forget" => self.note(s.memory("forget", json!({"id":arg}))?),
             "/changes" => self.panel("Changes   /undo · /undo turn", s.changes(&self.b.session)?.iter().rev().map(|c| c.diff()).collect()),
             "/undo" => self.note(s.undo(&self.b.session, arg == "turn")?),
-            "/agents" => self.panel("Subagents", self.b.agents()),
+            "/agents"|"/tasks" => self.panel("Tasks  /stop ID · /steer ID text", self.b.agents()),
+            "/stop" => {self.b.stop_agent(arg)?;self.note(format!("Stopped {arg}"))}
+            "/steer"=>{let (key,message)=arg.split_once(' ').context("Usage /steer ID text")?; self.b.steer(key,message)?;self.note(format!("Follow-up queued for {key}"))}
             "/mcp" => self.panel("MCP servers", self.b.settings.mcp.keys().cloned().collect::<Vec<_>>().join("\n")),
             "/config" => self.panel("Settings", format!("{}\nSession {}\nModel {}\nTheme {}\nMax turns {}\nShell approval {}\nRun ultron config to edit.", s.home.display(), self.b.session, self.b.model, self.b.settings.theme, self.b.settings.max_turns, !self.b.yolo)),
             "/logs"=>self.panel("Logs",self.b.logs()?),
@@ -551,7 +577,7 @@ impl App {
                 Action::Close => self.editor = None,
                 Action::Changed => {
                     self.editor = None;
-                    self.motion = self.b.settings.motion;
+                    self.motion = self.b.settings.motion && !self.reduced;
                     self.logo = view::load_logo(&self.b.settings.logo).ok();
                     self.intro = self.motion && self.log.is_empty();
                     self.started = Instant::now();
@@ -688,9 +714,14 @@ impl App {
                     return Ok(());
                 }
                 if self.task.is_some() {
-                    if self.input.trim() == "/loop off" {
-                        self.loop_goal = None;
+                    let text = self.input.trim().to_string();
+                    if matches!(
+                        text.split_whitespace().next(),
+                        Some("/tasks" | "/agents" | "/steer" | "/stop" | "/logs" | "/changes")
+                    ) || text == "/loop off"
+                    {
                         self.set(String::new());
+                        self.command(text)?;
                     }
                     return Ok(());
                 }

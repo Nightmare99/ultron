@@ -15,12 +15,27 @@ pub(super) struct Job {
 impl Drop for Job {
     fn drop(&mut self) {
         if self.status.is_none() {
-            let _ = self.child.kill();
+            self.terminate();
             let _ = self.child.wait();
         }
     }
 }
 impl Job {
+    fn terminate(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self
+            .child
+            .process_id()
+            .filter(|p| *p > 1 && *p <= i32::MAX as u32)
+        {
+            use nix::{
+                sys::signal::{Signal, killpg},
+                unistd::Pid,
+            };
+            let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
+        }
+        let _ = self.child.kill();
+    }
     fn launch(root: &Path, command: &str, pty: bool, label: String) -> Result<Self> {
         let output = Arc::new(Mutex::new(Vec::new()));
         let capture = |mut reader: Box<dyn Read + Send>| {
@@ -78,6 +93,11 @@ impl Job {
             })
         } else {
             let mut cmd = Command::new(shell);
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
             for k in secrets {
                 cmd.env_remove(k);
             }
@@ -149,11 +169,28 @@ fn check_command(command: &str, blocked: &[String]) -> Result<()> {
 
 pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
     let jobs = &turn.app.shared.jobs;
-    let start = std::time::Instant::now();
+
     let limit = Duration::from_secs(a["timeout"].as_u64().unwrap_or(120).min(3600));
     if matches!(name, "execute_shell" | "bash_background") {
         let cmd = a["command"].as_str().context("Missing command")?;
-        check_command(cmd, &turn.app.settings.blocked_commands)?;
+        let mut blocked = turn.app.settings.blocked_commands.clone();
+        for path in [
+            turn.app.store.home.join("blacklist"),
+            turn.app.store.root.join(".ultron/blacklist"),
+            turn.app.store.root.join(".clanker/blacklist"),
+        ] {
+            if path.is_file() {
+                let entries = fs::read_to_string(path)?;
+                blocked.extend(
+                    entries
+                        .lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+                        .map(String::from),
+                );
+            }
+        }
+        check_command(cmd, &blocked)?;
         if !turn.app.yolo {
             turn.ask(
                 format!(
@@ -166,6 +203,7 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
             .await?;
         }
         let pty = a["pty"] == true;
+        let start = std::time::Instant::now();
         let mut job = Job::launch(
             &turn.app.store.root,
             cmd,
@@ -178,6 +216,20 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
         if name == "bash_background" {
             let key = id();
             jobs.lock().unwrap().insert(key.clone(), job);
+            if a["timeout"].is_u64() {
+                let shared = Arc::downgrade(&turn.app.shared);
+                let name = key.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(limit).await;
+                    if let Some(shared) = shared.upgrade()
+                        && let Some(job) = shared.jobs.lock().unwrap().get_mut(&name)
+                        && matches!(job.poll(), Ok(false))
+                        && job.status.is_none()
+                    {
+                        job.terminate()
+                    }
+                });
+            }
             return Ok(format!("job_id: {key}"));
         }
         if !pty {
@@ -196,6 +248,7 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
         turn.ask(format!("Send to {key}?\n{}", a["input"]), true)
             .await?;
     }
+    let start = std::time::Instant::now();
     loop {
         {
             let mut map = jobs.lock().unwrap();
@@ -205,8 +258,8 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
 
                 job.input(data)?;
             }
-            if name == "bash_kill" {
-                job.child.kill()?;
+            if name == "bash_kill" && job.status.is_none() {
+                job.terminate();
             }
             if job.poll()? || name != "bash_wait" || start.elapsed() >= limit {
                 return Ok(job.report());

@@ -1,0 +1,385 @@
+use super::*;
+use std::time::Instant;
+use tokio::sync::watch;
+use tools::arg;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentLimits {
+    pub max_concurrent: usize,
+    pub timeout_seconds: u64,
+    pub max_tokens: u64,
+    pub repeated_failure_limit: usize,
+}
+impl Default for AgentLimits {
+    fn default() -> Self {
+        Self {
+            max_concurrent: 3,
+            timeout_seconds: 900,
+            max_tokens: 200_000,
+            repeated_failure_limit: 3,
+        }
+    }
+}
+impl AgentLimits {
+    fn lower(mut self, a: &V) -> Self {
+        if let Some(n) = a["max_tokens"].as_u64() {
+            self.max_tokens = self.max_tokens.min(n)
+        }
+        if let Some(n) = a["timeout_seconds"].as_u64() {
+            self.timeout_seconds = self.timeout_seconds.min(n)
+        }
+        self
+    }
+}
+#[derive(Default)]
+pub(super) struct Progress {
+    limits: AgentLimits,
+    start: Option<Instant>,
+    elapsed: Option<Duration>,
+    pending: Vec<String>,
+    applied: Vec<String>,
+    history: Vec<String>,
+    tokens: u64,
+    failure: Option<(String, usize)>,
+}
+impl Progress {
+    pub fn instructions(&mut self) -> Option<String> {
+        self.applied.append(&mut self.pending);
+        (!self.applied.is_empty())
+            .then(|| format!("Follow-up instructions\n{}", self.applied.join("\n")))
+    }
+    pub fn charge(&mut self, i: u64, o: u64) -> Result<()> {
+        self.tokens = self.tokens.saturating_add(i).saturating_add(o);
+        self.check()
+    }
+    pub fn check(&self) -> Result<()> {
+        ensure!(self.tokens < self.limits.max_tokens, "budget_exceeded");
+        if let Some((_, count)) = &self.failure {
+            ensure!(
+                *count < self.limits.repeated_failure_limit.max(1),
+                "stalled"
+            )
+        }
+        Ok(())
+    }
+    pub fn record(&mut self, tool: &str, args: &str, out: &str) {
+        let result = out.lines().next().unwrap_or_default();
+        let entry = format!("{tool} {} → {}", clip(args, 180), clip(result, 200));
+        self.failure = if out.starts_with("Error:")
+            || (tool == "execute_shell" && !result.ends_with("exit 0"))
+        {
+            let count = self
+                .failure
+                .as_ref()
+                .filter(|(msg, _)| msg == &entry)
+                .map_or(1, |(_, n)| n + 1);
+            Some((entry.clone(), count))
+        } else {
+            None
+        };
+        self.history.push(entry);
+    }
+}
+pub(super) struct Run {
+    title: String,
+    state: watch::Receiver<String>,
+    progress: Arc<Mutex<Progress>>,
+    abort: tokio::task::AbortHandle,
+}
+impl Run {
+    pub fn stop(&self) {
+        self.abort.abort();
+    }
+    pub fn report(&self, id: &str, full: bool) -> String {
+        let state = self.state.borrow();
+        let p = self.progress.lock().unwrap();
+        let elapsed = p
+            .elapsed
+            .or_else(|| p.start.map(|s| s.elapsed()))
+            .unwrap_or_default()
+            .as_secs();
+        let summary = if state.is_empty() {
+            if self.abort.is_finished() {
+                "cancelled".into()
+            } else if p.start.is_none() {
+                "queued".into()
+            } else {
+                "running".into()
+            }
+        } else if full {
+            state.clone()
+        } else {
+            clip(&state, 5000)
+        };
+        let mut report = format!(
+            "{id}  {}\n{elapsed}/{}s · {}/{} tokens\n{summary}",
+            self.title, p.limits.timeout_seconds, p.tokens, p.limits.max_tokens
+        );
+        for entry in &p.pending {
+            report += &format!("\nQueued · {entry}")
+        }
+        let first = if full {
+            0
+        } else {
+            p.history.len().saturating_sub(12)
+        };
+        for entry in &p.history[first..] {
+            report += &format!("\n{entry}")
+        }
+        report
+    }
+}
+impl Backend {
+    pub fn stop_agent(&self, key: &str) -> Result<()> {
+        let map = self.shared.runs.lock().unwrap();
+        map.get(key).context("Unknown task")?.stop();
+        Ok(())
+    }
+    pub fn steer(&self, key: &str, message: &str) -> Result<()> {
+        let map = self.shared.runs.lock().unwrap();
+        let run = map.get(key).context("Unknown task")?;
+        ensure!(
+            !run.abort.is_finished() && run.state.borrow().is_empty(),
+            "Task already finished"
+        );
+        ensure!(!message.trim().is_empty(), "Missing follow-up");
+        run.progress.lock().unwrap().pending.push(message.into());
+        Ok(())
+    }
+}
+
+/// Overlay the working tree without staging or committing anything in the parent.
+async fn snapshot(source: &Store, target: &Store) -> Result<()> {
+    for args in [
+        vec![
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "HEAD",
+            "--",
+            ".",
+        ],
+        vec![
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            ".",
+        ],
+    ] {
+        let result = tokio::process::Command::new("git")
+            .args(args)
+            .current_dir(&source.root)
+            .output()
+            .await?;
+        ensure!(result.status.success(), "Unable to enumerate local changes");
+        for rel in result.stdout.split(|b| *b == 0).filter(|b| !b.is_empty()) {
+            let name = std::str::from_utf8(rel)?;
+            let Ok(src) = source.path(name) else { continue };
+            let dst = target.path(name)?;
+            if src.is_file() {
+                fs::create_dir_all(dst.parent().context("Missing worktree directory")?)?;
+                fs::copy(src, dst)?;
+            } else if !src.exists() && dst.is_file() {
+                fs::remove_file(dst)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
+    let runs = &t.app.shared.runs;
+    let key = if n == "spawn_subagent" {
+        let name = arg(a, "name").or_else(|_| arg(a, "agent_name"))?;
+        let entry = t
+            .app
+            .store
+            .catalog("agents")
+            .remove(name)
+            .context("Unknown agent")?;
+        t.emit(Event::Notice(format!("Starting {name}")));
+        let mut child = t.clone();
+        let limits = t.app.settings.subagents.clone().lower(a);
+        let slots = t
+            .app
+            .shared
+            .slots
+            .get_or_init(|| {
+                Arc::new(tokio::sync::Semaphore::new(
+                    limits.max_concurrent.clamp(1, 128),
+                ))
+            })
+            .clone();
+        let progress = Arc::new(Mutex::new(Progress {
+            limits: limits.clone(),
+            ..Default::default()
+        }));
+        child.progress = Some(progress.clone());
+        child.cancel = Default::default();
+        child.app.session = id();
+        child.id = id();
+        let key = child.app.session.clone();
+        let task = arg(a, "task").or_else(|_| arg(a, "prompt"))?.to_string();
+
+        if let Some(model) = entry.meta["model"].as_str() {
+            child.app.model = model.into()
+        }
+        let allow = entry
+            .meta
+            .get("tools")
+            .map(|v| serde_json::from_value::<Vec<String>>(v.clone()))
+            .transpose()?;
+
+        let title = format!("{name} · {} · {task}", child.app.model);
+        let (send, state) = watch::channel(String::new());
+        let monitor = progress.clone();
+        let isolated = a["isolation"] == "worktree";
+        let source = t.app.store.clone();
+        child.app.shared = Default::default();
+        let handle = tokio::spawn(async move {
+            let _cancel_on_drop = child.cancel.clone().drop_guard();
+            let Ok(_slot) = slots.acquire().await else {
+                return;
+            };
+            let started = Instant::now();
+            monitor.lock().unwrap().start = Some(started);
+            let operation = async {
+                let key = child.app.session.clone();
+                if isolated {
+                    let prefix = tokio::process::Command::new("git")
+                        .args(["rev-parse", "--show-prefix"])
+                        .current_dir(&source.root)
+                        .kill_on_drop(true)
+                        .output()
+                        .await?;
+                    ensure!(
+                        prefix.status.success()
+                            && prefix.stdout.iter().all(u8::is_ascii_whitespace),
+                        "Worktree isolation needs a Git repository root"
+                    );
+                    let dir = source.home.join("trees").join(&key);
+                    fs::create_dir_all(dir.parent().unwrap())?;
+                    let result = tokio::process::Command::new("git")
+                        .current_dir(&source.root)
+                        .args(["worktree", "add", "--detach"])
+                        .arg(&dir)
+                        .arg("HEAD")
+                        .kill_on_drop(true)
+                        .output()
+                        .await?;
+                    ensure!(result.status.success(), "Git worktree creation failed");
+                    child.app.store = Store::new(dir, source.home.clone())?;
+                    snapshot(&source, &child.app.store).await?;
+                }
+                let prompt = format!(
+                    "{}\nSpecialist instructions\n{}\nKeep your final report under 800 words.",
+                    child.prompt(),
+                    entry.text
+                );
+                child
+                    .run(&mut vec![], Message::user(task), prompt, allow)
+                    .await
+            };
+            let result =
+                tokio::time::timeout(Duration::from_secs(limits.timeout_seconds), operation).await;
+            monitor.lock().unwrap().elapsed = Some(started.elapsed());
+            let changes = child
+                .app
+                .store
+                .changes(&child.app.session)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| c.path.display().to_string())
+                .collect::<Vec<_>>();
+            let summary = match result {
+                Err(_) => "timed_out".into(),
+                Ok(Err(e)) => format!("Failed: {e:#}"),
+                Ok(Ok(text)) => format!("success\n{text}"),
+            };
+            send.send_replace(format!(
+                "Workspace {} · changes {changes:?}\n{summary}",
+                child.app.store.root.display()
+            ));
+            child.emit(Event::Notice(format!(
+                "Agent {} finished",
+                child.app.session
+            )));
+        });
+        runs.lock().unwrap().insert(
+            key.clone(),
+            Run {
+                title,
+                state,
+                progress,
+                abort: handle.abort_handle(),
+            },
+        );
+        if a["background"] == true {
+            return Ok(format!("id: {key}"));
+        }
+        key
+    } else if n == "subagent_status" && a["task_id"].is_null() && a["id"].is_null() {
+        return Ok(t.app.agents());
+    } else {
+        arg(a, "task_id").or_else(|_| arg(a, "id"))?.into()
+    };
+    match n {
+        "subagent_stop" => t.app.stop_agent(&key)?,
+        "subagent_message" => t.app.steer(&key, arg(a, "message")?)?,
+        "subagent_wait" | "spawn_subagent" => {
+            let mut state = runs
+                .lock()
+                .unwrap()
+                .get(&key)
+                .context("Unknown task")?
+                .state
+                .clone();
+            if state.borrow().is_empty() {
+                if n == "subagent_wait" {
+                    let secs = a["timeout_seconds"].as_u64().unwrap_or(30).min(60);
+                    let _ = tokio::time::timeout(Duration::from_secs(secs), state.changed()).await;
+                } else {
+                    let _ = state.changed().await;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(runs
+        .lock()
+        .unwrap()
+        .get(&key)
+        .context("Unknown task")?
+        .report(&key, false))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn budgets_can_only_be_lowered() {
+        let mut p = Progress {
+            limits: AgentLimits::default().lower(&json!({"max_tokens":6,"timeout_seconds":9999})),
+            ..Default::default()
+        };
+        assert_eq!(p.limits.timeout_seconds, 900);
+        assert!(p.charge(1, 2).is_ok());
+        assert!(p.charge(1, 2).is_err());
+    }
+    #[test]
+    fn identical_consecutive_failures_stop_the_run() {
+        let mut p = Progress::default();
+        for _ in 0..2 {
+            p.record("read_file", "a", "Error: missing");
+        }
+        p.record("read_file", "b", "OK");
+        assert!(p.check().is_ok());
+        for _ in 0..3 {
+            p.record("read_file", "a", "Error: missing");
+        }
+        assert!(p.check().is_err());
+    }
+}

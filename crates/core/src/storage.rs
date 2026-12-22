@@ -17,6 +17,7 @@ pub struct ModelOptions {
 #[serde(default)]
 pub struct Settings {
     pub logging: Logging,
+    pub subagents: AgentLimits,
     pub model: String,
     pub models: BTreeMap<String, String>,
     pub effort: BTreeMap<String, String>,
@@ -45,6 +46,7 @@ impl Default for Settings {
         });
         Self {
             logging: Default::default(),
+            subagents: Default::default(),
             model,
             models: Default::default(),
             effort: Default::default(),

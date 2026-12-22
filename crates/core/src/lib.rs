@@ -17,6 +17,8 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
+mod agents;
+pub use agents::AgentLimits;
 mod auth;
 pub use auth::LoginOptions;
 mod imports;
@@ -60,7 +62,8 @@ pub struct Backend {
 #[derive(Default)]
 struct Shared {
     jobs: Mutex<BTreeMap<String, jobs::Job>>,
-    runs: Mutex<BTreeMap<String, tools::Run>>,
+    runs: Mutex<BTreeMap<String, agents::Run>>,
+    slots: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
     reads: Mutex<BTreeMap<PathBuf, String>>,
 }
 #[derive(Clone)]
@@ -68,11 +71,14 @@ struct Turn {
     app: Backend,
     tx: Sender,
     id: String,
-    child: bool,
+    progress: Option<Arc<Mutex<agents::Progress>>>,
     cancel: tokio_util::sync::CancellationToken,
 }
 impl Turn {
     fn emit(&self, e: Event) {
+        if self.progress.is_some() && matches!(e, Event::Tool(..) | Event::Result(..)) {
+            return;
+        }
         let _ = self.tx.send(e);
     }
     async fn ask(&self, prompt: String, approval: bool) -> Result<String> {
@@ -94,7 +100,7 @@ impl Turn {
     fn prompt(&self) -> String {
         let s = &self.app.store;
         let mut text = include_str!("system.md").to_owned();
-        if self.child {
+        if self.progress.is_some() {
             if let Some((head, tail)) = text.split_once("## Agents")
                 && let Some((_, rest)) = tail.split_once("# COMPLETION")
             {
@@ -194,7 +200,7 @@ impl Backend {
     }
     pub fn stop_agents(&self) {
         for run in self.shared.runs.lock().unwrap().values() {
-            run.abort.abort();
+            run.stop();
         }
     }
     pub fn target(&self) -> &str {
@@ -222,7 +228,7 @@ impl Backend {
             .lock()
             .unwrap()
             .iter()
-            .map(|(id, r)| format!("{id}  {}\n{}", r.title, *r.state.borrow()))
+            .map(|(id, r)| r.report(id, true))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -246,7 +252,7 @@ impl Backend {
             app: self.clone(),
             tx,
             id: id(),
-            child: false,
+            progress: None,
             cancel: Default::default(),
         };
         let _cancel_on_drop = t.cancel.clone().drop_guard();
