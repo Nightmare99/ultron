@@ -75,7 +75,7 @@ For remote access, `ultron openai-login --manual --no-browser` accepts the compl
 | Navigate | Mouse wheel and Page Up or Page Down scroll inside the active view. Drag to copy text. F3 shows activity, F2 shows specialists, F4 shows file changes and F6 shows memory. |
 | Review and undo | `/changes`, `/undo` or `/undo turn`. Ultron checks the current file against recorded output before restoring it. In F4, use ← and → to select an edit. Press u twice to undo it or t twice to undo the turn. Only file-tool edits are recorded. |
 | Manage context | `/compact`, `/history`, `/restore`, `/clear` or `/import`. Import reads local Codex, Claude Code, Copilot CLI or OpenCode conversations for the workspace. It imports prose and omits tool payloads. |
-| Work with memory | `/remember TEXT`, `/remember global TEXT`, `/memories QUERY`, `/revise ID TEXT`, `/forget ID`. Memories default to the workspace. The agent can also save global preferences. |
+| Work with memory | `/remember TEXT`, `/remember global TEXT`, `/memories QUERY`, `/revise ID TEXT`, `/forget ID`. A successful save shows the memory title, scope and ID. Search titles and contents with F6 or `/memories QUERY`. Memories default to the workspace. |
 | Adjust behavior | `/effort`, `/theme`, `/motion`, `/config`, `/mcp`, `/workflow`, `/skill`. Effort support depends on the selected model. |
 | Send follow-ups | Submit text during a running turn. Ultron queues it until the next model call or starts another turn when the current reply finishes. |
 | Answer a question | ↑ and ↓ select, Space toggles multiple selections, Enter confirms and Esc cancels when allowed. Shell approval defaults to No. |

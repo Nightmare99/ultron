@@ -200,6 +200,7 @@ async fn main() -> Result<()> {
                 }
             }
             Event::Tool(name, args) => eprintln!("  › {name} {args}"),
+            Event::Result(name, out) if name == "remember" => eprintln!("    {out}"),
             Event::Question {
                 prompt,
                 approval,

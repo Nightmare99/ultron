@@ -334,7 +334,13 @@ fn format_entry(
     if let Some(tool) = result
         && !text.starts_with("Error")
     {
-        if matches!(tool, "edit_file" | "write_file" | "append_file") {
+        if tool == "remember" {
+            wrap(
+                Line::from(format!("  {text}")).fg(p.sub),
+                width as usize,
+                &mut lines,
+            );
+        } else if matches!(tool, "edit_file" | "write_file" | "append_file") {
             for s in text.lines().take(14) {
                 lines.push(Line::from(fit(s, width)).fg(diff_color(s, p)))
             }
@@ -358,13 +364,21 @@ fn format_entry(
                 );
             }
         }
+        // Even when output is hidden, the result closes its tool's activity block.
+        lines.push(Line::default());
         return lines;
     }
     if name.starts_with('›') {
-        lines.push(Line::from(vec![
+        let memory = name == "› remember";
+        let header = Line::from(vec![
             Span::styled(format!("{name}  "), accent),
-            Span::styled(text.replace('\n', " "), p.sub),
-        ]));
+            Span::styled(text.replace('\n', " "), if memory { p.fg } else { p.sub }),
+        ]);
+        if memory {
+            wrap(header, width as usize, &mut lines);
+        } else {
+            lines.push(header);
+        }
         return lines;
     }
     let clean = text.replace('\t', "    ");
@@ -421,15 +435,26 @@ fn chat(f: &mut Frame, a: &mut App, r: Rect, accent: Color, p: &Palette) {
     let mut total = 0;
     cache.entries.truncate(a.log.len());
     for (i, (name, text)) in a.log.iter().enumerate() {
+        // A cancelled or interleaved call may never get an adjacent result.
+        let standalone = name.strip_prefix("› ").is_some_and(|tool| {
+            a.log
+                .get(i + 1)
+                .and_then(|(label, _)| label.strip_prefix("↳ "))
+                != Some(tool)
+        });
         let key =
             std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default()
-                .hash_one((name, text, r.width, accent, p));
-        if i == cache.entries.len() {
-            cache
-                .entries
-                .push((key, format_entry(name, text, r.width, accent, p)))
-        } else if cache.entries[i].0 != key {
-            cache.entries[i] = (key, format_entry(name, text, r.width, accent, p))
+                .hash_one((name, text, r.width, accent, p, standalone));
+        if cache.entries.get(i).is_none_or(|(old, _)| *old != key) {
+            let mut lines = format_entry(name, text, r.width, accent, p);
+            if standalone {
+                lines.push(Line::default());
+            }
+            if i == cache.entries.len() {
+                cache.entries.push((key, lines));
+            } else {
+                cache.entries[i] = (key, lines);
+            }
         }
         total += cache.entries[i].1.len();
     }

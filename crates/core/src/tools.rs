@@ -21,25 +21,36 @@ impl ToolDyn for Tool {
         Box::pin(async move {
             let t = &self.turn;
             let a: V = serde_json::from_str(&args).map_err(ToolError::JsonError)?;
-            let summary = [
-                "file_path",
-                "path",
-                "command",
-                "query",
-                "pattern",
-                "name",
-                "url",
-                "message",
-            ]
-            .iter()
-            .find_map(|k| a[k].as_str())
-            .unwrap_or("");
+            let remember = self.def.name == "remember";
+            let scope = if a["scope"] == "global" {
+                "global"
+            } else {
+                "workspace"
+            };
+            let summary = if remember {
+                memory_title(&a)
+            } else {
+                let value = [
+                    "file_path",
+                    "path",
+                    "command",
+                    "query",
+                    "pattern",
+                    "name",
+                    "url",
+                    "message",
+                    "id",
+                ]
+                .iter()
+                .find_map(|k| a[k].as_str())
+                .unwrap_or("");
+                clip(value, 160)
+            };
             t.app.log("INFO", &format!("tool {}", self.def.name));
             let visible = !matches!(self.def.name.as_str(), "notify" | "ask_user");
             if visible {
-                t.emit(Event::Tool(self.name(), clip(summary, 160)));
+                t.emit(Event::Tool(self.name(), summary.clone()));
             }
-            let summary = summary.to_string();
             let operation = async {
                 ensure!(!t.tx.is_closed(), "Cancelled");
                 if let Some(remote) = &self.remote {
@@ -66,7 +77,13 @@ impl ToolDyn for Tool {
                 p.lock().unwrap().record(&self.def.name, &summary, &out);
             }
             if visible {
-                t.emit(Event::Result(self.name(), clip(&out, 4000)));
+                // Keep the raw memory ID in the model's tool result for later revisions.
+                let display = if remember && !out.starts_with("Error:") {
+                    format!("Saved to {scope} memory · {out}")
+                } else {
+                    clip(&out, 4000)
+                };
+                t.emit(Event::Result(self.name(), display));
             }
             Ok(out)
         })
@@ -153,8 +170,8 @@ const SPECS: &[(&str, &str, &str)] = &[
     ),
     (
         "remember",
-        "Save durable memory",
-        "text scope? kind? evidence? auto?",
+        "Save durable memory. Supply a short descriptive title and the full text.",
+        "text title? scope? kind? evidence? auto?",
     ),
     ("recall", "Search memories", "query?"),
     ("list_memories", "List memories", ""),
@@ -895,6 +912,51 @@ mod tests {
         .unwrap();
         assert!(result.contains("exit 0"));
         assert!(result.matches("output-ok").count() >= 2)
+    }
+    #[tokio::test]
+    async fn remember_reports_the_title_scope_and_id_only_after_saving() {
+        let (_dir, mut t) = fixture();
+        let (tx, mut rx) = channel();
+        t.tx = tx;
+        let tool = list(&t)
+            .into_iter()
+            .find(|tool| tool.name() == "remember")
+            .unwrap();
+        let arguments = json!({
+            "title":"Test command",
+            "text":"Use cargo test --workspace",
+            "scope":"global"
+        });
+        let key = tool.call(arguments.to_string()).await.unwrap();
+        assert!(
+            matches!(rx.try_recv(),Ok(Event::Tool(name,label)) if name=="remember" && label=="Test command")
+        );
+        assert!(
+            matches!(rx.try_recv(),Ok(Event::Result(name,text)) if name=="remember" && text==format!("Saved to global memory · {key}"))
+        );
+        assert!(
+            t.app
+                .store
+                .memories("Test command")
+                .unwrap()
+                .contains("Use cargo test --workspace")
+        );
+        assert!(rx.try_recv().is_err());
+        let result = tool.call(json!({"text":"  "}).to_string()).await.unwrap();
+        assert!(result.starts_with("Error:"));
+        assert!(matches!(rx.try_recv(), Ok(Event::Tool(..))));
+        assert!(matches!(rx.try_recv(),Ok(Event::Result(_,text)) if text==result));
+    }
+    #[test]
+    fn memory_title_falls_back_to_a_short_first_line() {
+        assert_eq!(
+            memory_title(&json!({"text":"  \n Run tests\nMore details"})),
+            "Run tests"
+        );
+        assert_eq!(
+            memory_title(&json!({"title":"","text":"文".repeat(80)})),
+            format!("{}…", "文".repeat(72))
+        );
     }
     #[test]
     fn memory_scope_and_updates() {

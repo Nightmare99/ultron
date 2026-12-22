@@ -129,6 +129,27 @@ pub(super) fn valid(s: &str) -> Result<()> {
     Ok(())
 }
 
+/// A one-line display title, including for memories saved before titles existed.
+pub fn memory_title(data: &V) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    let text = data["title"]
+        .as_str()
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| data["text"].as_str())
+        .unwrap_or("");
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let mut graphemes = line.graphemes(true);
+    let mut title: String = graphemes.by_ref().take(72).collect();
+    if graphemes.next().is_some() {
+        title.push('…');
+    }
+    title.replace('\t', " ")
+}
+
 impl Store {
     pub fn current() -> Result<Self> {
         Self::new(
@@ -258,11 +279,18 @@ impl Store {
         let mut out = String::new();
         for file in self.memory_files() {
             for item in read::<Vec<V>>(&file)? {
+                let text = item["text"].as_str().unwrap_or("");
+                let title = memory_title(&item);
+                let label = if !title.is_empty() && !text.starts_with(title.trim_end_matches('…'))
+                {
+                    format!("{title} · ")
+                } else {
+                    String::new()
+                };
                 let line = format!(
-                    "{}  {}  {}\n",
+                    "{}  {}  {label}{text}\n",
                     item["id"].as_str().unwrap_or(""),
                     item["scope"].as_str().unwrap_or("workspace"),
-                    item["text"].as_str().unwrap_or("")
                 );
                 if line.to_lowercase().contains(&query.to_lowercase()) {
                     out += &line
@@ -280,7 +308,12 @@ impl Store {
                 }
                 let key = id();
                 data["id"] = json!(key);
-                ensure!(data["text"].is_string(), "Missing text");
+                ensure!(
+                    data["text"].as_str().is_some_and(|t| !t.trim().is_empty()),
+                    "Missing text"
+                );
+                data["title"] = json!(memory_title(&data));
+                data["scope"] = json!(if i == 1 { "global" } else { "workspace" });
                 items.push(data);
                 write(file, &items)?;
                 return Ok(key);
@@ -291,6 +324,7 @@ impl Store {
                 } else {
                     ensure!(data["text"].is_string(), "Missing text");
                     items[pos]["text"] = data["text"].clone();
+                    items[pos]["title"] = json!(memory_title(&data));
                 }
                 write(file, &items)?;
                 return Ok("Memory updated".into());

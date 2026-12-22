@@ -758,6 +758,20 @@ impl App {
             },
         ))
     }
+    fn remember(&mut self, arg: &str) -> Result<()> {
+        let (scope, text) = arg
+            .strip_prefix("global ")
+            .map_or(("workspace", arg), |s| ("global", s));
+        let data = json!({"scope":scope,"text":text});
+        let title = ultron_core::memory_title(&data);
+        let id = self.b.store.memory("remember", data)?;
+        self.event(Event::Tool("remember".into(), title));
+        self.event(Event::Result(
+            "remember".into(),
+            format!("Saved to {scope} memory · {id}"),
+        ));
+        Ok(())
+    }
     fn command(&mut self, text: String) -> Result<()> {
         let (cmd, arg) = text.split_once(' ').unwrap_or((&text, ""));
         let arg = arg.trim();
@@ -839,8 +853,7 @@ impl App {
             }
             "/memories" => self.panel("Memories", s.memories(arg)?),
             "/revise"=>{let (key,text)=arg.split_once(' ').context("Usage /revise ID new text")?;self.note(s.memory("revise_memory",json!({"id":key,"text":text}))?)}
-            "/remember" if arg.starts_with("global ")=>self.note(format!("Saved · {}",s.memory("remember",json!({"scope":"global","text":arg[7..]}))?)),
-            "/remember" if !arg.is_empty() => self.note(format!("Saved · {}", s.memory("remember", json!({"text":arg}))?)),
+            "/remember" if !arg.is_empty()=>self.remember(arg)?,
             "/forget" => self.note(s.memory("forget", json!({"id":arg}))?),
             "/changes" => self.review(None)?,
             "/undo" => self.undo_latest(arg=="turn")?,
@@ -1378,6 +1391,53 @@ mod tests {
         }
         assert_eq!(rx.try_recv().unwrap(), "a, b");
         assert!(a.history.is_empty());
+    }
+    #[test]
+    fn tool_activity_has_one_gap_and_a_visible_memory_receipt() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (_dir, mut a) = fixture();
+        let mut term = Terminal::new(TestBackend::new(84, 28)).unwrap();
+        a.event(Event::Tool("read_file".into(), "Cargo.toml".into()));
+        term.draw(|f| view::render(f, &mut a)).unwrap();
+        a.event(Event::Result(
+            "read_file".into(),
+            "hidden file content".into(),
+        ));
+        a.event(Event::Tool("list_directory".into(), "src".into()));
+        a.event(Event::Result(
+            "list_directory".into(),
+            "hidden directory".into(),
+        ));
+        a.command("/remember Use cargo test for this project".into())
+            .unwrap();
+        a.event(Event::Notice("Checking results".into()));
+        a.event(Event::Text("Verification complete.".into()));
+        term.draw(|f| view::render(f, &mut a)).unwrap();
+        let b = term.backend().buffer();
+        let rows: Vec<String> = (0..28)
+            .map(|y| {
+                (0..84)
+                    .map(|x| b[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim()
+                    .to_string()
+            })
+            .collect();
+        let row = |needle: &str| {
+            rows.iter()
+                .position(|r| r.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle} in {rows:?}"))
+        };
+        let first = row("read_file");
+        assert_eq!(row("list_directory"), first + 2);
+        assert_eq!(row("Use cargo test"), first + 4);
+        assert_eq!(row("Saved to workspace memory"), first + 5);
+        assert_eq!(row("Checking results"), first + 7);
+        assert_eq!(row("Verification complete."), first + 10);
+        for n in [1, 3, 6, 8] {
+            assert!(rows[first + n].is_empty());
+        }
+        assert!(!rows.iter().any(|r| r.contains("hidden")));
     }
     #[test]
     fn black_background_edge_to_edge_and_wheel_stays_inside() {
