@@ -71,10 +71,12 @@ impl Model {
     async fn complete(&self, r: CompletionRequest) -> Result<CompletionResponse<()>> {
         let app = &self.turn.app;
         let p = self.provider.as_str();
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(20))
-            .read_timeout(Duration::from_secs(600))
-            .build()?;
+        let options = app.options();
+        let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(20));
+        if let timeout @ 1..=u64::MAX = options.timeout.unwrap_or(600) {
+            builder = builder.read_timeout(Duration::from_secs(timeout));
+        }
+        let client = builder.build()?;
         let cache = if matches!(p, "copilot" | "antigravity" | "chatgpt") {
             auth::credentials(&app.store, p).await?
         } else {
@@ -83,6 +85,8 @@ impl Model {
         let info = &cache["models"][&self.name];
         let wire = match p {
             "chatgpt" | "responses" => Responses,
+            "copilot" if options.endpoint == "responses" => Responses,
+            "copilot" if options.endpoint == "chat" => Chat,
             "copilot"
                 if info["supported_endpoints"].as_array().is_some_and(|a| {
                     a.iter().any(|s| s == "/responses")
@@ -101,12 +105,23 @@ impl Model {
             "chat/completions"
         };
         let base = |key: &str, fallback: &str| {
+            if key != "AZURE_OPENAI_API_VERSION" && !options.base_url.is_empty() {
+                return options.base_url.trim_end_matches('/').into();
+            }
             var(key)
                 .unwrap_or_else(|_| fallback.into())
                 .trim_end_matches('/')
                 .to_string()
         };
         let env = |key: &str| {
+            if key == "AZURE_OPENAI_ENDPOINT" && !options.base_url.is_empty() {
+                return Ok(options.base_url.clone());
+            }
+            let key = if key.ends_with("_KEY") && !options.key_env.is_empty() {
+                &options.key_env
+            } else {
+                key
+            };
             var(key).with_context(|| format!("Set {key} or use /model to choose another provider"))
         };
         let req = match p {
@@ -157,15 +172,38 @@ impl Model {
             .header("X-Machine-Session-Id", &app.session),
             _ => bail!("Unknown provider {p}"),
         };
+        let default_effort = info["default_reasoning_level"].as_str().map(String::from);
         let mut body = encode(
             wire,
             &self.name,
             r,
             &cache,
             &app.session,
-            app.settings.effort.get(&app.model),
+            app.settings
+                .effort
+                .get(&app.model)
+                .or(default_effort.as_ref()),
             &self.replay.lock().unwrap(),
         )?;
+        if info["support_verbosity"] == true
+            && let Some(level) = info["default_verbosity"].as_str()
+        {
+            body["text"]["verbosity"] = json!(level)
+        }
+        if let Some(limit) = options.max_tokens.filter(|_| p != "chatgpt") {
+            match wire {
+                Google => body["request"]["generationConfig"]["maxOutputTokens"] = json!(limit),
+                Responses => body["max_output_tokens"] = json!(limit),
+                Chat | Claude => body["max_tokens"] = json!(limit),
+            }
+        }
+        if let Some(temp) = options.temperature.filter(|_| p != "chatgpt") {
+            if wire == Google {
+                body["request"]["generationConfig"]["temperature"] = json!(temp)
+            } else {
+                body["temperature"] = json!(temp)
+            }
+        }
         let mut req = req.header("Accept", "text/event-stream");
         if info["use_responses_lite"] == true {
             req = req.header("x-openai-internal-codex-responses-lite", "true");

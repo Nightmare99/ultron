@@ -193,9 +193,20 @@ impl Backend {
             run.abort.abort();
         }
     }
+    pub fn target(&self) -> &str {
+        self.settings.models.get(&self.model).unwrap_or(&self.model)
+    }
+    pub fn options(&self) -> ModelOptions {
+        self.settings
+            .options
+            .get(&self.model)
+            .cloned()
+            .unwrap_or_default()
+    }
     pub fn models(&self) -> Vec<String> {
         let mut names = self.store.models();
         names.extend(self.settings.models.keys().cloned());
+        names.extend(self.settings.options.keys().cloned());
         names.push(self.model.clone());
         names.sort();
         names.dedup();
@@ -229,7 +240,17 @@ impl Backend {
         let mut session = self.store.load_or_new(&self.session)?;
         let compact = input == "/compact";
         let mut history = session.history.clone();
-        if compact || serde_json::to_vec(&history)?.len() > self.settings.compact_bytes {
+        let info = self.store.model_info(self.target());
+        let context = self.options().max_input_tokens.or_else(|| {
+            ["max_input_tokens", "context_window", "input_token_limit"]
+                .iter()
+                .find_map(|k| info[k].as_u64().map(|v| v as usize))
+        });
+        let threshold = context
+            .filter(|n| *n > 0)
+            .map(|n| n.saturating_mul(3))
+            .unwrap_or(self.settings.compact_bytes);
+        if compact || serde_json::to_vec(&history)?.len() > threshold {
             ensure!(!history.is_empty(), "No conversation to compact");
             t.emit(Event::Notice("Compacting conversation…".into()));
             let request = "Summarize progress, file paths, decisions, constraints and remaining work for continuation.";

@@ -1,5 +1,8 @@
 use super::*;
-use crate::view;
+use crate::{
+    settings::{Action, Editor},
+    view,
+};
 use crossterm::{
     event::{
         self, DisableBracketedPaste, EnableBracketedPaste, KeyCode as K, KeyEvent, KeyEventKind,
@@ -15,6 +18,8 @@ use std::{
 use tokio::sync::oneshot;
 const COMMANDS: &[(&str, &str)] = &[
     ("model", "Choose a model"),
+    ("models", "Add or edit models"),
+    ("appearance", "Customize logo and colors"),
     ("refresh", "Refresh account models"),
     ("openai-login", "Connect ChatGPT"),
     ("copilot-login", "Connect GitHub Copilot"),
@@ -46,6 +51,9 @@ const COMMANDS: &[(&str, &str)] = &[
 type Answer = oneshot::Sender<String>;
 pub struct App {
     pub b: Backend,
+    pub cache: view::ChatCache,
+    pub editor: Option<Editor>,
+    pub logo: Option<image::GrayImage>,
     pub log: Vec<(String, String)>,
     pub input: String,
     pub cursor: usize,
@@ -88,6 +96,9 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         .collect();
     let motion = b.settings.motion && !no_motion && std::env::var_os("REDUCE_MOTION").is_none();
     Ok(App {
+        logo: view::load_logo(&b.settings.logo).ok(),
+        cache: Default::default(),
+        editor: None,
         b,
         log,
         input: String::new(),
@@ -121,8 +132,23 @@ pub async fn start(b: Backend, no_motion: bool) -> Result<()> {
     let (tx, mut rx) = channel();
     let mut a = build_app(b, no_motion, tx)?;
     let mut terminal = ratatui::init();
+    struct Capture;
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            let _ = execute!(
+                io::stdout(),
+                event::DisableMouseCapture,
+                DisableBracketedPaste
+            );
+        }
+    }
+    let capture = Capture;
     let result = (|| -> Result<()> {
-        execute!(io::stdout(), EnableBracketedPaste)?;
+        execute!(
+            io::stdout(),
+            EnableBracketedPaste,
+            event::EnableMouseCapture
+        )?;
         let mut dirty = true;
         while !a.quit {
             for _ in 0..512 {
@@ -137,7 +163,7 @@ pub async fn start(b: Backend, no_motion: bool) -> Result<()> {
                 a.intro = false
             }
             if dirty || a.intro || a.task.is_some() {
-                terminal.draw(|f| view::render(f, &a))?;
+                terminal.draw(|f| view::render(f, &mut a))?;
                 dirty = false
             }
             let wait = if a.intro {
@@ -156,7 +182,15 @@ pub async fn start(b: Backend, no_motion: bool) -> Result<()> {
                             a.note(format!("{e:#}"))
                         }
                     }
+                    event::Event::Mouse(m) => {
+                        dirty = !matches!(m.kind, event::MouseEventKind::Moved);
+                        a.mouse(m)
+                    }
                     event::Event::Paste(text) => {
+                        if let Some(e) = &mut a.editor {
+                            e.paste(&text);
+                            continue;
+                        }
                         a.intro = false;
                         a.insert(&text.replace("\r\n", "\n").replace('\r', "\n"))
                     }
@@ -166,7 +200,7 @@ pub async fn start(b: Backend, no_motion: bool) -> Result<()> {
         }
         Ok(())
     })();
-    let _ = execute!(io::stdout(), DisableBracketedPaste);
+    drop(capture);
     ratatui::restore();
     result?;
     if a.reload {
@@ -179,6 +213,39 @@ pub async fn start(b: Backend, no_motion: bool) -> Result<()> {
     Ok(())
 }
 impl App {
+    pub fn streaming_active(&self) -> bool {
+        self.streaming
+    }
+    fn scroll_by(&mut self, up: bool, amount: usize) {
+        let panel = self.panel.is_some() || self.question.is_some();
+        if up != panel {
+            self.scroll = self.scroll.saturating_add(amount)
+        } else {
+            self.scroll = self.scroll.saturating_sub(amount)
+        }
+    }
+    fn mouse(&mut self, event: event::MouseEvent) {
+        use event::MouseEventKind::*;
+        if !matches!(event.kind, ScrollUp | ScrollDown) {
+            return;
+        }
+        let up = event.kind == ScrollUp;
+        if let Some(editor) = &mut self.editor {
+            editor.key(
+                &mut self.b,
+                KeyEvent::new(if up { K::Up } else { K::Down }, M::NONE),
+            );
+        } else if !self.choices.is_empty() && self.question.is_none() && self.panel.is_none() {
+            self.selected = if up {
+                self.selected.saturating_sub(1)
+            } else {
+                (self.selected + 1).min(self.choices.len() - 1)
+            };
+        } else {
+            self.scroll_by(up, 3)
+        }
+    }
+
     fn note(&mut self, s: String) {
         self.log.push(("Ultron ·".into(), s));
         self.streaming = false
@@ -208,6 +275,7 @@ impl App {
                 reply,
             } => {
                 self.panel = None;
+                self.editor = None;
                 self.scroll = 0;
                 self.choices.clear();
                 if self.question.is_some() {
@@ -307,9 +375,16 @@ impl App {
                     .map(|(k, v)| (k, v.meta["description"].as_str().unwrap_or("").into()))
                     .collect(),
                 "/resume" | "/restore" => self.b.store.sessions().unwrap_or_default(),
-                "/theme" | "/effort" | "/import" => {
+                "/effort" => self
+                    .b
+                    .store
+                    .efforts(self.b.target())
+                    .into_iter()
+                    .map(|v| (v, String::new()))
+                    .collect(),
+                "/theme" | "/import" => {
                     let words = match cmd {
-                        "/theme" => "ember glacier moss",
+                        "/theme" => "cyan glacier moss violet amber ember",
                         "/effort" => "low medium high xhigh default",
                         _ => "codex claude copilot opencode",
                     };
@@ -371,7 +446,10 @@ impl App {
                 self.panel("Keyboard", format!("{}\n\n{commands}", include_str!("keys.txt")))
             }
 
-            "/model" | "/restore" | "/resume" | "/theme" | "/effort" | "/workflow" | "/skill" | "/import" if arg.is_empty() => self.menu(cmd),
+            "/model"|"/models"|"/config" if arg.is_empty()=>self.editor=Some(Editor::models(&self.b)),
+            "/model" if matches!(arg,"add"|"edit")=>{let mut e=Editor::models(&self.b);e.edit(&self.b,arg=="add");self.editor=Some(e)}
+            "/appearance"|"/theme" if arg.is_empty()=>self.editor=Some(Editor::appearance(&self.b)),
+            "/restore" | "/resume" | "/effort" | "/workflow" | "/skill" | "/import" if arg.is_empty() => self.menu(cmd),
             "/model" => {
                 self.b.model = arg.into();
                 self.b.settings.model = arg.into();
@@ -379,6 +457,7 @@ impl App {
                 self.note(format!("Using {arg}"))
             }
             "/theme" => {
+                anyhow::ensure!(view::color(arg).is_some(),"Choose a theme or #RRGGBB");
                 self.b.settings.theme = arg.into();
                 s.configure(&self.b.settings)?;
             }
@@ -389,6 +468,7 @@ impl App {
                 self.note(format!("Motion {}", if self.motion { "on" } else { "off" }))
             }
             "/effort" => {
+                anyhow::ensure!(self.b.store.efforts(self.b.target()).iter().any(|v|v==arg),"Unsupported effort. Use /effort to see this model’s choices.");
                 if arg == "default" {
                     self.b.settings.effort.remove(&self.b.model);
                 } else {
@@ -465,14 +545,30 @@ impl App {
             self.quit = true;
             return Ok(());
         }
-        if k.code == K::PageUp && self.panel.is_none() && self.question.is_none()
-            || k.code == K::PageDown && (self.panel.is_some() || self.question.is_some())
-        {
-            self.scroll = self.scroll.saturating_add(8);
+        if let Some(e) = &mut self.editor {
+            match e.key(&mut self.b, k) {
+                Action::Close => self.editor = None,
+                Action::Changed => {
+                    self.editor = None;
+                    self.motion = self.b.settings.motion;
+                    self.logo = view::load_logo(&self.b.settings.logo).ok();
+                    self.intro = self.motion && self.log.is_empty();
+                    self.started = Instant::now();
+                }
+                Action::Refresh(provider) => {
+                    self.editor = None;
+                    self.launch(format!("/refresh {provider}"))
+                }
+                Action::Stay => {}
+            }
+            return Ok(());
+        }
+        if k.code == K::F(7) && self.task.is_none() && self.question.is_none() {
+            self.editor = Some(Editor::models(&self.b));
             return Ok(());
         }
         if matches!(k.code, K::PageDown | K::PageUp) {
-            self.scroll = self.scroll.saturating_sub(8);
+            self.scroll_by(k.code == K::PageUp, 8);
             return Ok(());
         }
         if self.panel.is_some() && !(ctrl && k.code == K::Char('c')) {
@@ -651,14 +747,14 @@ mod tests {
             a.panel = None;
             a.set(String::new());
             a.expanded = false;
-            terminal.draw(|f| view::render(f, &a)).unwrap();
+            terminal.draw(|f| view::render(f, &mut a)).unwrap();
             a.insert("/");
-            terminal.draw(|f| view::render(f, &a)).unwrap();
+            terminal.draw(|f| view::render(f, &mut a)).unwrap();
             a.set("λ\n文💡".repeat(30));
             a.expanded = true;
-            terminal.draw(|f| view::render(f, &a)).unwrap();
+            terminal.draw(|f| view::render(f, &mut a)).unwrap();
             a.command("/help".into()).unwrap();
-            terminal.draw(|f| view::render(f, &a)).unwrap();
+            terminal.draw(|f| view::render(f, &mut a)).unwrap();
         }
     }
     #[test]
@@ -666,7 +762,10 @@ mod tests {
         let (_dir, mut a) = fixture();
         a.command("/model".into()).unwrap();
         a.key(KeyEvent::new(K::Down, M::NONE)).unwrap();
-        let model = a.choices[1].0[7..].to_string();
+        let list = a.b.models();
+        let model = list
+            [(list.iter().position(|m| m == &a.b.model).unwrap() + 1).min(list.len() - 1)]
+        .clone();
         a.key(KeyEvent::new(K::Enter, M::NONE)).unwrap();
         assert_eq!(a.b.store.settings().unwrap().model, model);
     }

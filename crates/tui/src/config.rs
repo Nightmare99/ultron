@@ -38,10 +38,13 @@ async fn account_action(store: Store, state: Progress, action: Value) -> Result<
     let progress = state.clone();
     let backend = Backend::open(store)?;
     let handle = tokio::spawn(async move {
-        if action["refresh"]==true{
-            let result=backend.refresh_models(&p).await;
-            progress.lock().unwrap().message=match result{Ok(m)=>format!("Refreshed {} {p} models",m.len()),Err(e)=>format!("{e:#}")};
-            return
+        if action["refresh"] == true {
+            let result = backend.refresh_models(&p).await;
+            progress.lock().unwrap().message = match result {
+                Ok(m) => format!("Refreshed {} {p} models", m.len()),
+                Err(e) => format!("{e:#}"),
+            };
+            return;
         }
         let (tx, mut rx) = channel();
         let future = backend.login(&p, tx);

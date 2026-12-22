@@ -34,7 +34,10 @@ impl ToolDyn for Tool {
             .iter()
             .find_map(|k| a[k].as_str())
             .unwrap_or("");
-            t.emit(Event::Tool(self.name(), clip(summary, 160)));
+            let visible = !matches!(self.def.name.as_str(), "notify" | "ask_user");
+            if visible {
+                t.emit(Event::Tool(self.name(), clip(summary, 160)));
+            }
             let operation = async {
                 ensure!(!t.tx.is_closed(), "Cancelled");
                 if let Some(remote) = &self.remote {
@@ -53,7 +56,9 @@ impl ToolDyn for Tool {
                 Ok(v) => clip(&v, 48000),
                 Err(e) => format!("Error: {e:#}"),
             };
-            t.emit(Event::Result(self.name(), clip(&out, 4000)));
+            if visible {
+                t.emit(Event::Result(self.name(), clip(&out, 4000)));
+            }
             Ok(out)
         })
     }

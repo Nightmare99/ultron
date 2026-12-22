@@ -7,6 +7,7 @@ use std::{
 use ultron_core::{Backend, Event, Sender, Store, channel};
 mod app;
 mod config;
+mod settings;
 mod view;
 
 #[derive(Parser)]

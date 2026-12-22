@@ -2,6 +2,17 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::io::Write;
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelOptions {
+    pub base_url: String,
+    pub key_env: String,
+    pub max_input_tokens: Option<usize>,
+    pub max_tokens: Option<u64>,
+    pub timeout: Option<u64>,
+    pub temperature: Option<f64>,
+    pub endpoint: String,
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -11,6 +22,10 @@ pub struct Settings {
     pub max_turns: usize,
     pub compact_bytes: usize,
     pub theme: String,
+    pub logo_color: String,
+    pub logo: String,
+    pub options: BTreeMap<String, ModelOptions>,
+    pub palette: BTreeMap<String, String>,
     pub motion: bool,
     pub mcp: BTreeMap<String, V>,
     pub disabled_tools: Vec<String>,
@@ -33,7 +48,11 @@ impl Default for Settings {
             effort: Default::default(),
             max_turns: 80,
             compact_bytes: 320000,
-            theme: "ember".into(),
+            theme: "cyan".into(),
+            logo_color: "accent".into(),
+            logo: "face".into(),
+            options: Default::default(),
+            palette: Default::default(),
             motion: true,
             mcp: Default::default(),
             disabled_tools: vec![],
@@ -135,6 +154,32 @@ impl Store {
     }
     pub fn configure(&self, s: &Settings) -> Result<()> {
         write(&self.home.join("config.json"), s)
+    }
+    pub fn model_info(&self, target: &str) -> V {
+        let Some((provider, name)) = target.split_once(':') else {
+            return V::Null;
+        };
+        if !matches!(provider, "chatgpt" | "copilot" | "antigravity") {
+            return V::Null;
+        }
+        read::<V>(&self.home.join(format!("{provider}.json"))).unwrap_or_default()["models"][name]
+            .clone()
+    }
+    pub fn efforts(&self, target: &str) -> Vec<String> {
+        let info = self.model_info(target);
+        let mut list = vec!["default".to_string()];
+        if let Some(levels) = info["supported_reasoning_levels"].as_array() {
+            list.extend(
+                levels
+                    .iter()
+                    .filter_map(|v| v["effort"].as_str().or_else(|| v.as_str()))
+                    .map(String::from),
+            );
+        }
+        if list.len() == 1 {
+            list.extend(["low", "medium", "high", "xhigh"].map(String::from));
+        }
+        list
     }
     pub fn models(&self) -> Vec<String> {
         let mut names = [

@@ -6,15 +6,82 @@ use ratatui::{
 use std::sync::OnceLock;
 use unicode_width::UnicodeWidthStr;
 
-const BG: Color = Color::Rgb(14, 15, 19);
-const SURFACE: Color = Color::Rgb(26, 28, 35);
-const FG: Color = Color::Rgb(233, 233, 239);
-const SUB: Color = Color::Rgb(154, 159, 176);
-const LINE: Color = Color::Rgb(60, 63, 76);
-const RED: Color = Color::Rgb(255, 91, 79);
-const GOOD: Color = Color::Rgb(116, 214, 176);
+pub const BG: Color = Color::Rgb(0, 0, 0);
+pub const SURFACE: Color = Color::Rgb(11, 19, 22);
+pub const FG: Color = Color::Rgb(232, 242, 245);
+pub const SUB: Color = Color::Rgb(144, 165, 173);
+const LINE: Color = Color::Rgb(47, 66, 73);
+pub const RED: Color = Color::Rgb(255, 128, 123);
+pub const GOOD: Color = Color::Rgb(116, 214, 176);
+const CYAN: Color = Color::Rgb(66, 230, 245);
+pub fn color(name: &str) -> Option<Color> {
+    Some(match name {
+        "cyan" => CYAN,
+        "glacier" => Color::Rgb(117, 184, 248),
+        "moss" => GOOD,
+        "ember" => Color::Rgb(255, 91, 79),
+        "violet" => Color::Rgb(191, 160, 255),
+        "amber" => Color::Rgb(255, 192, 78),
+        _ => {
+            let hex = name.strip_prefix('#')?;
+            if hex.len() != 6 {
+                return None;
+            }
+            let n = u32::from_str_radix(hex, 16).ok()?;
+            Color::Rgb((n >> 16) as u8, (n >> 8) as u8, n as u8)
+        }
+    })
+}
+pub fn accent(s: &ultron_core::Settings) -> Color {
+    color(&s.theme).unwrap_or(CYAN)
+}
+#[derive(Hash)]
+struct Palette {
+    fg: Color,
+    sub: Color,
+    panel: Color,
+    good: Color,
+    red: Color,
+}
+impl Palette {
+    fn new(s: &ultron_core::Settings) -> Self {
+        let get =
+            |k: &str, fallback: Color| s.palette.get(k).and_then(|v| color(v)).unwrap_or(fallback);
+        Self {
+            fg: get("text", FG),
+            sub: get("secondary", SUB),
+            panel: get("panel", SURFACE),
+            good: get("added", GOOD),
+            red: get("removed", RED),
+        }
+    }
+}
+pub fn load_logo(path: &str) -> anyhow::Result<image::GrayImage> {
+    let path = std::path::Path::new(path);
+    anyhow::ensure!(
+        path.is_absolute() && path.is_file(),
+        "Use an absolute PNG file path"
+    );
+    let img = image::ImageReader::open(path)?
+        .decode()?
+        .thumbnail(600, 600)
+        .to_rgba8();
+    let transparent = img.pixels().any(|p| p[3] < 128);
+    Ok(image::GrayImage::from_fn(
+        img.width(),
+        img.height(),
+        |x, y| {
+            let p = img.get_pixel(x, y);
+            image::Luma([if transparent {
+                p[3]
+            } else {
+                p[0].max(p[1]).max(p[2])
+            }])
+        },
+    ))
+}
 
-fn draw(f: &mut Frame, x: u16, y: u16, width: u16, text: &str, c: Color) {
+pub fn draw(f: &mut Frame, x: u16, y: u16, width: u16, text: &str, c: Color) {
     if width > 0 && y < f.area().height {
         f.render_widget(Paragraph::new(text).fg(c), Rect::new(x, y, width, 1))
     }
@@ -48,7 +115,10 @@ fn mask() -> &'static image::RgbImage {
 }
 // Sample the supplied silhouette with 4x supersampling. The two eye slits
 // ignite from the center before the jaw assembles below them.
-fn face(f: &mut Frame, r: Rect, time: f32) {
+fn face(f: &mut Frame, r: Rect, time: f32, tone: Color, custom: Option<&image::GrayImage>) {
+    let Color::Rgb(red, green, blue) = tone else {
+        return;
+    };
     let src = mask();
     let h = r.height;
     let w = r.width;
@@ -63,7 +133,21 @@ fn face(f: &mut Frame, r: Rect, time: f32) {
                     let v = ((8 * row + dy) as f32 + 0.5) / (8 * h) as f32;
                     let x = (236. + u * 256.) as u32;
                     let y = (49. + v * 251.) as u32;
-                    if src.get_pixel(x, y)[0] < 64 {
+                    let alpha = if let Some(img) = custom {
+                        let ratio = img.width() as f32 / img.height() as f32;
+                        let xx = (u - 0.5) * (1. / ratio).max(1.) + 0.5;
+                        let yy = (v - 0.5) * ratio.max(1.) + 0.5;
+                        if !(0.0..1.0).contains(&xx) || !(0.0..1.0).contains(&yy) {
+                            continue;
+                        }
+                        img.get_pixel(
+                            (xx * img.width() as f32) as u32,
+                            (yy * img.height() as f32) as u32,
+                        )[0]
+                    } else {
+                        src.get_pixel(x, y)[0]
+                    };
+                    if alpha < 64 {
                         continue;
                     }
                     let dist = (u - 0.5).abs() * 2.;
@@ -84,15 +168,13 @@ fn face(f: &mut Frame, r: Rect, time: f32) {
             if coverage == [0, 0] {
                 continue;
             }
-            let base = if row < h / 2 { 238. } else { 204. };
             let color = |n: u8| {
-                let amount = (n as f32 / 16.).powf(0.68);
-                let mix = |a: f32, b: f32| (a + (b.min(255.) - a) * amount) as u8;
-                Color::Rgb(
-                    mix(14., base + light * 52.),
-                    mix(15., 26. + light * 162.),
-                    mix(19., 24. + light * 119.),
-                )
+                let coverage = (n as f32 / 16.).powf(0.68);
+                let channel = |c: u8| {
+                    let base = c as f32 * (1. - 0.28 * row as f32 / h as f32);
+                    ((base + (255. - base) * light) * coverage) as u8
+                };
+                Color::Rgb(channel(red), channel(green), channel(blue))
             };
             let cell = &mut f.buffer_mut()[(r.x + col, r.y + row)];
             if std::env::var_os("NO_COLOR").is_some() {
@@ -111,7 +193,9 @@ fn face(f: &mut Frame, r: Rect, time: f32) {
     }
 }
 fn welcome(f: &mut Frame, a: &App, r: Rect, accent: Color) {
-    let h = if r.height < 11 {
+    let h = if a.b.settings.logo == "off" {
+        0
+    } else if r.height < 11 {
         r.height.saturating_sub(2)
     } else {
         r.height.saturating_sub(5)
@@ -125,7 +209,13 @@ fn welcome(f: &mut Frame, a: &App, r: Rect, accent: Color) {
         3.
     };
     if h >= 4 {
-        face(f, Rect::new(r.x + r.width / 2 - h, top, 2 * h, h), time)
+        face(
+            f,
+            Rect::new(r.x + r.width / 2 - h, top, 2 * h, h),
+            time,
+            color(&a.b.settings.logo_color).unwrap_or(accent),
+            a.logo.as_ref(),
+        )
     }
     let y = top + h + 1;
     if y < r.bottom() {
@@ -170,96 +260,220 @@ fn rows(text: &str, width: usize) -> Vec<String> {
     lines.push(line);
     lines
 }
-fn chat(f: &mut Frame, a: &App, r: Rect, accent: Color) {
-    let mut lines = Vec::new();
-    let height = r.height as usize;
-    for (name, text) in a.log.iter().rev() {
-        let result = name.starts_with('↳');
-        let tool = name.starts_with('›');
-        let mut group = vec![];
-        if result && !text.starts_with("Error") {
-            if matches!(
-                &name[4..],
-                "edit_file" | "write_file" | "append_file" | "todo_write" | "todo_update"
-            ) {
-                for line in text.lines().take(10) {
-                    group.push(Line::from(fit(line, r.width)).fg(diff_color(line)))
-                }
-            } else {
-                continue;
+#[derive(Clone)]
+struct Markdown(Color);
+impl tui_markdown::StyleSheet for Markdown {
+    fn heading(&self, _: u8) -> Style {
+        Style::default().fg(self.0).bold()
+    }
+    fn heading_marker(&self, _: u8) -> &str {
+        ""
+    }
+    fn code_block_fence(&self) -> &str {
+        ""
+    }
+    fn code(&self) -> Style {
+        Style::default().fg(self.0).bg(SURFACE)
+    }
+    fn link(&self) -> Style {
+        Style::default().fg(self.0).underlined()
+    }
+    fn blockquote(&self) -> Style {
+        Style::default().fg(SUB).italic()
+    }
+}
+
+// Wrap already styled text, retaining grapheme boundaries and code indentation.
+// Materializing physical lines lets wheel scrolling use exactly the same layout.
+fn wrap(line: Line<'_>, width: usize, out: &mut Vec<Line<'static>>) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut current = Line::default();
+    let mut used = 0;
+    for span in line.spans {
+        let style = line.style.patch(span.style);
+        for word in span.content.split_word_bounds() {
+            let n = word.width();
+            if used > 0 && used + n > width && !word.trim().is_empty() && n <= width {
+                out.push(std::mem::take(&mut current));
+                used = 0;
             }
-        } else if tool {
-            group.push(Line::from(vec![
-                Span::styled(format!("  {name}  "), accent),
-                Span::styled(text.as_str(), SUB),
-            ]))
-        } else {
-            group.push(
-                Line::from(name.as_str())
-                    .fg(if name == "You" { accent } else { FG })
-                    .bold(),
-            );
-            let mut code = false;
-            for line in text.split('\n') {
-                if line.starts_with("~~~") || line.starts_with("\u{60}\u{60}\u{60}") {
-                    code = !code;
-                    continue;
+            for g in word.graphemes(true) {
+                let n = g.width();
+                if used + n > width {
+                    out.push(std::mem::take(&mut current));
+                    used = 0;
+                    if g == " " {
+                        continue;
+                    }
                 }
-                let color = if result {
-                    RED
-                } else if code {
-                    GOOD
-                } else if line.starts_with('#') {
-                    accent
-                } else if name == "You" {
-                    SUB
+                if let Some(last) = current.spans.last_mut()
+                    && last.style == style
+                {
+                    last.content.to_mut().push_str(g)
                 } else {
-                    FG
-                };
-                for piece in textwrap::wrap(line, r.width as usize) {
-                    group.push(Line::from(piece.into_owned()).fg(color))
+                    current.push_span(Span::styled(g.to_owned(), style))
+                }
+                used += n;
+            }
+        }
+    }
+    out.push(current);
+}
+
+fn format_entry(
+    name: &str,
+    text: &str,
+    width: u16,
+    accent: Color,
+    p: &Palette,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![];
+    let result = name.strip_prefix("↳ ");
+    if let Some(tool) = result
+        && !text.starts_with("Error")
+    {
+        if matches!(tool, "edit_file" | "write_file" | "append_file") {
+            for s in text.lines().take(14) {
+                lines.push(Line::from(fit(s, width)).fg(diff_color(s, p)))
+            }
+        } else if matches!(tool, "todo_write" | "todo_update" | "todo_read")
+            && let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(text) {
+                for item in items {
+                    let (symbol, tone) = match item["status"].as_str() {
+                        Some("completed") => ("✓", p.good),
+                        Some("in_progress") => ("◉", accent),
+                        _ => ("○", p.sub),
+                    };
+                    wrap(
+                        Line::from(format!(
+                            "  {symbol}  {}",
+                            item["content"].as_str().unwrap_or("")
+                        ))
+                        .fg(tone),
+                        width as usize,
+                        &mut lines,
+                    );
                 }
             }
-            group.push(Line::default());
-        }
-        lines.push(group);
-        if lines.iter().map(Vec::len).sum::<usize>() > height + a.scroll {
-            break;
-        }
+        return lines;
     }
-    let all: Vec<_> = lines.into_iter().rev().flatten().collect();
-    let skip = all.len().saturating_sub(height + a.scroll);
-    f.render_widget(
-        Paragraph::new(all.into_iter().skip(skip).collect::<Vec<_>>()),
-        r,
-    );
-}
-fn diff_color(s: &str) -> Color {
-    if s.starts_with('+') {
-        GOOD
-    } else if s.starts_with('-') {
-        RED
+    if name.starts_with('›') {
+        lines.push(Line::from(vec![
+            Span::styled(format!("{name}  "), accent),
+            Span::styled(text.replace('\n', " "), p.sub),
+        ]));
+        return lines;
+    }
+    let clean = text.replace('\t', "    ");
+    if name != "Ultron ·" {
+        lines.push(
+            Line::from(name.to_owned())
+                .fg(if name == "You" { accent } else { p.fg })
+                .bold(),
+        );
+    }
+    if matches!(name, "Ultron" | "Ultron ·") {
+        let options = tui_markdown::Options::new(Markdown(accent)).table_width(width);
+        let parsed = tui_markdown::from_str_with_options(&clean, &options);
+        for mut line in parsed.lines {
+            line.style = Style::default()
+                .fg(if name == "Ultron ·" { p.sub } else { p.fg })
+                .patch(line.style);
+            wrap(line, width as usize, &mut lines);
+        }
     } else {
-        SUB
+        for s in clean.split('\n') {
+            wrap(
+                Line::from(s).fg(if result.is_some() { p.red } else { p.sub }),
+                width as usize,
+                &mut lines,
+            )
+        }
+    }
+    lines.push(Line::default());
+    lines
+}
+
+#[derive(Default)]
+pub struct ChatCache {
+    entries: Vec<(u64, Vec<Line<'static>>)>,
+    total: usize,
+}
+fn chat(f: &mut Frame, a: &mut App, r: Rect, accent: Color, p: &Palette) {
+    let streaming = a.streaming_active();
+    use std::hash::BuildHasher;
+    let cache = &mut a.cache;
+    let mut total = 0;
+    cache.entries.truncate(a.log.len());
+    for (i, (name, text)) in a.log.iter().enumerate() {
+        let key =
+            std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default()
+                .hash_one((name, text, r.width, accent, p));
+        if i == cache.entries.len() {
+            cache
+                .entries
+                .push((key, format_entry(name, text, r.width, accent, p)))
+        } else if cache.entries[i].0 != key {
+            cache.entries[i] = (key, format_entry(name, text, r.width, accent, p))
+        }
+        total += cache.entries[i].1.len();
+    }
+    let height = r.height as usize;
+    let limit = total.saturating_sub(height);
+    let offset = if a.panel.is_none() && a.question.is_none() {
+        if a.scroll > 0 && streaming {
+            a.scroll = a.scroll.saturating_add(total.saturating_sub(cache.total))
+        }
+        a.scroll = a.scroll.min(limit);
+        a.scroll
+    } else {
+        0
+    };
+    cache.total = total;
+    let mut skip = limit - offset;
+    let mut row = 0;
+    for (_, lines) in &cache.entries {
+        if skip >= lines.len() {
+            skip -= lines.len();
+            continue;
+        }
+        for line in lines.iter().skip(skip) {
+            if row >= r.height {
+                return;
+            }
+            f.render_widget(line, Rect::new(r.x, r.y + row, r.width, 1));
+            row += 1
+        }
+        skip = 0
     }
 }
-pub fn render(f: &mut Frame, a: &App) {
+fn diff_color(s: &str, p: &Palette) -> Color {
+    if s.starts_with('+') {
+        p.good
+    } else if s.starts_with('-') {
+        p.red
+    } else {
+        p.sub
+    }
+}
+
+pub fn render(f: &mut Frame, a: &mut App) {
     let full = f.area();
     let w = full.width;
     let h = full.height;
-    let accent = match a.b.settings.theme.as_str() {
-        "glacier" => Color::Rgb(117, 184, 248),
-        "moss" => GOOD,
-        _ => RED,
-    };
-    f.render_widget(Block::default().bg(BG).fg(FG), full);
+    let accent = accent(&a.b.settings);
+    let p = Palette::new(&a.b.settings);
+    f.render_widget(Block::default().bg(BG).fg(p.fg), full);
     if w < 22 || h < 7 {
         draw(f, 0, 0, w, "Resize for Ultron", accent);
         return;
     }
-    let margin = if w >= 88 { 4 } else { 1 };
-    let width = (w - margin * 2).min(112);
-    let x = (w - width) / 2;
+    if let Some(editor) = &a.editor {
+        editor.render(f, &a.b);
+        return;
+    }
+    let width = w;
+    let x = 0;
     let path =
         a.b.store
             .root
@@ -271,9 +485,14 @@ pub fn render(f: &mut Frame, a: &App) {
     } else {
         format!("◆  {path}")
     };
-    let model = fit(&a.b.model, width / 2);
+    let model = if let Some(e) = a.b.settings.effort.get(&a.b.model) {
+        format!("{}  ·  {e}", a.b.model)
+    } else {
+        a.b.model.clone()
+    };
+    let model = fit(&model, width * 2 / 3);
     let mw = model.width() as u16;
-    draw(f, x, 1, width - mw - 1, &left, FG);
+    draw(f, x, 1, width - mw - 1, &left, p.fg);
     draw(f, x + width - mw, 1, mw, &model, accent);
 
     let available = (width - 6) as usize;
@@ -295,7 +514,7 @@ pub fn render(f: &mut Frame, a: &App) {
     let skip = pre.len().saturating_sub(num as usize);
     let y = h - num - 3;
     let box_area = Rect::new(x, y - 1, width, num + 2);
-    f.render_widget(Block::default().bg(SURFACE), box_area);
+    f.render_widget(Block::default().bg(p.panel), box_area);
     let active = if a.question.is_some() {
         Color::Yellow
     } else {
@@ -306,7 +525,7 @@ pub fn render(f: &mut Frame, a: &App) {
     }
     draw(f, x + 2, y, 1, "❯", active);
     for (i, line) in input.iter().skip(skip).take(num as usize).enumerate() {
-        draw(f, x + 4, y + i as u16, width - 5, line, FG)
+        draw(f, x + 4, y + i as u16, width - 5, line, p.fg)
     }
     if a.input.is_empty() {
         let hint = if let Some((_, approval, _)) = &a.question {
@@ -322,16 +541,16 @@ pub fn render(f: &mut Frame, a: &App) {
         } else {
             "Ask Ultron to build, fix, or explain…"
         };
-        draw(f, x + 5, y, width - 6, hint, SUB);
+        draw(f, x + 5, y, width - 6, hint, p.sub);
     }
-    let mut body = Rect::new(x + 1, 3, width - 2, (y - 1).saturating_sub(4));
+    let mut body = Rect::new(x, 3, width, (y - 1).saturating_sub(4));
     if body.height > 0 {
         if a.log.is_empty() {
             let mut hero = body;
             hero.height = hero.height.saturating_sub(a.choices.len().min(7) as u16);
             welcome(f, a, hero, accent)
         } else {
-            chat(f, a, body, accent)
+            chat(f, a, body, accent, &p)
         }
     }
     if !a.choices.is_empty() {
@@ -349,13 +568,13 @@ pub fn render(f: &mut Frame, a: &App) {
             f.render_widget(Clear, rect);
             f.render_widget(
                 Block::default().bg(if i == a.selected {
-                    Color::Rgb(49, 51, 63)
+                    Color::Rgb(27, 48, 54)
                 } else {
-                    SURFACE
+                    p.panel
                 }),
                 rect,
             );
-            let c = if i == a.selected { accent } else { FG };
+            let c = if i == a.selected { accent } else { p.fg };
             let text = if cmd.starts_with("/import ") && cmd.len() > width as usize {
                 desc
             } else {
@@ -363,7 +582,7 @@ pub fn render(f: &mut Frame, a: &App) {
             };
             draw(f, x + 2, rect.y, width - 3, text, c);
             if width > 54 && cmd.len() < 23 {
-                draw(f, x + 26, rect.y, width - 27, desc, SUB)
+                draw(f, x + 26, rect.y, width - 27, desc, p.sub)
             }
         }
     }
@@ -413,7 +632,7 @@ pub fn render(f: &mut Frame, a: &App) {
     } else {
         "↵ send   / commands".into()
     };
-    draw(f, x + 1, h - 1, width - 2, &footer, SUB);
+    draw(f, x + 1, h - 1, width - 2, &footer, p.sub);
     let status = if a.b.yolo {
         "YOLO".into()
     } else if a.tokens > 0 {
@@ -429,20 +648,20 @@ pub fn render(f: &mut Frame, a: &App) {
             h - 1,
             sw,
             &status,
-            if a.b.yolo { accent } else { SUB },
+            if a.b.yolo { accent } else { p.sub },
         )
     }
     if let Some((title, text)) = &a.panel {
         let area = Rect::new(x, 1, width, h - 2);
         f.render_widget(Clear, area);
-        f.render_widget(Block::default().bg(SURFACE), area);
+        f.render_widget(Block::default().bg(p.panel), area);
         draw(f, x + 2, 2, width - 4, title, accent);
         let lines = rows(text, (width - 4) as usize);
         let start = a.scroll.min(lines.len().saturating_sub((h - 6) as usize));
         for (i, s) in lines.iter().skip(start).take((h - 6) as usize).enumerate() {
-            draw(f, x + 2, 4 + i as u16, width - 4, s, diff_color(s))
+            draw(f, x + 2, 4 + i as u16, width - 4, s, diff_color(s, &p))
         }
-        draw(f, x + 2, h - 2, width - 4, "↑ ↓ scroll   Esc close", FG);
+        draw(f, x + 2, h - 2, width - 4, "↑ ↓ scroll   Esc close", p.fg);
     } else {
         f.set_cursor_position((
             x + 4 + pre.last().unwrap().width() as u16,

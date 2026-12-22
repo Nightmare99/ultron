@@ -9,3 +9,4 @@ Ctrl D     quit
 Ctrl V     paste image or text
 F2 agents   F3 history   F4 changes
 F5 composer   F6 memories
+F7 models   /theme appearance

@@ -1,0 +1,607 @@
+//! Terminal settings, with drafts that are saved only on confirmation.
+use crate::view::{BG, FG, GOOD, RED, SUB, SURFACE, accent, color, draw};
+use anyhow::{Context, Result, ensure};
+use crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M};
+use ratatui::{
+    prelude::*,
+    widgets::{Block, Clear},
+};
+use ultron_core::{Backend, ModelOptions};
+use unicode_width::UnicodeWidthStr;
+
+const PROVIDERS: &str = "chatgpt copilot antigravity openai responses azure anthropic ollama";
+const THEMES: &str = "cyan glacier moss violet amber ember";
+const MODEL_FIELDS: &[&str] = &[
+    "Provider",
+    "Model ID",
+    "Alias",
+    "Effort",
+    "API base URL",
+    "Key env variable",
+    "Input tokens",
+    "Output tokens",
+    "Timeout (s)",
+    "Temperature",
+    "Copilot API",
+];
+const LOOK_FIELDS: &[&str] = &[
+    "Accent",
+    "Logo color",
+    "Logo",
+    "Title",
+    "Motion",
+    "Text",
+    "Secondary text",
+    "Panel",
+    "Additions",
+    "Deletions",
+];
+#[derive(PartialEq)]
+enum Mode {
+    List,
+    Model,
+    Appearance,
+    Delete,
+}
+pub enum Action {
+    Close,
+    Changed,
+    Refresh(String),
+    Stay,
+}
+pub struct Editor {
+    mode: Mode,
+    items: Vec<String>,
+    selected: usize,
+    field: usize,
+    values: Vec<String>,
+    original: Option<String>,
+    cursor: usize,
+    error: String,
+    levels: Vec<String>,
+    filter: Option<String>,
+    all: Vec<String>,
+}
+fn optional<T: ToString>(n: Option<T>) -> String {
+    n.map(|v| v.to_string()).unwrap_or_default()
+}
+fn number<T: std::str::FromStr>(s: &str, name: &str) -> Result<Option<T>> {
+    if s.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        s.trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid {name}"))?,
+    ))
+}
+impl Editor {
+    pub fn models(b: &Backend) -> Self {
+        let items = b.models();
+        let selected = items.iter().position(|v| v == &b.model).unwrap_or(0);
+        Self {
+            all: items.clone(),
+            items,
+            selected,
+            field: 0,
+            values: vec![],
+            original: None,
+            cursor: 0,
+            error: String::new(),
+            mode: Mode::List,
+            levels: vec![],
+            filter: None,
+        }
+    }
+    pub fn appearance(b: &Backend) -> Self {
+        let mut e = Self::models(b);
+        let s = &b.settings;
+        e.mode = Mode::Appearance;
+        e.values = vec![
+            s.theme.clone(),
+            s.logo_color.clone(),
+            s.logo.clone(),
+            s.banner.clone().unwrap_or_default(),
+            if s.motion { "on" } else { "off" }.into(),
+        ];
+        e.values.extend(
+            ["text", "secondary", "panel", "added", "removed"]
+                .iter()
+                .map(|k| s.palette.get(*k).cloned().unwrap_or_default()),
+        );
+        e.end();
+        e
+    }
+    pub fn edit(&mut self, b: &Backend, new: bool) {
+        let key = if new {
+            ""
+        } else {
+            let Some(k) = self.items.get(self.selected) else {
+                return;
+            };
+            k.as_str()
+        };
+        let s = &b.settings;
+        let target = s.models.get(key).map_or(key, String::as_str);
+        let (p, id) = target.split_once(':').unwrap_or(("openai", target));
+        let alias = if s.models.contains_key(key) { key } else { "" };
+        let opts = s.options.get(key).cloned().unwrap_or_default();
+        self.original = (!new).then(|| key.into());
+        self.values = vec![
+            p.into(),
+            id.into(),
+            alias.into(),
+            s.effort.get(key).cloned().unwrap_or("default".into()),
+            opts.base_url,
+            opts.key_env,
+            optional(opts.max_input_tokens),
+            optional(opts.max_tokens),
+            optional(opts.timeout),
+            optional(opts.temperature),
+            if opts.endpoint.is_empty() {
+                "auto".into()
+            } else {
+                opts.endpoint
+            },
+        ];
+        self.levels = b.store.efforts(target);
+        self.field = if new { 0 } else { 3 };
+        self.mode = Mode::Model;
+        self.end();
+    }
+    fn end(&mut self) {
+        self.cursor = self.values[self.field].len()
+    }
+    fn options(&self) -> Vec<&str> {
+        match (&self.mode, self.field) {
+            (Mode::Model, 0) => PROVIDERS.split_whitespace().collect(),
+            (Mode::Model, 3) => self.levels.iter().map(String::as_str).collect(),
+            (Mode::Model, 10) => vec!["auto", "chat", "responses"],
+            (Mode::Appearance, 0) => THEMES.split_whitespace().collect(),
+            (Mode::Appearance, 1) => std::iter::once("accent")
+                .chain(THEMES.split_whitespace())
+                .collect(),
+            (Mode::Appearance, 2) => vec!["face", "off"],
+            (Mode::Appearance, 4) => vec!["on", "off"],
+            _ => vec![],
+        }
+    }
+    fn fixed(&self) -> bool {
+        matches!(
+            (&self.mode, self.field),
+            (Mode::Model, 0 | 3 | 10) | (Mode::Appearance, 4)
+        )
+    }
+    fn search(&mut self) {
+        let query = self.filter.as_deref().unwrap_or("").to_lowercase();
+        self.items = self
+            .all
+            .iter()
+            .filter(|x| x.to_lowercase().contains(&query))
+            .cloned()
+            .collect();
+        self.selected = 0;
+    }
+    pub fn paste(&mut self, text: &str) {
+        let clean = text.trim().replace(['\n', '\r'], "");
+        if self.mode == Mode::List {
+            self.filter.get_or_insert_default().push_str(&clean);
+            self.search()
+        } else if !self.fixed() && self.mode != Mode::Delete {
+            self.values[self.field].insert_str(self.cursor, &clean);
+            self.cursor += clean.len();
+        }
+    }
+    fn save(&self, b: &mut Backend) -> Result<Action> {
+        let mut s = b.store.settings()?;
+        let v = &self.values;
+        match self.mode {
+            Mode::Appearance => {
+                ensure!(color(&v[0]).is_some(), "Use a named theme or #RRGGBB");
+                ensure!(
+                    v[1] == "accent" || color(&v[1]).is_some(),
+                    "Invalid logo color"
+                );
+                if !matches!(v[2].as_str(), "face" | "off") {
+                    crate::view::load_logo(&v[2])?;
+                }
+                s.theme = v[0].clone();
+                s.logo_color = v[1].clone();
+                s.logo = v[2].clone();
+                s.banner = (!v[3].is_empty()).then(|| v[3].clone());
+                s.motion = v[4] == "on";
+                for (k, value) in ["text", "secondary", "panel", "added", "removed"]
+                    .iter()
+                    .zip(&v[5..])
+                {
+                    if value.is_empty() {
+                        s.palette.remove(*k);
+                    } else {
+                        ensure!(color(value).is_some(), "Invalid color for {k}");
+                        s.palette.insert(k.to_string(), value.clone());
+                    }
+                }
+            }
+            Mode::Delete => {
+                let key = self.items.get(self.selected).context("Select a model")?;
+                ensure!(
+                    s.models.contains_key(key)
+                        || s.options.contains_key(key)
+                        || s.effort.contains_key(key),
+                    "No local settings to delete"
+                );
+                s.models.remove(key);
+                s.options.remove(key);
+                s.effort.remove(key);
+                if &s.model == key {
+                    s.model = b
+                        .settings
+                        .models
+                        .get(key)
+                        .cloned()
+                        .unwrap_or_else(|| key.clone())
+                }
+            }
+            Mode::List => {
+                s.model = self
+                    .items
+                    .get(self.selected)
+                    .context("Select a model")?
+                    .clone()
+            }
+            Mode::Model => {
+                let provider = &v[0];
+                let name = v[1].trim();
+                let alias = v[2].trim();
+                ensure!(
+                    !name.is_empty() && !name.contains(char::is_whitespace),
+                    "Enter a model ID"
+                );
+                ensure!(
+                    !alias.contains(':') && !alias.contains(['\n', '\r']),
+                    "Use an alias without a colon"
+                );
+                let target = format!("{provider}:{name}");
+                let key = if alias.is_empty() {
+                    target.clone()
+                } else {
+                    alias.into()
+                };
+                ensure!(
+                    self.original.as_ref() == Some(&key) || !s.models.contains_key(&key),
+                    "Alias already exists"
+                );
+                let levels = b.store.efforts(&target);
+                ensure!(levels.contains(&v[3]), "Select a supported effort");
+                let options = ModelOptions {
+                    base_url: v[4].trim().into(),
+                    key_env: v[5].trim().into(),
+                    max_input_tokens: number(&v[6], "context length")?,
+                    max_tokens: number(&v[7], "output limit")?,
+                    timeout: number(&v[8], "timeout")?,
+                    temperature: number(&v[9], "temperature")?,
+                    endpoint: v[10].clone(),
+                };
+                ensure!(
+                    options.max_input_tokens != Some(0) && options.max_tokens != Some(0),
+                    "Token limits must be positive"
+                );
+                ensure!(
+                    options.temperature.is_none_or(|x| (0.0..=2.0).contains(&x)),
+                    "Temperature must be between 0 and 2"
+                );
+                ensure!(
+                    options
+                        .key_env
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                    "Use an environment variable name, never paste a key"
+                );
+                if matches!(provider.as_str(), "chatgpt" | "copilot" | "antigravity") {
+                    ensure!(
+                        options.base_url.is_empty() && options.key_env.is_empty(),
+                        "Account models use their signed-in provider"
+                    );
+                }
+                if !options.base_url.is_empty() {
+                    ensure!(
+                        options.base_url.starts_with("https://")
+                            || options.base_url.starts_with("http://"),
+                        "Use an HTTP(S) base URL"
+                    );
+                    ensure!(
+                        provider == "ollama" || !options.key_env.is_empty(),
+                        "Specify a key environment variable for custom hosts"
+                    );
+                }
+                if let Some(old) = &self.original
+                    && *old != key
+                    && s.models.remove(old).is_some()
+                {
+                    s.options.remove(old);
+                    s.effort.remove(old);
+                }
+                if !alias.is_empty() {
+                    s.models.insert(key.clone(), target);
+                }
+                if v[3] == "default" {
+                    s.effort.remove(&key);
+                } else {
+                    s.effort.insert(key.clone(), v[3].clone());
+                }
+                s.options.insert(key.clone(), options);
+                s.model = key;
+            }
+        }
+        b.store.configure(&s)?;
+        if self.mode != Mode::Appearance {
+            b.model = s.model.clone()
+        }
+        b.settings = s;
+        Ok(Action::Changed)
+    }
+    pub fn key(&mut self, b: &mut Backend, k: KeyEvent) -> Action {
+        self.error.clear();
+        match self.handle(b, k) {
+            Ok(a) => a,
+            Err(e) => {
+                self.error = e.to_string();
+                Action::Stay
+            }
+        }
+    }
+    fn handle(&mut self, b: &mut Backend, k: KeyEvent) -> Result<Action> {
+        let ctrl = k.modifiers.contains(M::CONTROL);
+        let key = k.code;
+        if self.mode == Mode::Delete {
+            if key == K::Char('y') {
+                return self.save(b);
+            }
+            self.mode = Mode::List;
+            return Ok(Action::Stay);
+        }
+        if self.mode == Mode::List {
+            if self.filter.is_some() {
+                match key {
+                    K::Esc => {
+                        self.filter = None;
+                        self.search();
+                        return Ok(Action::Stay);
+                    }
+                    K::Char(c) => {
+                        self.filter.as_mut().unwrap().push(c);
+                        self.search();
+                        return Ok(Action::Stay);
+                    }
+                    K::Backspace => {
+                        self.filter.as_mut().unwrap().pop();
+                        self.search();
+                        return Ok(Action::Stay);
+                    }
+                    _ => {}
+                }
+            }
+            match key {
+                K::Esc => return Ok(Action::Close),
+                K::Char('/') => self.filter = Some(String::new()),
+                K::Enter => return self.save(b),
+                K::Char('a') => self.edit(b, true),
+                K::Char('e') => self.edit(b, false),
+                K::Char('t') => *self = Self::appearance(b),
+                K::Char('d') if !self.items.is_empty() => self.mode = Mode::Delete,
+                K::Char('r') => {
+                    let name = self
+                        .items
+                        .get(self.selected)
+                        .context("Select an account model")?;
+                    let target = b.settings.models.get(name).unwrap_or(name);
+                    let provider = target.split(':').next().unwrap();
+                    ensure!(
+                        matches!(provider, "chatgpt" | "copilot" | "antigravity"),
+                        "Select a connected account model"
+                    );
+                    return Ok(Action::Refresh(provider.into()));
+                }
+                K::Home => self.selected = 0,
+                K::End => self.selected = self.items.len().saturating_sub(1),
+                K::Up | K::PageUp => {
+                    self.selected = self
+                        .selected
+                        .saturating_sub(if key == K::Up { 1 } else { 8 })
+                }
+                K::Down | K::PageDown => {
+                    self.selected = (self.selected + if key == K::Down { 1 } else { 8 })
+                        .min(self.items.len().saturating_sub(1))
+                }
+                _ => {}
+            }
+            return Ok(Action::Stay);
+        }
+        let i = self.field;
+        let count = self.values.len();
+        match key {
+            K::Esc if self.mode == Mode::Model => *self = Self::models(b),
+            K::Esc => return Ok(Action::Close),
+            K::Enter | K::Char('s') if key == K::Enter || ctrl => return self.save(b),
+            K::Tab | K::Down | K::BackTab | K::Up => {
+                self.field = (i + if matches!(key, K::Tab | K::Down) {
+                    1
+                } else {
+                    count - 1
+                }) % count;
+                if self.mode == Mode::Model && self.field == 3 {
+                    self.levels = b
+                        .store
+                        .efforts(&format!("{}:{}", self.values[0], self.values[1]))
+                }
+                self.end()
+            }
+            K::Left | K::Right if !self.options().is_empty() => {
+                let opts = self.options();
+                let n = opts.len();
+                let at = opts.iter().position(|v| *v == self.values[i]).unwrap_or(0);
+                self.values[i] = opts[(at + if key == K::Right { 1 } else { n - 1 }) % n].into();
+                self.end();
+            }
+            _ if self.fixed() => {}
+            K::Home => self.cursor = 0,
+            K::End => self.end(),
+            K::Char('u') if ctrl => {
+                self.values[i].clear();
+                self.cursor = 0;
+            }
+            K::Char(c) if !ctrl => {
+                self.values[i].insert(self.cursor, c);
+                self.cursor += c.len_utf8();
+            }
+            K::Left | K::Backspace if self.cursor > 0 => {
+                let prev = self.values[i].floor_char_boundary(self.cursor - 1);
+                if key == K::Backspace {
+                    self.values[i].drain(prev..self.cursor);
+                }
+                self.cursor = prev;
+            }
+            K::Right if self.cursor < self.values[i].len() => {
+                self.cursor = self.values[i].ceil_char_boundary(self.cursor + 1)
+            }
+            K::Delete if self.cursor < self.values[i].len() => {
+                self.values[i].remove(self.cursor);
+            }
+            _ => {}
+        }
+        Ok(Action::Stay)
+    }
+    pub fn render(&self, f: &mut Frame, b: &Backend) {
+        let full = f.area();
+        let w = full.width;
+        let h = full.height;
+        let c = accent(&b.settings);
+        f.render_widget(Clear, full);
+        f.render_widget(Block::default().bg(BG), full);
+        let list = matches!(self.mode, Mode::List | Mode::Delete);
+        let title = match self.mode {
+            Mode::List | Mode::Delete => "Models",
+            Mode::Appearance => "Appearance",
+            Mode::Model if self.original.is_some() => "Edit model",
+            _ => "Add model",
+        };
+        let total = if list {
+            self.items.len()
+        } else {
+            self.values.len()
+        };
+        let current = if list { self.selected } else { self.field };
+        let cap = (h - 6) as usize;
+        let start = (current + 1).saturating_sub(cap);
+        draw(
+            f,
+            1,
+            0,
+            w - 2,
+            &format!("{title}    {} / {total}", (current + 1).min(total)),
+            c,
+        );
+        let hint = if list {
+            self.filter
+                .as_ref()
+                .map(|q| format!("Search   {q}▏"))
+                .unwrap_or_else(|| format!("●  {}     / filter     t appearance", b.model))
+        } else if self.mode == Mode::Appearance {
+            "Named colors or #RRGGBB   ·   Logo accepts face, off or an absolute PNG path".into()
+        } else {
+            "Enter saves and selects this model. Leave optional fields empty for provider defaults."
+                .into()
+        };
+        draw(f, 1, 1, w - 2, &hint, SUB);
+        let label_width = if w >= 60 { 22 } else { (w / 2).min(18) };
+        for (row, i) in (start..total).take(cap).enumerate() {
+            let y = row as u16 + 3;
+            let active = i == current;
+            if active {
+                f.render_widget(Block::default().bg(SURFACE), Rect::new(0, y, w, 1));
+                draw(f, 0, y, 1, "▎", c)
+            }
+            if list {
+                let name = &self.items[i];
+                let active_model = name == &b.model;
+                let effort = b
+                    .settings
+                    .effort
+                    .get(name)
+                    .map(String::as_str)
+                    .unwrap_or("auto");
+                draw(f, 2, y, 2, if active_model { "●" } else { " " }, GOOD);
+                let end = if w >= 48 { w - 10 } else { w };
+                draw(f, 4, y, end - 4, name, if active { c } else { FG });
+                if w >= 48 {
+                    draw(f, end, y, 10, effort, SUB)
+                }
+            } else {
+                let labels = if self.mode == Mode::Model {
+                    MODEL_FIELDS
+                } else {
+                    LOOK_FIELDS
+                };
+                draw(
+                    f,
+                    2,
+                    y,
+                    label_width - 2,
+                    labels[i],
+                    if active { c } else { SUB },
+                );
+                let val = &self.values[i];
+                let max = (w - label_width - 1) as usize;
+                let mut first = 0;
+                if active {
+                    while val[first..self.cursor].width() >= max {
+                        first = val.ceil_char_boundary(first + 1)
+                    }
+                }
+                let display = if val.is_empty() && !active {
+                    "—"
+                } else {
+                    &val[first..]
+                };
+                let tone = if self.mode == Mode::Appearance && i != 2 && i != 3 {
+                    color(val).unwrap_or(c)
+                } else {
+                    FG
+                };
+                draw(f, label_width, y, w - label_width, display, tone);
+                if active && !self.fixed() {
+                    f.set_cursor_position((label_width + val[first..self.cursor].width() as u16, y))
+                }
+            }
+        }
+        let actions = if self.mode == Mode::Delete {
+            "Delete local settings?  y confirm    Esc cancel"
+        } else if list {
+            "Enter use   a add   e edit   d delete   r refresh   Esc close"
+        } else {
+            "Enter save   ↑ ↓ field   ← → change   Ctrl U clear   Esc cancel"
+        };
+        let choices = if list {
+            self.items
+                .get(current)
+                .and_then(|k| b.settings.models.get(k))
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            self.options().join("   ")
+        };
+        draw(
+            f,
+            1,
+            h - 2,
+            w - 2,
+            if self.error.is_empty() {
+                &choices
+            } else {
+                &self.error
+            },
+            if self.error.is_empty() { SUB } else { RED },
+        );
+        draw(f, 1, h - 1, w - 2, actions, c);
+    }
+}
