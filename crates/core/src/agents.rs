@@ -40,6 +40,7 @@ pub(super) struct Progress {
     pending: Vec<String>,
     applied: Vec<String>,
     history: Vec<String>,
+    pub(super) preview: String,
     tokens: u64,
     failure: Option<(String, usize)>,
 }
@@ -81,6 +82,28 @@ impl Progress {
         self.history.push(entry);
     }
 }
+// A foreground delegation belongs to its calling turn. Detached tasks live
+// until explicitly stopped or the session ends.
+struct Foreground(tokio::task::AbortHandle);
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn parent_report(text: &str) -> String {
+    let mut words = text.split_whitespace();
+    if let Some(word) = words.nth(800) {
+        let end = word.as_ptr() as usize - text.as_ptr() as usize;
+        format!(
+            "{}\n… Full report in /tasks",
+            clip(text[..end].trim_end(), 16000)
+        )
+    } else {
+        clip(text, 16000)
+    }
+}
+
 pub(super) struct Run {
     title: String,
     state: watch::Receiver<String>,
@@ -110,12 +133,15 @@ impl Run {
         } else if full {
             state.clone()
         } else {
-            clip(&state, 5000)
+            parent_report(&state)
         };
         let mut report = format!(
             "{id}  {}\n{elapsed}/{}s · {}/{} tokens\n{summary}",
             self.title, p.limits.timeout_seconds, p.tokens, p.limits.max_tokens
         );
+        if full && state.is_empty() && !p.preview.is_empty() {
+            report += &format!("\n{}", p.preview);
+        }
         for entry in &p.pending {
             report += &format!("\nQueued · {entry}")
         }
@@ -180,12 +206,21 @@ async fn snapshot(source: &Store, target: &Store) -> Result<()> {
     ] {
         let result = tokio::process::Command::new("git")
             .args(args)
+            .kill_on_drop(true)
             .current_dir(&source.root)
             .output()
             .await?;
         ensure!(result.status.success(), "Unable to enumerate local changes");
+        ensure!(
+            result.status.success(),
+            "Could not list local changes for the worktree"
+        );
         for rel in result.stdout.split(|b| *b == 0).filter(|b| !b.is_empty()) {
             let name = std::str::from_utf8(rel)?;
+            ensure!(
+                !source.root.join(name).is_symlink(),
+                "Cannot snapshot a symbolic link into an isolated worktree"
+            );
             let Ok(src) = source.path(name) else { continue };
             let dst = target.path(name)?;
             if src.is_file() {
@@ -201,8 +236,14 @@ async fn snapshot(source: &Store, target: &Store) -> Result<()> {
 
 pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
     let runs = &t.app.shared.runs;
+    let _foreground;
     let key = if n == "spawn_subagent" {
         let name = arg(a, "name").or_else(|_| arg(a, "agent_name"))?;
+        ensure!(
+            a["isolation"].is_null()
+                || matches!(a["isolation"].as_str(), Some("worktree" | "shared")),
+            "Expected shared or worktree isolation"
+        );
         let entry = t.app.store.entry("agents", name)?;
         t.emit(Event::Notice(format!("Starting {name}")));
         let mut child = t.clone();
@@ -224,6 +265,8 @@ pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
         }));
         child.progress = Some(progress.clone());
         child.images = Default::default();
+        child.evidence = Default::default();
+        child.followups = Default::default();
         child.guidance = Default::default();
         child.cancel = Default::default();
         child.app.session = id();
@@ -337,6 +380,7 @@ pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
         if a["background"] == true {
             return Ok(format!("id: {key}"));
         }
+        _foreground = Foreground(handle.abort_handle());
         key
     } else if n == "subagent_status" && a["task_id"].is_null() && a["id"].is_null() {
         return Ok(t.app.agents());
@@ -375,6 +419,13 @@ pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bound_parent_reports_without_splitting_unicode() {
+        let input = "日本語 ".repeat(805);
+        let report = parent_report(&input);
+        assert_eq!(report.matches("日本語").count(), 800);
+        assert!(report.ends_with("/tasks"));
+    }
     #[test]
     fn budgets_can_only_be_lowered() {
         let mut p = Progress {

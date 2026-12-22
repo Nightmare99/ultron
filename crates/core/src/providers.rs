@@ -96,6 +96,7 @@ impl Model {
         if !summary && let Some(p) = &self.turn.progress {
             let mut progress = p.lock().unwrap();
             progress.check()?;
+            progress.preview.clear();
             if let Some(instructions) = progress.instructions() {
                 r.chat_history.push(Message::user(instructions));
             }
@@ -290,8 +291,17 @@ impl Model {
                 bail!("Provider context length exceeded")
             }
             let delta = response.feed(wire, &v)?;
-            if !summary && self.turn.progress.is_none() && !delta.is_empty() {
-                self.turn.emit(Event::Text(delta));
+            if !summary && !delta.is_empty() {
+                if let Some(p) = &self.turn.progress {
+                    let mut p = p.lock().unwrap();
+                    p.preview.push_str(&delta);
+                    if p.preview.len() > 8192 {
+                        let cut = p.preview.ceil_char_boundary(p.preview.len() - 8192);
+                        p.preview.drain(..cut);
+                    }
+                } else {
+                    self.turn.emit(Event::Text(delta));
+                }
             }
         }
         ensure!(response.finished, "Stream interrupted before completion");
