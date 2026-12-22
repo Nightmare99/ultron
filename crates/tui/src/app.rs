@@ -49,7 +49,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("new", "Start a new conversation"),
     ("logs", "View diagnostic logs"),
     ("mcp", "Test MCP servers and list tools"),
-    ("config", "Show settings"),
+    ("config", "Open settings"),
+    ("settings", "Open settings"),
     ("reload", "Restart in this session"),
     ("help", "Keyboard shortcuts"),
     ("clear", "Start a new session"),
@@ -81,6 +82,7 @@ pub struct App {
     toast: Option<(Instant, String)>,
     pub b: Backend,
     pub cache: view::ChatCache,
+    pub preferences: Option<config::Preferences>,
     pub editor: Option<Editor>,
     pub updates: std::collections::BTreeMap<usize, ultron_core::FileUpdate>,
     pub review_update: Option<ultron_core::FileUpdate>,
@@ -143,6 +145,7 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         toast: None,
         logo: view::load_logo(&b.settings.logo).ok(),
         cache: Default::default(),
+        preferences: None,
         editor: None,
         updates: Default::default(),
         review_update: None,
@@ -180,9 +183,13 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         draft: String::new(),
     })
 }
-pub async fn start(b: Backend, no_motion: bool) -> Result<()> {
+pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
     let (tx, mut rx) = channel();
     let mut a = build_app(b, no_motion, tx)?;
+    if settings {
+        a.intro = false;
+        a.preferences = Some(Default::default());
+    }
     let mut terminal = ratatui::init();
     struct Capture;
     impl Drop for Capture {
@@ -264,6 +271,9 @@ pub async fn start(b: Backend, no_motion: bool) -> Result<()> {
                     event::Event::Paste(text) => {
                         if let Some(e) = &mut a.editor {
                             e.paste(&text);
+                            continue;
+                        }
+                        if a.preferences.is_some() {
                             continue;
                         }
                         a.intro = false;
@@ -378,6 +388,8 @@ impl App {
                 &mut self.b,
                 KeyEvent::new(if up { K::Up } else { K::Down }, M::NONE),
             );
+        } else if let Some(p) = &mut self.preferences {
+            p.key(&mut self.b, if up { K::Up } else { K::Down });
         } else if let Some(q) = &mut self.question
             && let Some(c) = &q.choices
         {
@@ -462,6 +474,7 @@ impl App {
                     checked: vec![],
                 };
                 self.panel = None;
+                self.preferences = None;
                 self.editor = None;
                 self.scroll = 0;
                 self.choices.clear();
@@ -802,23 +815,42 @@ impl App {
                 self.quit = true;
                 self.reload = true
             }
-            "/clear"|"/new" => {
+            "/clear" | "/new" => {
                 self.title.clear();
-                self.scroll=0;
+                self.scroll = 0;
                 self.b.reset(None)?;
-                self.updates.clear(); self.log.clear();
+                self.updates.clear();
+                self.log.clear();
                 self.tokens = 0;
                 self.png = None
             }
             "/help" => {
-                let commands = COMMANDS.iter().map(|(k, v)| format!("/{k:<19} {v}")).collect::<Vec<_>>().join("\n");
-                self.panel("Keyboard", format!("{}\n\n{commands}", include_str!("keys.txt")))
+                let commands = COMMANDS
+                    .iter()
+                    .map(|(k, v)| format!("/{k:<19} {v}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.panel(
+                    "Keyboard",
+                    format!("{}\n\n{commands}", include_str!("keys.txt")),
+                )
             }
 
-            "/model"|"/models"|"/config" if arg.is_empty()=>self.editor=Some(Editor::models(&self.b)),
-            "/model" if matches!(arg,"add"|"edit")=>{let mut e=Editor::models(&self.b);e.edit(&self.b,arg=="add");self.editor=Some(e)}
-            "/appearance"|"/theme" if arg.is_empty()=>self.editor=Some(Editor::appearance(&self.b)),
-            "/restore" | "/resume" | "/effort" | "/workflow" | "/skill" | "/import" if arg.is_empty() => self.menu(cmd),
+            "/config" | "/settings" => self.preferences = Some(Default::default()),
+            "/model" | "/models" if arg.is_empty() => self.editor = Some(Editor::models(&self.b)),
+            "/model" if matches!(arg, "add" | "edit") => {
+                let mut e = Editor::models(&self.b);
+                e.edit(&self.b, arg == "add");
+                self.editor = Some(e)
+            }
+            "/appearance" | "/theme" if arg.is_empty() => {
+                self.editor = Some(Editor::appearance(&self.b))
+            }
+            "/restore" | "/resume" | "/effort" | "/workflow" | "/skill" | "/import"
+                if arg.is_empty() =>
+            {
+                self.menu(cmd)
+            }
             "/model" => {
                 self.b.model = arg.into();
                 self.b.settings.model = arg.into();
@@ -826,7 +858,7 @@ impl App {
                 self.note(format!("Using {arg}"))
             }
             "/theme" => {
-                anyhow::ensure!(view::color(arg).is_some(),"Choose a theme or #RRGGBB");
+                anyhow::ensure!(view::color(arg).is_some(), "Choose a theme or #RRGGBB");
                 self.b.settings.theme = arg.into();
                 s.configure(&self.b.settings)?;
             }
@@ -838,70 +870,134 @@ impl App {
                 self.note(format!("Motion {}", if self.motion { "on" } else { "off" }))
             }
             "/effort" => {
-                anyhow::ensure!(self.b.store.efforts(self.b.target()).iter().any(|v|v==arg),"Unsupported effort. Use /effort to see this model’s choices.");
+                anyhow::ensure!(
+                    self.b
+                        .store
+                        .efforts(self.b.target())
+                        .iter()
+                        .any(|v| v == arg),
+                    "Unsupported effort. Use /effort to see this model’s choices."
+                );
                 if arg == "default" {
                     self.b.settings.effort.remove(&self.b.model);
                 } else {
-                    self.b.settings.effort.insert(self.b.model.clone(), arg.into());
+                    self.b
+                        .settings
+                        .effort
+                        .insert(self.b.model.clone(), arg.into());
                 }
                 s.configure(&self.b.settings)?;
                 self.note(format!("Reasoning effort · {arg}"))
             }
-            "/rename" if arg.is_empty()=>{self.set(format!("/rename {}",self.title))},
-            "/rename"=>{self.title=s.rename(&self.b.session,arg)?;self.note(format!("Saved as {}",self.title));},
-            "/history" => {self.set(format!("/resume {arg}"));self.complete();if self.choices.is_empty(){self.set(String::new());self.note("No matching conversations".into())}},
+            "/rename" if arg.is_empty() => self.set(format!("/rename {}", self.title)),
+            "/rename" => {
+                self.title = s.rename(&self.b.session, arg)?;
+                self.note(format!("Saved as {}", self.title));
+            }
+            "/history" => {
+                self.set(format!("/resume {arg}"));
+                self.complete();
+                if self.choices.is_empty() {
+                    self.set(String::new());
+                    self.note("No matching conversations".into())
+                }
+            }
             "/restore" | "/resume" => {
                 self.b.reset(Some(arg.into()))?;
-                let session=s.session(&self.b.session)?;
-                self.title=session.name;
-                self.updates.clear();self.log=session.transcript;
-                self.scroll=0;
+                let session = s.session(&self.b.session)?;
+                self.title = session.name;
+                self.updates.clear();
+                self.log = session.transcript;
+                self.scroll = 0;
                 self.tokens = 0;
             }
             "/import" => {
                 if let Some((source, key)) = arg.split_once(' ') {
                     let imported = s.import(source, key)?;
                     self.b.reset(Some(imported.id))?;
-                    self.title=s.session(&self.b.session)?.name;
-                    self.updates.clear();self.log = imported.transcript;
+                    self.title = s.session(&self.b.session)?.name;
+                    self.updates.clear();
+                    self.log = imported.transcript;
                 } else {
-                    self.choices = s.imports(arg)?.into_iter().map(|(k, t)| (format!("/import {arg} {k}"), t)).collect();
+                    self.choices = s
+                        .imports(arg)?
+                        .into_iter()
+                        .map(|(k, t)| (format!("/import {arg} {k}"), t))
+                        .collect();
                     if self.choices.is_empty() {
                         self.note("No sessions for this workspace".into())
                     }
                 }
             }
             "/memories" => self.panel("Memories", s.memories(arg)?),
-            "/revise"=>{let (key,text)=arg.split_once(' ').context("Usage /revise ID new text")?;self.note(s.memory("revise_memory",json!({"id":key,"text":text}))?)}
-            "/remember" if !arg.is_empty()=>self.remember(arg)?,
+            "/revise" => {
+                let (key, text) = arg.split_once(' ').context("Usage /revise ID new text")?;
+                self.note(s.memory("revise_memory", json!({"id":key,"text":text}))?)
+            }
+            "/remember" if !arg.is_empty() => self.remember(arg)?,
             "/forget" => self.note(s.memory("forget", json!({"id":arg}))?),
             "/changes" => self.review(None)?,
-            "/undo" => self.undo_latest(arg=="turn")?,
-            "/agents"|"/tasks" => self.panel("Tasks  /stop ID · /steer ID text", self.b.agents()),
-            "/stop" => {self.b.stop_agent(arg)?;self.note(format!("Stopped {arg}"))}
-            "/steer"=>{let (key,message)=arg.split_once(' ').context("Usage /steer ID text")?; self.b.steer(key,message)?;self.note(format!("Follow-up queued for {key}"))}
+            "/undo" => self.undo_latest(arg == "turn")?,
+            "/agents" | "/tasks" => self.panel("Tasks  /stop ID · /steer ID text", self.b.agents()),
+            "/stop" => {
+                self.b.stop_agent(arg)?;
+                self.note(format!("Stopped {arg}"))
+            }
+            "/steer" => {
+                let (key, message) = arg.split_once(' ').context("Usage /steer ID text")?;
+                self.b.steer(key, message)?;
+                self.note(format!("Follow-up queued for {key}"))
+            }
             "/mcp" => {
-                let b=self.b.clone();let tx=self.tx.clone();
-                self.panel("MCP servers","Checking connections…".into());
-                self.task=Some(tokio::spawn(async move{
-                    let result=b.mcp_status().await;
-                    let _=tx.send(Event::Done(Ok(format!("MCP servers\n{result}"))));
+                let b = self.b.clone();
+                let tx = self.tx.clone();
+                self.panel("MCP servers", "Checking connections…".into());
+                self.task = Some(tokio::spawn(async move {
+                    let result = b.mcp_status().await;
+                    let _ = tx.send(Event::Done(Ok(format!("MCP servers\n{result}"))));
                 }))
-            },
-            "/config" => self.panel("Settings", format!("{}\nSession {}\nModel {}\nTheme {}\nMax turns {}\nShell approval {}\nRun ultron config to edit.", s.home.display(), self.b.session, self.b.model, self.b.settings.theme, self.b.settings.max_turns, !self.b.yolo)),
-            "/logs"=>self.panel("Logs",self.b.logs()?),
-            "/transcript" => self.panel("Activity", self.log.iter().map(|(k, t)| format!("{k}\n{t}\n")).collect::<Vec<_>>().join("\n")),
+            }
+
+            "/logs" => self.panel("Logs", self.b.logs()?),
+            "/transcript" => self.panel(
+                "Activity",
+                self.log
+                    .iter()
+                    .map(|(k, t)| format!("{k}\n{t}\n"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
             "/workflow" | "/skill" => {
-                let e = s.catalog(if cmd == "/skill" { "skills" } else { "workflows" }).remove(arg).context("No such entry")?;
-                if cmd == "/skill" { self.set(format!("Use the following skill from {}\n{}\n\nTask: ", e.path.display(), e.text)) } else { self.launch(format!("Execute this workflow in order:\n{}", e.text)) }
+                let e = s
+                    .catalog(if cmd == "/skill" {
+                        "skills"
+                    } else {
+                        "workflows"
+                    })
+                    .remove(arg)
+                    .context("No such entry")?;
+                if cmd == "/skill" {
+                    self.set(format!(
+                        "Use the following skill from {}\n{}\n\nTask: ",
+                        e.path.display(),
+                        e.text
+                    ))
+                } else {
+                    self.launch(format!("Execute this workflow in order:\n{}", e.text))
+                }
             }
             "/loop" if arg == "off" => self.loop_goal = None,
-            "/loop" if arg.is_empty()=>{self.set("/loop ".into());},
+            "/loop" if arg.is_empty() => {
+                self.set("/loop ".into());
+            }
             "/loop" if !arg.is_empty() => {
                 self.loop_goal = Some(arg.into());
                 self.launch(arg.into())
             }
-            "/refresh"=>self.launch(format!("/refresh {}",if arg.is_empty(){"chatgpt"}else{arg})),
+            "/refresh" => self.launch(format!(
+                "/refresh {}",
+                if arg.is_empty() { "chatgpt" } else { arg }
+            )),
             "/compact" => self.launch(text),
             _ if super::login(cmd).is_some() || !cmd.starts_with('/') => self.launch(text),
             _ => bail!("Unknown or incomplete command. Try /help"),
@@ -991,15 +1087,32 @@ impl App {
                     self.editor = None;
                     self.motion = self.b.settings.motion && !self.reduced;
                     self.logo = view::load_logo(&self.b.settings.logo).ok();
-                    self.intro = self.motion && self.log.is_empty();
+                    self.intro = self.preferences.is_none() && self.motion && self.log.is_empty();
                     self.started = Instant::now();
                 }
                 Action::Refresh(provider) => {
                     self.editor = None;
+                    self.preferences = None;
                     self.launch(format!("/refresh {provider}"))
                 }
                 Action::Stay => {}
             }
+            return Ok(());
+        }
+        if let Some(p) = &mut self.preferences {
+            match p.key(&mut self.b, k.code) {
+                config::Action::Stay => {}
+                config::Action::Edit(editor) => self.editor = Some(editor),
+                config::Action::Close => self.preferences = None,
+                config::Action::Launch(cmd) => {
+                    self.preferences = None;
+                    self.launch(cmd);
+                }
+            }
+            return Ok(());
+        }
+        if k.code == K::F(8) && self.task.is_none() && self.question.is_none() {
+            self.preferences = Some(Default::default());
             return Ok(());
         }
         if k.code == K::F(7) && self.task.is_none() && self.question.is_none() {
@@ -1238,6 +1351,45 @@ mod tests {
         let store = Store::new(tmp.path().into(), tmp.path().join("profile")).unwrap();
         let a = build_app(Backend::open(store).unwrap(), true, channel().0).unwrap();
         (tmp, a)
+    }
+    #[test]
+    fn native_settings_save_discard_toggle_and_disconnect() {
+        let (_dir, mut a) = fixture();
+        press(&mut a, K::F(8));
+        for (w, h) in [(22, 7), (46, 14), (92, 30)] {
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            term.draw(|f| view::render(f, &mut a)).unwrap();
+        }
+        for _ in 0..3 {
+            press(&mut a, K::Down)
+        }
+        press(&mut a, K::Enter);
+        press(&mut a, K::Backspace);
+        press(&mut a, K::Esc);
+        assert_eq!(a.b.settings.max_turns, 80);
+        press(&mut a, K::Enter);
+        press(&mut a, K::Backspace);
+        press(&mut a, K::Enter);
+        assert_eq!(a.b.store.settings().unwrap().max_turns, 8);
+        for _ in 0..2 {
+            press(&mut a, K::Down)
+        }
+        press(&mut a, K::Enter);
+        press(&mut a, K::Char(' '));
+        assert_eq!(a.b.store.settings().unwrap().disabled_tools.len(), 1);
+        press(&mut a, K::Esc);
+        press(&mut a, K::Home);
+        press(&mut a, K::Down);
+        press(&mut a, K::Enter);
+        let path = a.b.store.home.join("chatgpt.json");
+        std::fs::write(&path, "{}").unwrap();
+        press(&mut a, K::Char('d'));
+        press(&mut a, K::Esc);
+        assert!(path.exists());
+        press(&mut a, K::Char('d'));
+        press(&mut a, K::Char('y'));
+        assert!(!path.exists());
     }
     #[test]
     fn undo_turn_requires_confirmation_for_external_changes_even_if_latest_edit_is_local() {

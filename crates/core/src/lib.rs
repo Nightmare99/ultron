@@ -82,7 +82,7 @@ struct Shared {
     approved_shell: std::sync::atomic::AtomicBool,
     jobs: Mutex<BTreeMap<String, jobs::Job>>,
     runs: Mutex<BTreeMap<String, agents::Run>>,
-    slots: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
+    slots: Mutex<Option<(usize, Arc<tokio::sync::Semaphore>)>>,
     reads: Mutex<BTreeMap<PathBuf, String>>,
 }
 #[derive(Clone)]

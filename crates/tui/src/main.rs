@@ -40,14 +40,12 @@ struct Args {
     check_update: bool,
     #[arg(long)]
     no_motion: bool,
-    /// Suppress browser launch for login or config
+    /// Suppress browser launch for login
     #[arg(long)]
     no_browser: bool,
     /// Paste a hidden loopback URL for remote login
     #[arg(long)]
     manual: bool,
-    #[arg(long, default_value_t = 0)]
-    port: u16,
     #[arg(trailing_var_arg = true)]
     prompt: Vec<String>,
 }
@@ -76,14 +74,12 @@ async fn main() -> Result<()> {
     let mut args = Args::parse();
     // trailing_var_arg retains flags after the command verb.
     if let Some(verb) = args.prompt.first().cloned()
-        && (login(&verb).is_some() || verb == "config")
+        && login(&verb).is_some()
     {
-        let mut flags = args.prompt.drain(1..);
-        while let Some(flag) = flags.next() {
+        for flag in args.prompt.drain(1..) {
             match flag.as_str() {
                 "--manual" => args.manual = true,
                 "--no-browser" => args.no_browser = true,
-                "--port" => args.port = flags.next().context("Missing port")?.parse()?,
                 _ => bail!("Unknown option {flag}"),
             }
         }
@@ -141,8 +137,8 @@ async fn main() -> Result<()> {
     b.yolo = args.yolo;
     let cmd = args.prompt.join(" ");
     match cmd.as_str() {
-        "" => return app::start(b, args.no_motion).await,
-        "config" => return config::serve(b.store, args.port, args.no_browser).await,
+        "" | "config" | "settings" => return app::start(b, args.no_motion, !cmd.is_empty()).await,
+        _ if cmd.starts_with("config ") => bail!("Use ultron config to open terminal settings"),
         "refresh" => {
             println!("{}", b.refresh_models("chatgpt").await?.join("\n"));
             return Ok(());

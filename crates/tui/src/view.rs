@@ -650,6 +650,10 @@ pub fn render(f: &mut Frame, a: &mut App) {
         editor.render(f, &a.b);
         return;
     }
+    if let Some(p) = &a.preferences {
+        p.render(f, &a.b);
+        return;
+    }
     let width = w;
     let x = 0;
     let path =
@@ -866,7 +870,7 @@ pub fn render(f: &mut Frame, a: &mut App) {
     } else if a.png.is_some() {
         "◈  PNG attached".into()
     } else if width >= 58 {
-        "↵ send    / commands    F5 compose    F7 models".into()
+        "↵ send    / commands    F5 compose    F7 models    F8 settings".into()
     } else {
         "↵ send   / commands".into()
     };

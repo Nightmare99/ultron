@@ -42,7 +42,7 @@ Conversations live in `~/.ultron/sessions/`. Ultron copies older per-workspace s
 
 ## Providers
 
-Run `ultron config` to open the loopback settings page. It lists accounts and model names, supports login and disconnect, and edits the default model and advanced JSON settings. Stop it with Ctrl+C. In the terminal, type `/model` and select a model after signing in. A provider prefix distinguishes an account from a separate API key.
+Open **F8**, `/settings`, `/config` or `ultron config` for terminal settings. Use ↑ and ↓ to choose a section, Enter to open it and Esc to go back. Accounts supports sign-in, model refresh and disconnect. Choose Models to select a model after signing in. A provider prefix distinguishes an account from a separate API key.
 
 | Model prefix | Setup |
 | --- | --- |
@@ -58,13 +58,13 @@ Run `ultron config` to open the loopback settings page. It lists accounts and mo
 
 ### Configuring models without leaving the terminal
 
-Open **F7**, `/model` or `/config`. Press `/` to filter, Enter to select, `a` to add, `e` to edit or `d` to remove local settings. Press `r` on an account model to refresh its catalog. You can also run `/refresh chatgpt`, `/refresh copilot` or `/refresh antigravity`. The CLI equivalent is `ultron refresh chatgpt`.
+Open **F7** or `/model`. Press `/` to filter, Enter to select, `a` to add, `e` to edit or `d` to remove local settings. Press `r` on an account model to refresh its catalog. You can also run `/refresh chatgpt`, `/refresh copilot` or `/refresh antigravity`. The CLI equivalent is `ultron refresh chatgpt`.
 
 Move between fields with Tab or ↑ and ↓. Use ← and → for enumerated values. Ctrl+U clears a text field. Enter saves and selects the model. Esc backs out. The form supports provider, model ID, optional alias, effort, API base URL, environment variable name for the key, context and output limits, timeout, temperature and the Copilot endpoint. Account logins use their own host and credentials. ChatGPT controls output limits and sampling.
 
 Use `/effort` to see the selected model’s levels, `/effort high` to select one, and `/effort default` to remove the override. Discovered account levels take precedence over family defaults. For custom IDs, the server decides which settings are supported.
 
-For remote access, `ultron openai-login --manual --no-browser` accepts the complete callback URL at a hidden prompt. Google login also accepts these flags. Keep callback URLs private. `ultron config --port 8080 --no-browser` serves settings on loopback.
+For remote access, `ultron openai-login --manual --no-browser` accepts the complete callback URL at a hidden prompt. Google login also accepts these flags. Keep callback URLs private.
 
 ## Working in the terminal
 
@@ -85,6 +85,8 @@ For remote access, `ultron openai-login --manual --no-browser` accepts the compl
 
 ## Configuration and extensions
 
+In Settings, select Tools to toggle individual tools. Shell rules and MCP servers support `a` to add, `e` to edit and `d` to delete. MCP arguments use a JSON array of strings. Environment variables and HTTP headers use JSON objects with string values. These values are stored locally in plain text. Subagent concurrency changes take effect after existing subagents finish.
+
 State lives under `~/.ultron` or `ULTRON_HOME`. A minimal `config.json` can look like this.
 
 ```json
@@ -98,6 +100,8 @@ State lives under `~/.ultron` or `ULTRON_HOME`. A minimal `config.json` can look
   "subagents": {"max_concurrent": 3, "timeout_seconds": 900, "max_tokens": 200000, "repeated_failure_limit": 3},
   "max_turns": 80,
   "compact_bytes": 320000,
+  "compact_percent": 80,
+  "keep_recent_turns": 4,
   "blocked_commands": ["git push --force"],
   "disabled_tools": [],
   "mcp": {}

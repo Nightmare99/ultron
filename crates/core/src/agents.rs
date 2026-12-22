@@ -212,16 +212,17 @@ pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
         t.emit(Event::Notice(format!("Starting {name}")));
         let mut child = t.clone();
         let limits = t.app.settings.subagents.clone().lower(a);
-        let slots = t
-            .app
-            .shared
-            .slots
-            .get_or_init(|| {
-                Arc::new(tokio::sync::Semaphore::new(
-                    limits.max_concurrent.clamp(1, 128),
-                ))
-            })
-            .clone();
+        let slots = {
+            let mut pool = t.app.shared.slots.lock().unwrap();
+            let limit = limits.max_concurrent.clamp(1, 128);
+            let (size, slots) =
+                pool.get_or_insert_with(|| (limit, Arc::new(tokio::sync::Semaphore::new(limit))));
+            if *size != limit && Arc::strong_count(slots) == 1 {
+                *size = limit;
+                *slots = Arc::new(tokio::sync::Semaphore::new(limit));
+            }
+            slots.clone()
+        };
         let progress = Arc::new(Mutex::new(Progress {
             limits: limits.clone(),
             ..Default::default()

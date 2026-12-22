@@ -1,4 +1,5 @@
 //! Terminal settings, with drafts that are saved only on confirmation.
+use crate::config::Section;
 use crate::view::{BG, FG, GOOD, RED, SUB, SURFACE, accent, color, draw};
 use anyhow::{Context, Result, ensure};
 use crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M};
@@ -39,6 +40,7 @@ const LOOK_FIELDS: &[&str] = &[
 ];
 #[derive(PartialEq)]
 enum Mode {
+    Form(Section),
     List,
     Model,
     Appearance,
@@ -77,6 +79,14 @@ fn number<T: std::str::FromStr>(s: &str, name: &str) -> Result<Option<T>> {
     ))
 }
 impl Editor {
+    pub fn form(b: &Backend, section: Section, old: Option<String>) -> Self {
+        let mut e = Self::models(b);
+        e.mode = Mode::Form(section);
+        e.values = section.draft(&b.settings, old.as_deref());
+        e.original = old;
+        e.end();
+        e
+    }
     pub fn models(b: &Backend) -> Self {
         let items = b.models();
         let selected = items.iter().position(|v| v == &b.model).unwrap_or(0);
@@ -162,6 +172,7 @@ impl Editor {
     }
     fn options(&self) -> Vec<&str> {
         match (&self.mode, self.field) {
+            (Mode::Form(s), i) => s.options(i),
             (Mode::Model, 0) => PROVIDERS.split_whitespace().collect(),
             (Mode::Model, 3) => self.levels.iter().map(String::as_str).collect(),
             (Mode::Model, 10) => vec!["auto", "chat", "responses"],
@@ -175,6 +186,9 @@ impl Editor {
         }
     }
     fn fixed(&self) -> bool {
+        if let Mode::Form(s) = self.mode {
+            return !s.options(self.field).is_empty();
+        }
         matches!(
             (&self.mode, self.field),
             (Mode::Model, 0 | 3 | 10) | (Mode::Appearance, 4)
@@ -204,6 +218,7 @@ impl Editor {
         let mut s = b.store.settings()?;
         let v = &self.values;
         match self.mode {
+            Mode::Form(section) => section.save(&mut s, self.original.as_deref(), v)?,
             Mode::Appearance => {
                 ensure!(color(&v[0]).is_some(), "Use a named theme or #RRGGBB");
                 ensure!(
@@ -349,7 +364,7 @@ impl Editor {
             }
         }
         b.store.configure(&s)?;
-        if self.mode != Mode::Appearance {
+        if !matches!(self.mode, Mode::Appearance | Mode::Form(_)) {
             b.model = s.model.clone()
         }
         b.settings = s;
@@ -496,6 +511,7 @@ impl Editor {
         let list = matches!(self.mode, Mode::List | Mode::Delete);
         let title = match self.mode {
             Mode::List | Mode::Delete => "Models",
+            Mode::Form(s) => s.title(),
             Mode::Appearance => "Appearance",
             Mode::Model if self.original.is_some() => "Edit model",
             _ => "Add model",
@@ -521,6 +537,8 @@ impl Editor {
                 .as_ref()
                 .map(|q| format!("Search   {q}▏"))
                 .unwrap_or_else(|| format!("●  {}     / filter     t appearance", b.model))
+        } else if let Mode::Form(s) = self.mode {
+            s.hint(self.field).into()
         } else if self.mode == Mode::Appearance {
             "Named colors or #RRGGBB   ·   Logo accepts face, off or an absolute PNG path".into()
         } else {
@@ -552,7 +570,9 @@ impl Editor {
                     draw(f, end, y, 10, effort, SUB)
                 }
             } else {
-                let labels = if self.mode == Mode::Model {
+                let labels = if let Mode::Form(s) = self.mode {
+                    s.labels()
+                } else if self.mode == Mode::Model {
                     MODEL_FIELDS
                 } else {
                     LOOK_FIELDS
@@ -573,7 +593,13 @@ impl Editor {
                         first = val.ceil_char_boundary(first + 1)
                     }
                 }
-                let display = if val.is_empty() && !active {
+                let display = if self.mode == Mode::Form(Section::Servers)
+                    && i == 5
+                    && !active
+                    && val != "{}"
+                {
+                    "••••••"
+                } else if val.is_empty() && !active {
                     "—"
                 } else {
                     &val[first..]

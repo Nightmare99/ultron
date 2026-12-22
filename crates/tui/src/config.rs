@@ -1,125 +1,599 @@
-use super::*;
-use axum::{Json, Router, http::header, response::Html, routing::get};
+//! Settings navigation. Drafts use the same editor as model and theme settings.
+use crate::{
+    settings::Editor,
+    view::{FG, GOOD, RED, SUB, SURFACE, accent, draw},
+};
+use Section::*;
+use anyhow::{Context, Result, ensure};
+use crossterm::event::KeyCode as K;
+use ratatui::{prelude::*, widgets::Block};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
-use ultron_core::Settings;
+use std::collections::BTreeMap;
+use ultron_core::{Backend, Settings, builtin_tools};
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Section {
+    Models,
+    Accounts,
+    Appearance,
+    Agent,
+    Specialists,
+    Tools,
+    Shell,
+    Servers,
+    Logging,
+}
+const MENU: &[(Section, &str, &str)] = &[
+    (
+        Models,
+        "Models",
+        "Default model, reasoning effort and endpoints",
+    ),
+    (
+        Accounts,
+        "Accounts",
+        "Sign in, refresh models or disconnect",
+    ),
+    (Appearance, "Appearance", "Colors, logo, title and motion"),
+    (Agent, "Conversation", "Turn limits and context compaction"),
+    (
+        Specialists,
+        "Subagents",
+        "Concurrency, timeouts and token limits",
+    ),
+    (Tools, "Tools", "Enable or disable built-in tools"),
+    (
+        Shell,
+        "Shell rules",
+        "Block commands containing specific text",
+    ),
+    (
+        Servers,
+        "MCP servers",
+        "Local processes and remote connections",
+    ),
+    (
+        Logging,
+        "Logging",
+        "Diagnostic level, file size and retention",
+    ),
+];
+const PROVIDERS: [(&str, &str, &str); 3] = [
+    ("chatgpt", "OpenAI · ChatGPT", "/openai-login"),
+    ("copilot", "GitHub Copilot", "/copilot-login"),
+    (
+        "antigravity",
+        "Google Antigravity · unofficial",
+        "/antigravity-login",
+    ),
+];
+fn on(v: bool) -> String {
+    if v { "on" } else { "off" }.into()
+}
+fn connected(b: &Backend, key: &str) -> bool {
+    b.store.home.join(format!("{key}.json")).is_file()
+}
+fn number(v: &str, label: &str, min: usize, max: usize) -> Result<usize> {
+    let n = v
+        .trim()
+        .parse::<usize>()
+        .with_context(|| format!("Enter a number for {label}"))?;
+    ensure!((min..=max).contains(&n), "{label} must be in {min}–{max}");
+    Ok(n)
+}
+impl Section {
+    pub fn title(self) -> &'static str {
+        MENU.iter().find(|m| m.0 == self).unwrap().1
+    }
+    pub fn labels(self) -> &'static [&'static str] {
+        match self {
+            Agent => &[
+                "Max turns",
+                "Fallback bytes",
+                "Compact at (%)",
+                "Keep recent turns",
+            ],
+            Specialists => &[
+                "Parallel agents",
+                "Timeout (s)",
+                "Token budget",
+                "Failure limit",
+            ],
+            Logging => &["Enabled", "Level", "File size (MB)", "Backups"],
+            Shell => &["Blocked text"],
+            Servers => &[
+                "Name",
+                "Enabled",
+                "Transport",
+                "Command or URL",
+                "Arguments",
+                "Env or headers",
+            ],
+            _ => unreachable!(),
+        }
+    }
+    pub fn hint(self, field: usize) -> &'static str {
+        match self {
+            Agent => [
+                "Maximum model rounds per request",
+                "Size threshold when the model window is unknown",
+                "50–99% of the model window",
+                "1–20 turns, subject to available space",
+            ][field],
+            Specialists => "Limits apply to new subagents.",
+            Logging => "Local metadata only   ·   1–100 MB per file   ·   0–10 backups",
+            Shell => "Block matching command fragments, including in YOLO mode.",
+            Servers => match field {
+                4 => r#"stdio only · JSON array, e.g. ["--port","8000"]"#,
+                5 => r#"JSON object of strings · stored locally in plain text"#,
+                _ => "stdio uses a command. HTTP and SSE use a URL.",
+            },
+            _ => "",
+        }
+    }
+    pub fn options(self, i: usize) -> Vec<&'static str> {
+        match (self, i) {
+            (Logging, 0) | (Servers, 1) => vec!["on", "off"],
+            (Logging, 1) => vec!["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+            (Servers, 2) => vec!["stdio", "http", "sse"],
+            _ => vec![],
+        }
+    }
+    pub fn draft(self, s: &Settings, old: Option<&str>) -> Vec<String> {
+        match self {
+            Agent => vec![
+                s.max_turns.to_string(),
+                s.compact_bytes.to_string(),
+                s.compact_percent.to_string(),
+                s.keep_recent_turns.to_string(),
+            ],
+            Specialists => {
+                let a = &s.subagents;
+                vec![
+                    a.max_concurrent.to_string(),
+                    a.timeout_seconds.to_string(),
+                    a.max_tokens.to_string(),
+                    a.repeated_failure_limit.to_string(),
+                ]
+            }
+            Logging => {
+                let l = &s.logging;
+                vec![
+                    on(l.enabled),
+                    l.level.clone(),
+                    l.max_file_size_mb.to_string(),
+                    l.backup_count.to_string(),
+                ]
+            }
+            Shell => vec![old.unwrap_or_default().into()],
+            Servers => {
+                let cfg = old.and_then(|n| s.mcp.get(n)).unwrap_or(&Value::Null);
+                let remote = cfg["url"].is_string();
+                let transport = if !remote {
+                    "stdio"
+                } else if cfg["transport"] == "sse" {
+                    "sse"
+                } else {
+                    "http"
+                };
+                let endpoint = if remote { "url" } else { "command" };
+                let vars = if remote { "headers" } else { "env" };
+                vec![
+                    old.unwrap_or_default().into(),
+                    on(cfg["enabled"] != false),
+                    transport.into(),
+                    cfg[endpoint].as_str().unwrap_or_default().into(),
+                    cfg.get("args").unwrap_or(&json!([])).to_string(),
+                    cfg.get(vars).unwrap_or(&json!({})).to_string(),
+                ]
+            }
+            _ => unreachable!(),
+        }
+    }
+    pub fn save(self, s: &mut Settings, old: Option<&str>, v: &[String]) -> Result<()> {
+        let n = |i: usize, min, max| number(&v[i], self.labels()[i], min, max);
+        match self {
+            Agent => {
+                s.max_turns = n(0, 1, usize::MAX)?;
+                s.compact_bytes = n(1, 1, usize::MAX)?;
+                s.compact_percent = n(2, 50, 99)?;
+                s.keep_recent_turns = n(3, 1, 20)?;
+            }
+            Specialists => {
+                let a = &mut s.subagents;
+                a.max_concurrent = n(0, 1, 128)?;
+                a.timeout_seconds = n(1, 1, u32::MAX as usize)? as u64;
+                a.max_tokens = n(2, 1, usize::MAX)? as u64;
+                a.repeated_failure_limit = n(3, 1, usize::MAX)?;
+            }
+            Logging => {
+                let l = &mut s.logging;
+                l.enabled = v[0] == "on";
+                l.level = v[1].clone();
+                l.max_file_size_mb = n(2, 1, 100)? as u64;
+                l.backup_count = n(3, 0, 10)?;
+            }
+            Shell => {
+                ensure!(!v[0].trim().is_empty(), "Enter a command fragment");
+                ensure!(
+                    old == Some(&v[0]) || !s.blocked_commands.contains(&v[0]),
+                    "Rule already exists"
+                );
+                if let Some(key) = old {
+                    *s.blocked_commands
+                        .iter_mut()
+                        .find(|r| *r == key)
+                        .context("Rule has changed")? = v[0].clone()
+                } else {
+                    s.blocked_commands.push(v[0].clone())
+                }
+            }
+            Servers => {
+                let name = v[0].trim();
+                ensure!(
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
+                    "Use letters, digits, _ or - for the server name"
+                );
+                ensure!(
+                    old == Some(name) || !s.mcp.contains_key(name),
+                    "Server already exists"
+                );
+                let endpoint = v[3].trim();
+                ensure!(!endpoint.is_empty(), "Enter a command or URL");
+                let vars: BTreeMap<String, String> =
+                    serde_json::from_str(&v[5]).context("Use a JSON object with string values")?;
+                let args: Vec<String> =
+                    serde_json::from_str(&v[4]).context("Use a JSON array of strings")?;
+                let mut cfg = if v[2] == "stdio" {
+                    json!({"command":endpoint,"args":args,"env":vars})
+                } else {
+                    ensure!(args.is_empty(), "Remove arguments for a remote server");
+                    ensure!(
+                        endpoint.starts_with("https://") || endpoint.starts_with("http://"),
+                        "Enter an HTTP or HTTPS URL"
+                    );
+                    json!({"url":endpoint,"transport":v[2],"headers":vars})
+                };
+                cfg["enabled"] = json!(v[1] == "on");
+                if let Some(key) = old {
+                    let prev = s.mcp.remove(key).context("Server has changed")?;
+                    if let Some(fields) = prev.as_object() {
+                        for (key, value) in fields {
+                            if !matches!(
+                                key.as_str(),
+                                "command"
+                                    | "args"
+                                    | "env"
+                                    | "url"
+                                    | "transport"
+                                    | "headers"
+                                    | "enabled"
+                            ) {
+                                cfg[key] = value.clone();
+                            }
+                        }
+                    }
+                }
+                s.mcp.insert(name.into(), cfg);
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+}
+pub enum Action {
+    Stay,
+    Close,
+    Edit(Editor),
+    Launch(String),
+}
 #[derive(Default)]
-struct Login {
-    message: String,
-    task: Option<tokio::task::AbortHandle>,
+pub struct Preferences {
+    menu: usize,
+    inside: bool,
+    row: usize,
+    confirm: bool,
+    error: String,
 }
-type Progress = Arc<Mutex<Login>>;
-
-async fn account_action(store: Store, state: Progress, action: Value) -> Result<String> {
-    let p = action["provider"]
-        .as_str()
-        .context("Select an account")?
-        .to_string();
-    anyhow::ensure!(
-        matches!(p.as_str(), "chatgpt" | "antigravity" | "copilot"),
-        "Unsupported provider"
-    );
-    let mut login = state.lock().unwrap();
-    if let Some(old) = login.task.take() {
-        old.abort()
+impl Preferences {
+    fn items(&self, b: &Backend) -> Vec<(String, String)> {
+        let s = &b.settings;
+        if !self.inside {
+            return MENU
+                .iter()
+                .map(|(section, label, _)| {
+                    (
+                        (*label).into(),
+                        match section {
+                            Models => b.model.clone(),
+                            Accounts => format!(
+                                "{} connected",
+                                PROVIDERS.iter().filter(|p| connected(b, p.0)).count()
+                            ),
+                            Appearance => s.theme.clone(),
+                            Agent => format!(
+                                "{}% · keep {} turns",
+                                s.compact_percent, s.keep_recent_turns
+                            ),
+                            Specialists => format!("{} parallel", s.subagents.max_concurrent),
+                            Tools => format!(
+                                "{} enabled",
+                                builtin_tools()
+                                    .filter(|t| !s.disabled_tools.iter().any(|n| n == t))
+                                    .count()
+                            ),
+                            Shell => format!("{} blocked", s.blocked_commands.len()),
+                            Servers => format!("{} configured", s.mcp.len()),
+                            Logging => {
+                                if s.logging.enabled {
+                                    s.logging.level.clone()
+                                } else {
+                                    "off".into()
+                                }
+                            }
+                        },
+                    )
+                })
+                .collect();
+        }
+        match MENU[self.menu].0 {
+            Accounts => PROVIDERS
+                .iter()
+                .map(|(key, label, _)| {
+                    (
+                        (*label).into(),
+                        if connected(b, key) {
+                            "connected"
+                        } else {
+                            "sign in"
+                        }
+                        .into(),
+                    )
+                })
+                .collect(),
+            Tools => builtin_tools()
+                .map(|tool| (tool.into(), on(!s.disabled_tools.iter().any(|n| n == tool))))
+                .collect(),
+            Shell => s
+                .blocked_commands
+                .iter()
+                .map(|v| (v.clone(), String::new()))
+                .collect(),
+            Servers => s
+                .mcp
+                .iter()
+                .map(|(k, v)| (k.clone(), on(v["enabled"] != false)))
+                .collect(),
+            _ => unreachable!(),
+        }
     }
-    if action["disconnect"] == true {
-        store.logout(&p)?;
-        login.message = format!("Disconnected {p}");
-        return Ok(login.message.clone());
+    pub fn key(&mut self, b: &mut Backend, k: K) -> Action {
+        self.error.clear();
+        match self.handle(b, k) {
+            Ok(a) => a,
+            Err(e) => {
+                self.error = e.to_string();
+                Action::Stay
+            }
+        }
     }
-    if action["cancel"] == true {
-        login.message = "Login cancelled".into();
-        return Ok(login.message.clone());
+    fn handle(&mut self, b: &mut Backend, k: K) -> Result<Action> {
+        let items = self.items(b);
+        let section = MENU[self.menu].0;
+        let index = if self.inside {
+            &mut self.row
+        } else {
+            &mut self.menu
+        };
+        let last = items.len().saturating_sub(1);
+        *index = (*index).min(last);
+        if self.confirm {
+            self.confirm = false;
+            if k != K::Char('y') {
+                return Ok(Action::Stay);
+            }
+            let key = &items[self.row].0;
+            let mut s = b.store.settings()?;
+            match section {
+                Accounts => {
+                    b.store.logout(PROVIDERS[self.row].0)?;
+                    return Ok(Action::Stay);
+                }
+                Servers => {
+                    s.mcp.remove(key);
+                }
+                Shell => s.blocked_commands.retain(|v| v != key),
+                _ => unreachable!(),
+            }
+            b.store.configure(&s)?;
+            b.settings = s;
+            self.row = self.row.min(last.saturating_sub(1));
+            return Ok(Action::Stay);
+        }
+        match k {
+            K::Esc | K::Left => {
+                if self.inside {
+                    self.inside = false
+                } else {
+                    return Ok(Action::Close);
+                }
+            }
+            K::Home => *index = 0,
+            K::End => *index = last,
+            K::Up | K::BackTab | K::PageUp => {
+                *index = index.saturating_sub(if k == K::PageUp { 8 } else { 1 })
+            }
+            K::Down | K::Tab | K::PageDown => {
+                *index = (*index + if k == K::PageDown { 8 } else { 1 }).min(last)
+            }
+            K::Enter | K::Right if !self.inside => match section {
+                Models => return Ok(Action::Edit(Editor::models(b))),
+                Appearance => return Ok(Action::Edit(Editor::appearance(b))),
+                Agent | Specialists | Logging => {
+                    return Ok(Action::Edit(Editor::form(b, section, None)));
+                }
+                _ => {
+                    self.inside = true;
+                    self.row = 0;
+                }
+            },
+            _ if !self.inside => {}
+            K::Char('a') if matches!(section, Shell | Servers) => {
+                return Ok(Action::Edit(Editor::form(b, section, None)));
+            }
+            _ if items.is_empty() => {}
+            K::Char('d') if matches!(section, Shell | Servers | Accounts) => self.confirm = true,
+            K::Enter | K::Char('r') if section == Accounts => {
+                let (provider, _, login) = PROVIDERS[self.row];
+                return Ok(Action::Launch(if k == K::Enter {
+                    login.into()
+                } else {
+                    format!("/refresh {provider}")
+                }));
+            }
+            K::Enter | K::Char(' ')
+                if section == Tools || section == Servers && k == K::Char(' ') =>
+            {
+                let name = &items[self.row].0;
+                let mut s = b.store.settings()?;
+                if section == Servers {
+                    let cfg = s.mcp.get_mut(name).context("Server has changed")?;
+                    ensure!(cfg.is_object(), "Edit the server first");
+                    cfg["enabled"] = json!(cfg["enabled"] == false);
+                } else if s.disabled_tools.contains(name) {
+                    s.disabled_tools.retain(|t| t != name)
+                } else {
+                    s.disabled_tools.push(name.clone())
+                }
+                b.store.configure(&s)?;
+                b.settings = s;
+            }
+            K::Enter | K::Char('e') if matches!(section, Shell | Servers) => {
+                return Ok(Action::Edit(Editor::form(
+                    b,
+                    section,
+                    Some(items[self.row].0.clone()),
+                )));
+            }
+            _ => {}
+        }
+        Ok(Action::Stay)
     }
-    let accepted = action["accepted"] == true && p == "antigravity";
-    login.message = format!("Connecting {p}…");
-    let progress = state.clone();
-    let backend = Backend::open(store)?;
-    let handle = tokio::spawn(async move {
-        if action["refresh"] == true {
-            let result = backend.refresh_models(&p).await;
-            progress.lock().unwrap().message = match result {
-                Ok(m) => format!("Refreshed {} {p} models", m.len()),
-                Err(e) => format!("{e:#}"),
+    pub fn render(&self, f: &mut Frame, b: &Backend) {
+        let Rect {
+            width: w,
+            height: h,
+            ..
+        } = f.area();
+        let c = accent(&b.settings);
+        let items = self.items(b);
+        let (section, label, hint) = MENU[self.menu];
+        let index = if self.inside { self.row } else { self.menu };
+        let cap = (h - 6) as usize;
+        let step = if !self.inside && cap >= items.len() * 2 {
+            2
+        } else {
+            1
+        };
+        let start = (index + 1).saturating_sub(cap);
+        let title = if self.inside {
+            format!("Settings   /   {label}")
+        } else {
+            "Settings".into()
+        };
+        draw(f, 2, 0, w - 3, &title, c);
+        if w > 50 {
+            let page = format!("{} / {}", (index + 1).min(items.len()), items.len());
+            draw(f, w - 13, 0, 11, &page, SUB)
+        }
+        if items.is_empty() {
+            draw(f, 2, 3, w - 3, "Press a to add the first entry", SUB)
+        }
+        for (i, (key, val)) in items.iter().enumerate().skip(start).take(cap) {
+            let active = i == index;
+            let y = 2 + ((i - start) * step) as u16;
+            if active {
+                f.render_widget(Block::default().bg(SURFACE), Rect::new(0, y, w, 1));
+                draw(f, 0, y, 1, "▎", c)
+            }
+            let split = if val.is_empty() {
+                w
+            } else if !self.inside {
+                (w / 2).clamp(13, 24)
+            } else {
+                w.saturating_sub(if section == Accounts { 12 } else { 6 })
             };
-            return;
+            draw(f, 2, y, split - 2, key, if active { c } else { FG });
+            if split < w {
+                draw(
+                    f,
+                    split,
+                    y,
+                    w - split - 1,
+                    val,
+                    if matches!(val.as_str(), "on" | "connected") {
+                        GOOD
+                    } else {
+                        SUB
+                    },
+                )
+            }
         }
-        let (tx, mut rx) = channel();
-        let future = backend.login(&p, tx);
-        tokio::pin!(future);
-        loop {
-            tokio::select! {
-            result=&mut future=>{
-            progress.lock().unwrap().message=result.unwrap_or_else(|e|format!("{e:#}"));break
+        let actions = if self.confirm {
+            if section == Accounts {
+                "Disconnect?   y confirm   Esc cancel"
+            } else {
+                "Delete?   y confirm   Esc cancel"
             }
-            Some(event)=rx.recv()=>match event{
-            Event::Notice(text)=>progress.lock().unwrap().message=text,
-            Event::Question{reply,..}=>{let _=reply.send(if accepted{"yes"}else{"no"}.into());}
-            _=>{}
+        } else if !self.inside {
+            "↑ ↓ choose    Enter open    Esc close"
+        } else {
+            match section {
+                Accounts => "Enter sign in   r refresh   d disconnect   Esc back",
+                Tools => "Space toggle   Esc back",
+                Servers => "a add   e edit   Space toggle   d delete   Esc back",
+                _ => "a add   e edit   d delete   Esc back",
             }
-            }
-        }
-    });
-    login.task = Some(handle.abort_handle());
-    Ok(login.message.clone())
-}
-fn routes(store: Store, path: &str) -> Router {
-    let s = store.clone();
-    let store_for_accounts = s.clone();
-    let store_for_login = s.clone();
-    let api = get(move || async move { store.settings().map(Json).map_err(|e| e.to_string()) })
-        .post(move |Json(cfg): Json<Settings>| async move {
-            if cfg.max_turns == 0 || cfg.compact_bytes == 0 || cfg.model.trim().is_empty() {
-                return Err("Set a model, positive turns and positive context limit".to_string());
-            }
-            s.configure(&cfg)
-                .map(|_| "Saved · restart Ultron to apply")
-                .map_err(|e| e.to_string())
-        });
-    // Each launch uses a fresh local capability. Never send account tokens to JS.
-    let state: Progress = Default::default();
-    let current = state.clone();
-    let page = get(|| async {
-        let headers = [
-            (header::X_FRAME_OPTIONS, "DENY"),
-            (header::CACHE_CONTROL, "no-store"),
-        ];
-        (headers, Html(include_str!("config.html")))
-    });
-    let accounts = get(move || async move {
-        let available = ["chatgpt", "copilot", "antigravity"].map(|p| {
-            let connected = store_for_accounts.home.join(format!("{p}.json")).is_file();
-            json!({"provider":p,"connected":connected})
-        });
-        let login = current.lock().unwrap();
-        let busy = login.task.as_ref().is_some_and(|t| !t.is_finished());
-        Json(json!({
-            "accounts":available,
-            "models":store_for_accounts.models(),
-            "message":login.message,"busy":busy
-        }))
-    })
-    .post(move |Json(request): Json<Value>| async move {
-        account_action(store_for_login, state, request)
-            .await
-            .unwrap_or_else(|e| e.to_string())
-    });
-    Router::new()
-        .route(&format!("{path}/"), page)
-        .route(&format!("{path}/settings"), api)
-        .route(&format!("{path}/accounts"), accounts)
-}
-pub async fn serve(store: Store, port: u16, no_browser: bool) -> Result<()> {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    let address = listener.local_addr()?;
-    let path = format!("/{}", uuid::Uuid::new_v4());
-    let url = format!("http://{address}{path}/");
-    println!("Open {url}\nPress Ctrl+C to stop");
-    if !no_browser && std::env::var_os("ULTRON_NO_BROWSER").is_none() {
-        let _ = webbrowser::open(&url);
+        };
+        draw(
+            f,
+            2,
+            h - 3,
+            w - 3,
+            if self.error.is_empty() {
+                hint
+            } else {
+                &self.error
+            },
+            if self.error.is_empty() { SUB } else { RED },
+        );
+        draw(
+            f,
+            2,
+            h - 2,
+            w - 3,
+            actions,
+            if self.confirm { RED } else { c },
+        );
     }
-    axum::serve(listener, routes(store, &path)).await?;
-    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn server_drafts_round_trip_and_validate_before_replacing() {
+        let mut s = Settings::default();
+        let mut v = Servers.draft(&s, None);
+        v[0] = "example".into();
+        v[3] = "node".into();
+        v[4] = r#"["server.js"]"#.into();
+        Servers.save(&mut s, None, &v).unwrap();
+        assert_eq!(Servers.draft(&s, Some("example")), v);
+        v[5] = "invalid".into();
+        assert!(Servers.save(&mut s, Some("example"), &v).is_err());
+        assert_eq!(s.mcp["example"]["command"], "node");
+    }
 }

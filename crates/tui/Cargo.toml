@@ -15,9 +15,6 @@ unicode-width="0.2"
 arboard="3"
 image={version="0.25",default-features=false,features=["png"]}
 
-axum = "0.8"
-webbrowser = "1"
-uuid = {version="1", features=["v4"]}
 tui-markdown = "0.3.15"
 unicode-segmentation = "1.14.0"
 rpassword = "7.5.5"
