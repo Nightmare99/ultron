@@ -141,7 +141,11 @@ const SPECS: &[(&str, &str, &str)] = &[
         "index? match? content? status? active_form?",
     ),
     ("todo_read", "Read plan", ""),
-    ("notify", "Send progress to user", "message"),
+    (
+        "notify",
+        "Send a concise progress update without emoji, icons or decorative prefixes",
+        "message",
+    ),
     (
         "ask_user",
         "Ask for input with 2–10 choices, or a free-form answer",
@@ -413,11 +417,42 @@ fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
     }
     Ok(out)
 }
+// Remove whole graphemes so joined emoji, flags and keycaps leave no residue.
+// Bare digits, # and * are valid text even though Unicode marks them Emoji.
+fn notification_text(message: &str) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    static PICTOGRAPH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"[\p{Extended_Pictographic}\p{Emoji_Presentation}\p{Emoji_Modifier}\x{20E3}]",
+        )
+        .unwrap()
+    });
+    let mut clean = String::with_capacity(message.len());
+    let mut removed = false;
+    for cluster in message.graphemes(true) {
+        if PICTOGRAPH.is_match(cluster) && !matches!(cluster, "©" | "®" | "™") {
+            removed = true;
+            continue;
+        }
+        if removed
+            && clean.ends_with(' ')
+            && (cluster == " " || matches!(cluster, "." | "," | "!" | "?" | ":" | ";"))
+        {
+            clean.pop();
+        }
+        clean.push_str(cluster);
+        removed = false;
+    }
+    clean.trim().to_owned()
+}
+
 async fn dispatch(t: &Turn, n: &str, a: V) -> Result<String> {
     let s = &t.app.store;
     match n {
         "notify" => {
-            t.emit(Event::Notice(arg(&a, "message")?.into()));
+            let message = notification_text(arg(&a, "message")?);
+            ensure!(!message.is_empty(), "Provide a text update without emoji");
+            t.emit(Event::Notice(message));
             Ok("Sent".into())
         }
         "ask_user" => {
@@ -528,6 +563,18 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn notification_preserves_markdown_numbers_and_non_latin_text() {
+        assert_eq!(
+            notification_text("👩🏽‍💻 **Build #42** 🇯🇵 passed ⚠️.\n测试 1️⃣ complete"),
+            "**Build #42** passed.\n测试 complete"
+        );
+        assert_eq!(notification_text("🚀✅"), "");
+        assert_eq!(
+            notification_text("Fix \x60a * b\x60 © 2026"),
+            "Fix \x60a * b\x60 © 2026"
+        );
+    }
     #[tokio::test]
     async fn notify_emits_only_one_notice() {
         let (_dir, mut turn) = fixture();
@@ -538,7 +585,7 @@ mod tests {
             .find(|t| t.name() == "notify")
             .unwrap();
         let result = tool
-            .call(json!({"message":"Ready"}).to_string())
+            .call(json!({"message":"✅ Ready 🚀"}).to_string())
             .await
             .unwrap();
         assert_eq!(result, "Sent");

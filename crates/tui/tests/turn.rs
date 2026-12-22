@@ -65,6 +65,9 @@ fn streaming_round_trip_edit_restore_undo() {
                 .unwrap()
                 .contains("You are ULTRON")
         );
+        let system = req["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("Ultron from the Marvel comics"));
+        assert!(system.contains("Omit emoji"));
         let tools = req["tools"].as_array().unwrap();
         for name in include_str!("clanker-tools.txt").lines() {
             assert!(

@@ -79,7 +79,7 @@ For remote access, `ultron openai-login --manual --no-browser` accepts the compl
 | Adjust behavior | `/effort`, `/theme`, `/motion`, `/config`, `/mcp`, `/workflow`, `/skill`. Effort support depends on the selected model. |
 | Send follow-ups | Submit text during a running turn. Ultron queues it until the next model call or starts another turn when the current reply finishes. |
 | Answer a question | ↑ and ↓ select, Space toggles multiple selections, Enter confirms and Esc cancels when allowed. Shell approval defaults to No. |
-| View output | Markdown replies support headings, emphasis, lists, tables and highlighted code. Notifications appear once. F3 shows activity and `/logs` shows recent diagnostic entries. |
+| View output | Markdown replies support headings, emphasis, lists, tables and highlighted code. Notifications appear once, with emoji removed and a muted slate background. Change the color under `/theme` → Notification bg. F3 shows activity and `/logs` shows recent diagnostic entries. |
 | Continuous work | `/loop GOAL` starts repeated turns. Type `/loop off` to finish the current turn. Ctrl+C interrupts. |
 | Leave | Esc dismisses, Ctrl+C interrupts, Ctrl+D quits. `/reload` relaunches the installed executable. |
 
@@ -108,7 +108,7 @@ Use `/theme` or press `t` in F7 to customize the welcome screen. The default is 
 
 Under `mcp`, give each server a name and either a `command` with `args` and optional `env` for stdio, or a `url` for streamable HTTP. Set `"transport": "sse"` for an SSE endpoint. `/mcp` tests the connections and lists available tools. Configured servers initialize at turn startup. Use trusted servers only.
 
-The [operating prompt](crates/core/src/system.md) comes from Clanker. Workspace `AGENTS.md` guidance is available through the project-instructions tool. User and project `instructions.md` files under `.ultron` and `.clanker` are added automatically. Ultron looks for these extensions under project and personal `.ultron`, then `.clanker` and `.agents` directories.
+The [operating prompt](crates/core/src/system.md) adapts Clanker’s instructions. Replies use the composed, imperious voice of the comics’ Ultron, with dry wit aimed at defects. Ask for a different tone or a specific output format when needed. Workspace `AGENTS.md` guidance is available through the project-instructions tool. User and project `instructions.md` files under `.ultron` and `.clanker` are added automatically. Ultron looks for these extensions under project and personal `.ultron`, then `.clanker` and `.agents` directories.
 
 - `skills/NAME/SKILL.md` holds skill instructions.
 - `workflows/NAME.md` holds a reusable prompt.

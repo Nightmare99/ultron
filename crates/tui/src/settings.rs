@@ -35,6 +35,7 @@ const LOOK_FIELDS: &[&str] = &[
     "Panel",
     "Additions",
     "Deletions",
+    "Notification bg",
 ];
 #[derive(PartialEq)]
 enum Mode {
@@ -105,9 +106,16 @@ impl Editor {
             if s.motion { "on" } else { "off" }.into(),
         ];
         e.values.extend(
-            ["text", "secondary", "panel", "added", "removed"]
-                .iter()
-                .map(|k| s.palette.get(*k).cloned().unwrap_or_default()),
+            [
+                "text",
+                "secondary",
+                "panel",
+                "added",
+                "removed",
+                "notification",
+            ]
+            .iter()
+            .map(|k| s.palette.get(*k).cloned().unwrap_or_default()),
         );
         e.end();
         e
@@ -210,9 +218,16 @@ impl Editor {
                 s.logo = v[2].clone();
                 s.banner = (!v[3].is_empty()).then(|| v[3].clone());
                 s.motion = v[4] == "on";
-                for (k, value) in ["text", "secondary", "panel", "added", "removed"]
-                    .iter()
-                    .zip(&v[5..])
+                for (k, value) in [
+                    "text",
+                    "secondary",
+                    "panel",
+                    "added",
+                    "removed",
+                    "notification",
+                ]
+                .iter()
+                .zip(&v[5..])
                 {
                     if value.is_empty() {
                         s.palette.remove(*k);

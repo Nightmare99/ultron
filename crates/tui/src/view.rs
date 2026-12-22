@@ -40,6 +40,7 @@ struct Palette {
     fg: Color,
     sub: Color,
     panel: Color,
+    notification: Color,
     good: Color,
     red: Color,
 }
@@ -51,6 +52,7 @@ impl Palette {
             fg: get("text", FG),
             sub: get("secondary", SUB),
             panel: get("panel", SURFACE),
+            notification: get("notification", Color::Rgb(22, 32, 39)),
             good: get("added", GOOD),
             red: get("removed", RED),
         }
@@ -366,14 +368,20 @@ fn format_entry(
         return lines;
     }
     let clean = text.replace('\t', "    ");
-    if name != "Ultron ·" {
+    let notice = name == "Notification";
+    if !notice && name != "Ultron ·" {
         lines.push(
             Line::from(name.to_owned())
                 .fg(if name == "You" { accent } else { p.fg })
                 .bold(),
         );
     }
-    if matches!(name, "Ultron" | "Ultron ·") {
+    if notice || matches!(name, "Ultron" | "Ultron ·") {
+        let width = if notice {
+            width.saturating_sub(2).max(1)
+        } else {
+            width
+        };
         let options = tui_markdown::Options::new(Markdown(accent)).table_width(width);
         let parsed = tui_markdown::from_str_with_options(&clean, &options);
         for mut line in parsed.lines {
@@ -389,6 +397,12 @@ fn format_entry(
                 width as usize,
                 &mut lines,
             )
+        }
+    }
+    if notice {
+        for line in &mut lines {
+            line.style.bg = Some(p.notification);
+            line.spans.insert(0, Span::raw(" "));
         }
     }
     lines.push(Line::default());
@@ -764,6 +778,36 @@ pub fn render(f: &mut Frame, a: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn notification_tints_each_wrapped_row_and_keeps_separator_black() {
+        let mut settings = ultron_core::Settings::default();
+        settings
+            .palette
+            .insert("notification".into(), "#1a2128".into());
+        let palette = Palette::new(&settings);
+        let lines = format_entry(
+            "Notification",
+            "**Tests** passed on the second run.",
+            16,
+            CYAN,
+            &palette,
+        );
+        assert!(lines.len() > 2);
+        let area = Rect::new(0, 0, 16, lines.len() as u16);
+        let mut buf = Buffer::empty(area);
+        buf.set_style(area, Style::default().bg(BG));
+        for (row, line) in lines.iter().enumerate() {
+            line.render(Rect::new(0, row as u16, 16, 1), &mut buf);
+        }
+        assert_eq!(buf[(1, 0)].symbol(), "T");
+        assert!(buf[(1, 0)].modifier.contains(Modifier::BOLD));
+        for y in 0..area.height - 1 {
+            for x in 0..area.width {
+                assert_eq!(buf[(x, y)].bg, Color::Rgb(26, 33, 40));
+            }
+        }
+        assert_eq!(buf[(0, area.height - 1)].bg, BG);
+    }
     #[test]
     fn markdown_formats_inline_and_fenced_text_without_markup() {
         let p = Palette::new(&Default::default());

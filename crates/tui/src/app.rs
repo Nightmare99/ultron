@@ -420,7 +420,10 @@ impl App {
                 self.log.push((format!("› {n}"), args))
             }
             Event::Usage(i, o) => self.tokens += i + o,
-            Event::Notice(t) => self.note(t),
+            Event::Notice(t) => {
+                self.log.push(("Notification".into(), t));
+                self.streaming = false;
+            }
             Event::Question {
                 prompt,
                 approval,
