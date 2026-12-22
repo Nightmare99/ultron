@@ -233,24 +233,31 @@ pub fn list(t: &Turn) -> Vec<Box<dyn ToolDyn>> {
 pub(super) fn arg<'a>(a: &'a V, k: &str) -> Result<&'a str> {
     a[k].as_str().with_context(|| format!("Missing {k}"))
 }
-fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
+async fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
     let s = &t.app.store;
-    let path = s.path(
-        ["file_path", "path", "working_directory"]
-            .iter()
-            .find_map(|k| a[k].as_str())
-            .unwrap_or("."),
-    )?;
+    let requested = match n {
+        "read_project_instructions" => a["working_directory"].as_str().unwrap_or("."),
+        "list_directory" | "glob_search" | "grep_search" => a["path"].as_str().unwrap_or("."),
+        "read_file" | "outline_file" | "write_file" | "edit_file" | "append_file" => {
+            arg(a, "file_path")?
+        }
+        _ => bail!("Unknown tool {n}"),
+    };
+    let path = t
+        .file_target(n, Path::new(requested), a["preview"] == true)
+        .await?;
+    let external = !path.starts_with(&s.root);
     let mut out = String::new();
     match n {
         "read_project_instructions" => {
+            let boundary = if external { &path } else { &s.root };
             let mut paths: Vec<_> = path
                 .ancestors()
-                .take_while(|p| p.starts_with(&s.root))
+                .take_while(|p| p.starts_with(boundary))
                 .collect();
             paths.reverse();
             for dir in paths {
-                let p = s.path(dir.join("AGENTS.md"))?;
+                let p = s.resolve_path(&dir.join("AGENTS.md"))?;
                 if p.is_file() {
                     out += &format!("{}\n{}\n", p.display(), fs::read_to_string(&p)?)
                 }
@@ -264,7 +271,7 @@ fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
                 out += &format!(
                     "{}{}\n",
                     item.file_name().to_string_lossy(),
-                    if item.path().is_dir() { "/" } else { "" }
+                    if item.file_type()?.is_dir() { "/" } else { "" }
                 )
             }
         }
@@ -289,20 +296,31 @@ fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
                 pattern
             })?
             .compile_matcher();
-            for entry in ignore::WalkBuilder::new(&path)
+            let scope = s.clone();
+            let mut walker = ignore::WalkBuilder::new(&path);
+            walker
                 .require_git(false)
-                .build()
-                .flatten()
-            {
+                .follow_links(false)
+                .parents(!external)
+                .filter_entry(move |entry| {
+                    !entry.path_is_symlink() && scope.check_protected(entry.path()).is_ok()
+                });
+            for entry in walker.build().flatten() {
                 let p = entry.path();
-                if !p.is_file() || s.path(p).is_err() {
+                if !entry.file_type().is_some_and(|kind| kind.is_file()) {
                     continue;
                 }
                 let rel = p.strip_prefix(&path).unwrap_or(p);
                 if !glob.is_match(rel) && !glob.is_match(entry.file_name()) {
                     continue;
                 }
-                let display = p.strip_prefix(&s.root)?.display();
+                if !s
+                    .resolve_path(p)
+                    .is_ok_and(|resolved| resolved == p && resolved.starts_with(&path))
+                {
+                    continue;
+                }
+                let display = p.strip_prefix(&s.root).unwrap_or(p).display();
                 if let Some(re) = &re {
                     if p.metadata()?.len() > 2_000_000 {
                         continue;
@@ -374,6 +392,7 @@ fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
         }
         _ => {
             let before = if path.try_exists()? {
+                ensure!(path.is_file(), "Expected a regular file");
                 Some(fs::read_to_string(&path)?)
             } else {
                 None
@@ -401,7 +420,7 @@ fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
             };
             let c = Change {
                 turn: t.id.clone(),
-                path: path.strip_prefix(&s.root)?.into(),
+                path: path.strip_prefix(&s.root).unwrap_or(&path).into(),
                 before,
                 after: after.clone(),
             };
@@ -540,7 +559,7 @@ async fn dispatch(t: &Turn, n: &str, a: V) -> Result<String> {
             }
             Ok(serde_json::to_string_pretty(&list)?)
         }
-        _ => files(t, n, &a),
+        _ => files(t, n, &a).await,
     }
 }
 #[cfg(test)]
@@ -592,23 +611,237 @@ mod tests {
         assert!(matches!(rx.try_recv(),Ok(Event::Notice(s)) if s=="Ready"));
         assert!(rx.try_recv().is_err());
     }
-    #[test]
-    fn stale_reads_and_ambiguous_edits_are_rejected() {
+    #[tokio::test]
+    async fn stale_reads_and_ambiguous_edits_are_rejected() {
         let (_dir, t) = fixture();
         let s = &t.app.store;
         let path = s.root.join("demo");
         fs::write(&path, "a a").unwrap();
         let args = json!({"file_path":"demo","old_string":"a","new_string":"b"});
-        assert!(files(&t, "edit_file", &args).is_err());
-        files(&t, "read_file", &args).unwrap();
-        assert!(files(&t, "edit_file", &args).is_err());
+        assert!(files(&t, "edit_file", &args).await.is_err());
+        files(&t, "read_file", &args).await.unwrap();
+        assert!(files(&t, "edit_file", &args).await.is_err());
         fs::write(&path, "a").unwrap();
-        assert!(files(&t, "edit_file", &args).is_err());
-        files(&t, "read_file", &args).unwrap();
-        files(&t, "edit_file", &args).unwrap();
+        assert!(files(&t, "edit_file", &args).await.is_err());
+        files(&t, "read_file", &args).await.unwrap();
+        files(&t, "edit_file", &args).await.unwrap();
         fs::write(&path, "manual edit").unwrap();
         assert!(s.undo(&t.app.session, false).is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), "manual edit");
+    }
+    async fn decide(
+        t: &mut Turn,
+        tool: &str,
+        args: V,
+        answer: &str,
+        description: &str,
+    ) -> Result<String> {
+        let (tx, mut rx) = channel();
+        t.tx = tx;
+        let (result, _) = tokio::join!(dispatch(t, tool, args), async {
+            let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap();
+            let Some(Event::Question {
+                approval: true,
+                choices: None,
+                prompt,
+                reply,
+            }) = event
+            else {
+                panic!("missing approval")
+            };
+            assert!(
+                prompt.contains("outside the workspace") && prompt.contains(description),
+                "{prompt}"
+            );
+            reply.send(answer.into()).unwrap();
+        });
+        assert!(rx.try_recv().is_err());
+        result
+    }
+
+    #[tokio::test]
+    async fn external_access_is_once_per_operation_and_independent_of_shell_approval() {
+        let (_dir, mut t) = fixture();
+        let other = tempfile::tempdir().unwrap();
+        let file = other.path().join("nested").join("notes.txt");
+        t.app
+            .shared
+            .approved_shell
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let args = json!({"file_path":file,"content":"first"});
+        for answer in ["", "no"] {
+            assert!(
+                decide(&mut t, "write_file", args.clone(), answer, "notes.txt")
+                    .await
+                    .is_err()
+            );
+            assert!(!file.parent().unwrap().exists());
+        }
+        decide(&mut t, "write_file", args, "y", "Create or replace file")
+            .await
+            .unwrap();
+        let read = json!({"file_path":file});
+        assert!(
+            decide(&mut t, "read_file", read.clone(), "no", "Read file")
+                .await
+                .is_err()
+        );
+        assert!(
+            decide(&mut t, "read_file", read, "yes", "notes.txt")
+                .await
+                .unwrap()
+                .contains("first")
+        );
+        let edit = json!({"file_path":file,"old_string":"first","new_string":"second"});
+        assert!(
+            decide(&mut t, "edit_file", edit.clone(), "", "Edit file")
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "first");
+        decide(&mut t, "edit_file", edit, "yes", "Edit file")
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "second");
+        let s = &t.app.store;
+        let changes = s.changes(&t.app.session).unwrap();
+        assert_eq!(changes[0].path, file.canonicalize().unwrap());
+        s.undo(&t.app.session, true).unwrap();
+        assert!(!file.exists());
+    }
+
+    #[tokio::test]
+    async fn relative_parent_search_is_scoped_and_inside_paths_are_prompt_free() {
+        let (_dir, mut t) = fixture();
+        let original = t.app.store.root.clone();
+        fs::create_dir(original.join("project")).unwrap();
+        fs::create_dir(original.join("other")).unwrap();
+        fs::write(original.join("other/demo.rs"), "fn found() {}").unwrap();
+        fs::write(original.join("other/AGENTS.md"), "local guidance").unwrap();
+        fs::write(original.join("AGENTS.md"), "unrelated guidance").unwrap();
+        fs::write(original.join("other/id_rsa"), "found").unwrap();
+        t.app.store = Store::new(original.join("project"), t.app.store.home.clone()).unwrap();
+        let grep = decide(
+            &mut t,
+            "grep_search",
+            json!({"path":"../other","pattern":"found"}),
+            "y",
+            "recursively",
+        )
+        .await
+        .unwrap();
+        assert!(grep.contains("demo.rs") && !grep.contains("id_rsa"));
+        let glob = decide(
+            &mut t,
+            "glob_search",
+            json!({"path":"../other","pattern":"*.rs"}),
+            "y",
+            "recursively",
+        )
+        .await
+        .unwrap();
+        assert!(glob.contains("demo.rs"));
+        let info = decide(
+            &mut t,
+            "read_project_instructions",
+            json!({"working_directory":"../other"}),
+            "yes",
+            "AGENTS.md",
+        )
+        .await
+        .unwrap();
+        assert!(info.contains("local guidance") && !info.contains("unrelated"));
+        dispatch(
+            &t,
+            "write_file",
+            json!({"file_path":"../project/local.txt","content":"test"}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            dispatch(&t, "read_file", json!({"file_path":"local.txt"}))
+                .await
+                .unwrap()
+                .contains("test")
+        );
+    }
+
+    #[tokio::test]
+    async fn yolo_allows_external_files_and_retains_read_and_private_path_checks() {
+        let (_dir, mut t) = fixture();
+        t.app.yolo = true;
+        #[cfg(unix)]
+        let other = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let other = tempfile::tempdir().unwrap();
+        let file = other.path().join("ultron.py");
+        fs::write(&file, "def demo(): pass").unwrap();
+        let args = json!({"file_path":file,"content":"\n# changed"});
+        assert!(dispatch(&t, "append_file", args.clone()).await.is_err());
+        dispatch(&t, "read_file", args.clone()).await.unwrap();
+        dispatch(&t, "append_file", args.clone()).await.unwrap();
+        assert!(
+            dispatch(&t, "outline_file", args)
+                .await
+                .unwrap()
+                .contains("demo")
+        );
+        assert!(
+            dispatch(&t, "list_directory", json!({"path":other.path()}))
+                .await
+                .unwrap()
+                .contains("ultron.py")
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "def demo(): pass\n# changed"
+        );
+        t.app.store.undo(&t.app.session, false).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "def demo(): pass");
+        for path in [
+            other.path().join(".env"),
+            other.path().join(".git/config"),
+            t.app.store.home.join("credentials.json"),
+        ] {
+            assert!(
+                dispatch(
+                    &t,
+                    "write_file",
+                    json!({"file_path":path,"content":"blocked"})
+                )
+                .await
+                .is_err()
+            );
+            assert!(!path.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn changed_symlink_during_external_approval_cancels_write() {
+        let (_dir, mut t) = fixture();
+        let other = tempfile::tempdir().unwrap();
+        let destination = other.path().join("new");
+        let (tx, mut rx) = channel();
+        t.tx = tx;
+        let (result, _) = tokio::join!(
+            dispatch(
+                &t,
+                "write_file",
+                json!({"file_path":destination,"content":"test"})
+            ),
+            async {
+                let Some(Event::Question { reply, .. }) = rx.recv().await else {
+                    panic!()
+                };
+                std::os::unix::fs::symlink(other.path().join("redirected"), &destination).unwrap();
+                reply.send("yes".into()).unwrap();
+            }
+        );
+        assert!(result.is_err());
+        assert!(!other.path().join("redirected").exists());
     }
     #[test]
     fn traversal_and_private_state_are_denied() {

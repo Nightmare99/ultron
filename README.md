@@ -118,7 +118,11 @@ Use F2 or `/tasks` to see specialist progress, evidence and results. Use `/steer
 
 ## Trust and limits
 
-Use trusted workspaces. File tools reject traversal, symlinks, selected secret paths and stale edits. Shell commands request approval by default. Extra blocked substrings are read from the profile’s `blacklist`, project `.ultron/blacklist` and `.clanker/blacklist`, one entry per line. `--yolo` skips shell confirmations. Approved commands and configured MCP processes run with your OS permissions and can access files outside the workspace. Use an isolated environment when working with untrusted code. Interrupting a turn cannot roll back completed actions or guarantee termination of detached descendants.
+File tools accept absolute paths such as `/tmp/notes.txt`, `~/` paths and paths relative to the workspace, including `../`. In default mode, Ultron asks before each operation outside the workspace. The prompt shows the operation and resolved target. Type `y` and press Enter to allow it once. Enter on an empty prompt or Esc declines. A recursive search asks once for its target tree. Noninteractive approvals default to denial. When an undo would affect external files, review the paths and press `u` for the edit or `t` for the turn to confirm.
+
+`ultron --yolo` skips external file prompts and shell confirmations. Both modes retain checks for private Ultron state, Git metadata, selected secret files, symlinks and stale edits. The standard macOS aliases for `/tmp`, `/var` and `/etc` resolve to their locations under `/private`.
+
+Use trusted workspaces. Shell commands request approval by default. Granting shell access for the session leaves file tool prompts enabled. Extra blocked substrings are read from the profile’s `blacklist`, project `.ultron/blacklist` and `.clanker/blacklist`, one entry per line. Approved commands and configured MCP processes run with your OS permissions and can access files outside the workspace. Use an isolated environment when working with untrusted code. Interrupting a turn cannot roll back completed actions or guarantee termination of detached descendants.
 
 Local state includes OAuth credentials, conversation and tool history, pasted images, memories and edit snapshots. Protect that directory. Context, file contents and tool results can be sent to the selected model. Web search sends queries to DuckDuckGo and depends on its HTML interface. Clanker's plaintext configuration and account tokens are not migrated automatically.
 

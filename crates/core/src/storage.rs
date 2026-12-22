@@ -355,7 +355,7 @@ impl Store {
                 "Undo the newer edit to {} first",
                 c.path.display()
             );
-            let path = self.path(&c.path)?;
+            let path = self.change_path(&c.path)?;
             let actual = match expected.remove(&path) {
                 Some(v) => v,
                 None => Some(fs::read_to_string(&path)?),
@@ -370,7 +370,7 @@ impl Store {
         let mut count = 0;
         for i in targets {
             let c = &list[i];
-            let path = self.path(&c.path)?;
+            let path = self.change_path(&c.path)?;
             ensure!(
                 fs::read_to_string(&path)? == c.after,
                 "File changed since edit. Refusing to overwrite {}",
@@ -387,38 +387,22 @@ impl Store {
         }
         Ok(format!("Undid {count} edit(s)"))
     }
+    // Worktree snapshotting must always stay inside the workspace.
     pub(super) fn path(&self, rel: impl AsRef<Path>) -> Result<PathBuf> {
-        let p = self.root.join(rel);
-        #[cfg(windows)]
-        let p = if p.exists() { p.canonicalize()? } else { p };
-        ensure!(
-            p.starts_with(&self.root)
-                && !p
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir)),
-            "Outside workspace"
-        );
-        let mut prefix = self.root.clone();
-        for c in p.strip_prefix(&self.root)?.components() {
-            prefix.push(c);
-            ensure!(
-                !prefix.is_symlink() && c.as_os_str() != ".git",
-                "Protected path"
-            )
+        let path = self.resolve_path(rel.as_ref())?;
+        ensure!(path.starts_with(&self.root), "Outside workspace");
+        Ok(path)
+    }
+
+    // External edits are recorded with the exact absolute path that was approved.
+    // Never reinterpret a relative history entry as a path outside this workspace.
+    fn change_path(&self, path: &Path) -> Result<PathBuf> {
+        if path.is_relative() {
+            return self.path(path);
         }
-        ensure!(
-            !p.starts_with(&self.home) || self.root.starts_with(self.home.join("trees")),
-            "Private Ultron state"
-        );
-        if let Some(file) = p.file_name().and_then(|s| s.to_str()) {
-            ensure!(
-                !matches!(file, ".env" | "id_rsa" | "id_ed25519" | ".netrc" | ".npmrc")
-                    && !file.ends_with(".pem")
-                    && (!file.starts_with(".env.") || file == ".env.example"),
-                "Protected secret file"
-            );
-        }
-        Ok(p)
+        let resolved = self.resolve_path(path)?;
+        ensure!(resolved == path, "Recorded path changed since edit");
+        Ok(resolved)
     }
 }
 

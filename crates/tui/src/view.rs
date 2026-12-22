@@ -737,8 +737,10 @@ pub fn render(f: &mut Frame, a: &mut App) {
         "↵ send   / commands".into()
     };
     draw(f, x + 1, h - 1, width - 2, &footer, p.sub);
-    let status = if a.b.shell_approved() {
+    let status = if a.b.yolo {
         "YOLO".into()
+    } else if a.b.shell_approved() {
+        "shell approved".into()
     } else if a.tokens > 0 {
         format!("{} tokens", a.tokens)
     } else {

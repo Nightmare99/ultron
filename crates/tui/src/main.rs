@@ -33,7 +33,7 @@ struct Args {
     history: bool,
     #[arg(long)]
     memories: bool,
-    /// Run shell commands without confirmation
+    /// Skip confirmation for shell commands and file tools outside the workspace
     #[arg(long)]
     yolo: bool,
     #[arg(long)]

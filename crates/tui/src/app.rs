@@ -688,6 +688,34 @@ impl App {
         self.show_review();
         Ok(())
     }
+    fn undo_latest(&mut self, turn: bool) -> Result<()> {
+        anyhow::ensure!(
+            self.task.is_none() && !self.b.agents_running(),
+            "Wait for active tasks before undoing edits"
+        );
+        let changes = self.b.store.changes(&self.b.session)?;
+        let selected = changes.last().context("Nothing to undo")?;
+        let index = changes.len() - 1;
+        if !self.b.yolo
+            && changes.iter().enumerate().any(|(i, c)| {
+                c.path.is_absolute() && (i == index || turn && c.turn == selected.turn)
+            })
+        {
+            self.review = Some(Review {
+                changes,
+                index,
+                confirm: Some(turn),
+            });
+            self.show_review();
+        } else {
+            self.note(
+                self.b
+                    .store
+                    .undo_at(&self.b.session, index, selected, turn)?,
+            )
+        }
+        Ok(())
+    }
     fn show_review(&mut self) {
         let r = self.review.as_ref().unwrap();
         let c = &r.changes[r.index];
@@ -696,9 +724,25 @@ impl App {
             Some(false) => "Press u again to undo this edit",
             None => "← → select   u undo edit   t undo turn",
         };
+        let mut summary = String::new();
+        if let Some(turn) = r.confirm {
+            for (i, change) in r.changes.iter().enumerate() {
+                if change.path.is_absolute() && (r.index == i || turn && change.turn == c.turn) {
+                    summary.push_str(&format!("Outside workspace   {}\n", change.path.display()));
+                }
+            }
+            if !summary.is_empty() {
+                summary.push_str("Esc cancels\n\n");
+            }
+        }
         self.panel = Some((
             format!("Changes   {} / {}    {hint}", r.index + 1, r.changes.len()),
-            format!("{}   ·   turn {}\n\n{}", c.path.display(), c.turn, c.diff()),
+            format!(
+                "{summary}{}   ·   turn {}\n\n{}",
+                c.path.display(),
+                c.turn,
+                c.diff()
+            ),
         ));
         self.scroll = 0;
     }
@@ -799,7 +843,7 @@ impl App {
             "/remember" if !arg.is_empty() => self.note(format!("Saved · {}", s.memory("remember", json!({"text":arg}))?)),
             "/forget" => self.note(s.memory("forget", json!({"id":arg}))?),
             "/changes" => self.review(None)?,
-            "/undo" => {anyhow::ensure!(!self.b.agents_running(),"Wait for active tasks before undoing edits");self.note(s.undo(&self.b.session, arg == "turn")?)},
+            "/undo" => self.undo_latest(arg=="turn")?,
             "/agents"|"/tasks" => self.panel("Tasks  /stop ID · /steer ID text", self.b.agents()),
             "/stop" => {self.b.stop_agent(arg)?;self.note(format!("Stopped {arg}"))}
             "/steer"=>{let (key,message)=arg.split_once(' ').context("Usage /steer ID text")?; self.b.steer(key,message)?;self.note(format!("Follow-up queued for {key}"))}
@@ -1160,6 +1204,36 @@ mod tests {
         let store = Store::new(tmp.path().into(), tmp.path().join("profile")).unwrap();
         let a = build_app(Backend::open(store).unwrap(), true, channel().0).unwrap();
         (tmp, a)
+    }
+    #[test]
+    fn undo_turn_requires_confirmation_for_external_changes_even_if_latest_edit_is_local() {
+        use std::fs;
+        let (_dir, mut app) = fixture();
+        let other = tempfile::tempdir().unwrap();
+        let outside = other.path().canonicalize().unwrap().join("demo.txt");
+        let inside = app.b.store.root.join("local.txt");
+        for path in [&outside, &inside] {
+            fs::write(path, "after").unwrap();
+        }
+        let edits = json!([
+            {"turn":"demo","path":outside,"before":"before","after":"after"},
+            {"turn":"demo","path":"local.txt","before":"before","after":"after"}
+        ]);
+        let path = app
+            .b
+            .store
+            .workspace
+            .join(format!("{}-changes.json", app.b.session));
+        fs::write(path, edits.to_string()).unwrap();
+        app.command("/undo turn".into()).unwrap();
+        assert!(app.panel.as_ref().unwrap().1.contains("Outside workspace"));
+        press(&mut app, K::Esc);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "after");
+        assert_eq!(fs::read_to_string(&inside).unwrap(), "after");
+        app.command("/undo turn".into()).unwrap();
+        press(&mut app, K::Char('t'));
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "before");
+        assert_eq!(fs::read_to_string(&inside).unwrap(), "before");
     }
     #[test]
     fn resize_with_menu_composer_and_panel() {

@@ -26,6 +26,7 @@ mod imports;
 mod jobs;
 mod logging;
 mod outline;
+mod paths;
 pub use logging::Logging;
 mod mcp;
 mod providers;
