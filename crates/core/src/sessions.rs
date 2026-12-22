@@ -1,0 +1,265 @@
+//! Conversations and input history belong to the profile. File changes and
+//! workspace memory keep their original workspace scope.
+use super::*;
+use std::fs::File;
+
+#[derive(Deserialize, Default)]
+struct Summary {
+    id: String,
+    #[serde(default)]
+    name: String,
+    updated: u64,
+}
+
+fn normalized(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+impl Store {
+    fn profile_lock(&self) -> Result<File> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.home.join(".history.lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+    fn session_path(&self, key: &str) -> Result<PathBuf> {
+        valid(key)?;
+        Ok(self.home.join("sessions").join(format!("{key}.json")))
+    }
+    pub(super) fn prepare_sessions(&self) -> Result<()> {
+        let dir = self.home.join("sessions");
+        fs::create_dir_all(&dir)?;
+        // Preserve old files for rollback and never overwrite a newer global copy.
+        for workspace in fs::read_dir(self.home.join("workspaces"))?.flatten() {
+            if !workspace.file_type()?.is_dir() {
+                continue;
+            }
+            let old = workspace.path().join("sessions");
+            if old.is_symlink() {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(old) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let path = file.path();
+                if !file.file_type()?.is_file()
+                    || path.extension().is_none_or(|e| e != "json")
+                    || dir.join(file.file_name()).exists()
+                {
+                    continue;
+                }
+                let Ok(s) = read::<Session>(&path) else {
+                    continue;
+                };
+                if path.file_stem() != Some(std::ffi::OsStr::new(&s.id)) || valid(&s.id).is_err() {
+                    continue;
+                }
+                let _lock = self.profile_lock()?;
+                if !self.session_path(&s.id)?.exists() {
+                    self.persist(&s, None, true)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn summaries(&self) -> Result<Vec<Summary>> {
+        let mut list = vec![];
+        for f in fs::read_dir(self.home.join("sessions"))?.flatten() {
+            let path = f.path();
+            if f.file_type()?.is_file()
+                && path.extension().is_some_and(|e| e == "json")
+                && let Ok(s) = read::<Summary>(&path)
+                && valid(&s.id).is_ok()
+                && self.session_path(&s.id)? == path
+            {
+                list.push(s);
+            }
+        }
+        list.sort_by(|a, b| b.updated.cmp(&a.updated).then(a.name.cmp(&b.name)));
+        Ok(list)
+    }
+    pub fn session(&self, key: &str) -> Result<Session> {
+        let path = if let Ok(p) = self.session_path(key)
+            && p.is_file()
+        {
+            p
+        } else {
+            let lookup = normalized(key).to_lowercase();
+            let s = self
+                .summaries()?
+                .into_iter()
+                .find(|s| s.name.to_lowercase() == lookup)
+                .context("No conversation with that name or ID")?;
+            self.session_path(&s.id)?
+        };
+        let session: Session = read(&path)?;
+        ensure!(
+            self.session_path(&session.id)? == path,
+            "Invalid session ID"
+        );
+        Ok(session)
+    }
+    pub fn load_or_new(&self, key: &str) -> Result<Session> {
+        let mut s: Session = read(&self.session_path(key)?)?;
+        s.id = key.to_string();
+        Ok(s)
+    }
+    fn persist(&self, s: &Session, new_name: Option<&str>, migration: bool) -> Result<String> {
+        let path = self.session_path(&s.id)?;
+        let current = read::<Summary>(&path)?;
+        let mut name = current.name;
+        if new_name.is_some() || name.is_empty() {
+            let others = self.summaries()?;
+            let taken = |n: &str| {
+                others
+                    .iter()
+                    .any(|other| other.id != s.id && other.name.to_lowercase() == n.to_lowercase())
+            };
+            if let Some(request) = new_name {
+                name = normalized(request);
+                ensure!(
+                    !name.is_empty()
+                        && name.chars().count() <= 80
+                        && !name.chars().any(char::is_control),
+                    "Use a name of 1–80 printable characters"
+                );
+                ensure!(
+                    !(name.len() == 12 && name.bytes().all(|b| b.is_ascii_hexdigit())),
+                    "Use a name distinct from a session ID"
+                );
+                ensure!(
+                    !taken(&name),
+                    "A conversation named “{name}” already exists"
+                );
+            } else {
+                let title = s
+                    .transcript
+                    .iter()
+                    .find(|(role, _)| role == "You")
+                    .map(|(_, t)| normalized(t))
+                    .unwrap_or_default();
+                let title: String = title.chars().filter(|c| !c.is_control()).take(48).collect();
+                let base = if title.trim().is_empty()
+                    || (title.len() == 12 && title.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    "Conversation"
+                } else {
+                    title.trim()
+                };
+                name = base.into();
+                let mut i = 2;
+                while taken(&name) {
+                    name = format!("{base} ({i})");
+                    i += 1;
+                }
+            }
+        }
+        let mut v = serde_json::to_value(s)?;
+        v["name"] = json!(name);
+        if !migration {
+            v["updated"] = json!(now());
+        }
+        write(&path, &v)?;
+        Ok(name)
+    }
+    pub fn save(&self, s: &Session) -> Result<()> {
+        let _lock = self.profile_lock()?;
+        self.persist(s, None, false)?;
+        Ok(())
+    }
+    pub fn rename(&self, key: &str, name: &str) -> Result<String> {
+        let _lock = self.profile_lock()?;
+        let s = if key.len() == 12 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            self.load_or_new(key)?
+        } else {
+            self.session(key)?
+        };
+        self.persist(&s, Some(name), false)
+    }
+    pub fn sessions(&self) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .summaries()?
+            .into_iter()
+            .map(|s| (s.id, s.name))
+            .collect())
+    }
+    pub fn command_history(&self) -> Result<Vec<String>> {
+        read(&self.home.join("history.json"))
+    }
+    pub fn remember_command(&self, text: &str) -> Result<()> {
+        if text.trim().is_empty() || text.len() > 128 * 1024 {
+            return Ok(());
+        }
+        let _lock = self.profile_lock()?;
+        let mut list = self.command_history()?;
+        if list.last().is_none_or(|v| v != text) {
+            list.push(text.into());
+            list.drain(..list.len().saturating_sub(1000));
+            write(&self.home.join("history.json"), &list)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sessions_move_to_profile_without_losing_names_or_workspace_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("profile");
+        let store = Store::new(dir.path().into(), home.clone()).unwrap();
+        let mut s = Session {
+            id: id(),
+            updated: 12,
+            transcript: vec![("You".into(), "Build it".into())],
+            ..Default::default()
+        };
+        write(
+            &store
+                .workspace
+                .join("sessions")
+                .join(format!("{}.json", s.id)),
+            &s,
+        )
+        .unwrap();
+        let other = dir.path().join("second");
+        fs::create_dir(&other).unwrap();
+        let b = Store::new(other.clone(), home.clone()).unwrap();
+        assert_eq!(b.session("Build it").unwrap().updated, 12);
+        assert_ne!(b.workspace, store.workspace);
+        assert_eq!(b.rename(&s.id, "  Demo   λ ").unwrap(), "Demo λ");
+        store.save(&s).unwrap();
+        assert_eq!(store.session("DEMO λ").unwrap().id, s.id);
+        s.id = id();
+        store.save(&s).unwrap();
+        assert!(b.rename(&s.id, "demo λ").is_err());
+        assert!(b.rename(&s.id, " ").is_err());
+        b.rename(&s.id, "../my session").unwrap();
+        assert!(
+            home.join("sessions")
+                .join(format!("{}.json", s.id))
+                .is_file()
+        );
+        assert!(fs::read_dir(other).unwrap().next().is_none());
+        assert_eq!(b.sessions().unwrap().len(), 2);
+    }
+    #[test]
+    fn history_survives_restart_and_coalesces_adjacent_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Store::new(dir.path().into(), dir.path().join("profile")).unwrap();
+        for cmd in ["/theme", "/theme", "multiline\n💡"] {
+            open().remember_command(cmd).unwrap()
+        }
+        assert_eq!(
+            open().command_history().unwrap(),
+            vec!["/theme", "multiline\n💡"]
+        );
+    }
+}

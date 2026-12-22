@@ -42,7 +42,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("forget", "Delete a memory by ID"),
     ("theme", "Change colors"),
     ("motion", "Toggle animation"),
-    ("history", "List conversations"),
+    ("history", "Browse saved conversations"),
+    ("resume", "Resume a conversation by name"),
+    ("rename", "Name this conversation"),
+    ("new", "Start a new conversation"),
     ("logs", "View diagnostic logs"),
     ("mcp", "Test MCP servers and list tools"),
     ("config", "Show settings"),
@@ -87,6 +90,8 @@ pub struct App {
     tx: Sender,
     history: Vec<String>,
     hist: usize,
+    unsent: String,
+    pub title: String,
     streaming: bool,
     quit: bool,
     reload: bool,
@@ -99,12 +104,16 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().into())
         .unwrap_or_default();
-    let log = b.store.load_or_new(&b.session)?.transcript;
-    let history: Vec<_> = log
-        .iter()
-        .filter(|(r, _)| r == "You")
-        .map(|(_, t)| t.clone())
-        .collect();
+    let session = b.store.load_or_new(&b.session)?;
+    let log = session.transcript;
+    let mut history = b.store.command_history()?;
+    if history.is_empty() {
+        history = log
+            .iter()
+            .filter(|(r, _)| r == "You")
+            .map(|(_, t)| t.clone())
+            .collect();
+    }
     let reduced = no_motion || std::env::var_os("REDUCE_MOTION").is_some();
     let motion = b.settings.motion && !reduced;
     Ok(App {
@@ -134,6 +143,8 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         queue: Default::default(),
         tx,
         hist: history.len(),
+        title: session.name,
+        unsent: String::new(),
         history,
         streaming: false,
         quit: false,
@@ -235,6 +246,13 @@ pub async fn start(b: Backend, no_motion: bool) -> Result<()> {
         if a.b.store.session(&a.b.session).is_ok() {
             c.args(["--resume", &a.b.session]);
         }
+        c.args(["--model", &a.b.model]);
+        if a.b.yolo {
+            c.arg("--yolo");
+        }
+        if a.reduced {
+            c.arg("--no-motion");
+        }
         c.status()?;
     }
     Ok(())
@@ -332,6 +350,9 @@ impl App {
             }
             Event::Done(result) => {
                 self.task = None;
+                if let Ok(s) = self.b.store.load_or_new(&self.b.session) {
+                    self.title = s.name;
+                }
                 self.streaming = false;
                 match result {
                     Ok(t) => {
@@ -382,6 +403,41 @@ impl App {
             self.png.take(),
             self.tx.clone(),
         )));
+    }
+    fn record_input(&mut self, text: &str) -> Result<()> {
+        self.b.store.remember_command(text)?;
+        if self.history.last().is_none_or(|v| v != text) {
+            self.history.push(text.into())
+        }
+        self.hist = self.history.len();
+        self.unsent.clear();
+        Ok(())
+    }
+    fn recall(&mut self, up: bool, search: bool) {
+        if self.hist == self.history.len() {
+            self.unsent = self.input.clone();
+        }
+        if search {
+            let query = self.unsent.to_lowercase();
+            if let Some(i) = self.history[..self.hist]
+                .iter()
+                .rposition(|cmd| cmd.to_lowercase().contains(&query))
+            {
+                self.hist = i
+            } else {
+                return;
+            }
+        } else if up {
+            self.hist = self.hist.saturating_sub(1);
+        } else {
+            self.hist = (self.hist + 1).min(self.history.len());
+        }
+        self.set(
+            self.history
+                .get(self.hist)
+                .cloned()
+                .unwrap_or_else(|| self.unsent.clone()),
+        )
     }
     fn set(&mut self, s: String) {
         self.input = s;
@@ -434,7 +490,23 @@ impl App {
                     .into_iter()
                     .map(|(k, v)| (k, v.meta["description"].as_str().unwrap_or("").into()))
                     .collect(),
-                "/resume" | "/restore" => self.b.store.sessions().unwrap_or_default(),
+                "/resume" | "/restore" => self
+                    .b
+                    .store
+                    .sessions()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(id, name)| {
+                        (
+                            name,
+                            if id == self.b.session {
+                                "current".into()
+                            } else {
+                                String::new()
+                            },
+                        )
+                    })
+                    .collect(),
                 "/effort" => self
                     .b
                     .store
@@ -495,7 +567,9 @@ impl App {
                 self.quit = true;
                 self.reload = true
             }
-            "/clear" => {
+            "/clear"|"/new" => {
+                self.title.clear();
+                self.scroll=0;
                 self.b.reset(None)?;
                 self.log.clear();
                 self.tokens = 0;
@@ -538,10 +612,14 @@ impl App {
                 s.configure(&self.b.settings)?;
                 self.note(format!("Reasoning effort · {arg}"))
             }
-            "/history" => self.panel("Conversations", s.sessions()?.into_iter().map(|(k, t)| format!("{k}  {t}")).collect::<Vec<_>>().join("\n")),
+            "/rename" if arg.is_empty()=>{self.set(format!("/rename {}",self.title))},
+            "/rename"=>{self.title=s.rename(&self.b.session,arg)?;self.note(format!("Saved as {}",self.title));},
+            "/history" => {self.set(format!("/resume {arg}"));self.complete();if self.choices.is_empty(){self.set(String::new());self.note("No matching conversations".into())}},
             "/restore" | "/resume" => {
                 self.b.reset(Some(arg.into()))?;
-                self.log = s.session(arg)?.transcript;
+                let session=s.session(&self.b.session)?;
+                self.title=session.name;
+                self.log=session.transcript;
                 self.scroll=0;
                 self.tokens = 0;
             }
@@ -549,6 +627,7 @@ impl App {
                 if let Some((source, key)) = arg.split_once(' ') {
                     let imported = s.import(source, key)?;
                     self.b.reset(Some(imported.id))?;
+                    self.title=s.session(&self.b.session)?.name;
                     self.log = imported.transcript;
                 } else {
                     self.choices = s.imports(arg)?.into_iter().map(|(k, t)| (format!("/import {arg} {k}"), t)).collect();
@@ -754,6 +833,8 @@ impl App {
                 self.input.remove(self.cursor);
                 self.complete()
             }
+            K::Up if ctrl && self.question.is_none() => self.expanded = true,
+            K::Char('r') if ctrl && self.question.is_none() => self.recall(true, true),
             K::Up | K::Down if self.expanded && !alt => {
                 let before = &self.input[..self.cursor];
                 let row_start = before.rfind('\n').map_or(0, |i| i + 1);
@@ -779,19 +860,12 @@ impl App {
                         .map(char::len_utf8)
                         .sum::<usize>();
             }
-            K::Up | K::Down if !self.choices.is_empty() => {
+            K::Up | K::Down if !alt && !self.choices.is_empty() => {
                 let count = self.choices.len();
                 self.selected =
                     (self.selected + if k.code == K::Up { count - 1 } else { 1 }) % count
             }
-            K::Up | K::Down if self.question.is_none() => {
-                self.hist = if k.code == K::Up {
-                    self.hist.saturating_sub(1)
-                } else {
-                    (self.hist + 1).min(self.history.len())
-                };
-                self.set(self.history.get(self.hist).cloned().unwrap_or_default())
-            }
+            K::Up | K::Down if self.question.is_none() => self.recall(k.code == K::Up, false),
             K::Tab if !self.choices.is_empty() => {
                 let choice = self.choices[self.selected].0.clone();
                 self.set(format!("{choice} "));
@@ -814,6 +888,7 @@ impl App {
                     ) || text == "/loop off"
                     {
                         self.set(String::new());
+                        self.record_input(&text)?;
                         self.command(text)?;
                     }
                     return Ok(());
@@ -832,8 +907,7 @@ impl App {
                 }
                 self.set(String::new());
                 self.expanded = false;
-                self.history.push(text.clone());
-                self.hist = self.history.len();
+                self.record_input(&text)?;
                 self.command(text)?
             }
             K::F(5) => self.expanded = !self.expanded,
@@ -926,5 +1000,113 @@ mod tests {
         a.key(KeyEvent::new(K::Up, M::NONE)).unwrap();
         a.key(KeyEvent::new(K::Backspace, M::NONE)).unwrap();
         assert_eq!(a.input, "💡\n文");
+    }
+    fn press(a: &mut App, key: K) {
+        a.key(KeyEvent::new(key, M::NONE)).unwrap()
+    }
+    #[test]
+    fn persistent_slash_history_restores_draft_and_named_session() {
+        let (_dir, mut a) = fixture();
+        let id = a.b.session.clone();
+        a.insert("/rename Parser cleanup");
+        press(&mut a, K::Enter);
+        assert_eq!(a.title, "Parser cleanup");
+        a.insert("/new");
+        press(&mut a, K::Enter);
+        let mut a =
+            build_app(Backend::open(a.b.store.clone()).unwrap(), true, channel().0).unwrap();
+        a.insert("work in progress");
+        press(&mut a, K::Up);
+        assert_eq!(a.input, "/new");
+        press(&mut a, K::Up);
+        assert_eq!(a.input, "/rename Parser cleanup");
+        press(&mut a, K::Down);
+        press(&mut a, K::Down);
+        assert_eq!(a.input, "work in progress");
+        a.set("parser".into());
+        a.key(KeyEvent::new(K::Char('r'), M::CONTROL)).unwrap();
+        assert_eq!(a.input, "/rename Parser cleanup");
+        a.set("/history".into());
+        press(&mut a, K::Enter);
+        press(&mut a, K::Enter);
+        assert_eq!(a.b.session, id);
+        assert_eq!(a.title, "Parser cleanup");
+    }
+    #[test]
+    fn model_and_logo_edits_persist() {
+        let (_dir, mut a) = fixture();
+        press(&mut a, K::F(7));
+        press(&mut a, K::Char('a'));
+        press(&mut a, K::Tab);
+        a.editor.as_mut().unwrap().paste("gpt-5.2");
+        press(&mut a, K::Tab);
+        a.editor.as_mut().unwrap().paste("work");
+        press(&mut a, K::Enter);
+        assert_eq!(a.b.target(), "openai:gpt-5.2");
+        a.command("/model edit".into()).unwrap();
+        press(&mut a, K::Right);
+        press(&mut a, K::Enter);
+        let saved = a.b.store.settings().unwrap();
+        assert_eq!(saved.model, "work");
+        assert!(saved.effort.contains_key("work"));
+        a.command("/theme".into()).unwrap();
+        for color in ["#33ddff", "#aaccee"] {
+            a.key(KeyEvent::new(K::Char('u'), M::CONTROL)).unwrap();
+            a.editor.as_mut().unwrap().paste(color);
+            press(&mut a, K::Tab);
+        }
+        press(&mut a, K::Enter);
+        let saved = a.b.store.settings().unwrap();
+        assert_eq!(saved.theme, "#33ddff");
+        assert_eq!(saved.logo_color, "#aaccee");
+        assert!(!a.motion);
+    }
+    #[test]
+    fn question_checklist_is_separate_from_command_history() {
+        let (_dir, mut a) = fixture();
+        let (reply, mut rx) = oneshot::channel();
+        a.event(Event::Question {
+            prompt: "Which?".into(),
+            approval: false,
+            choices: Some(ultron_core::Choices {
+                options: vec!["a".into(), "b".into()],
+                multi_select: true,
+                allow_other: false,
+                allow_cancel: false,
+            }),
+            reply,
+        });
+        for k in [K::Esc, K::Char(' '), K::Down, K::Char(' '), K::Enter] {
+            press(&mut a, k);
+        }
+        assert_eq!(rx.try_recv().unwrap(), "a, b");
+        assert!(a.history.is_empty());
+    }
+    #[test]
+    fn black_background_edge_to_edge_and_wheel_stays_inside() {
+        use event::{MouseEvent, MouseEventKind::*};
+        use ratatui::{Terminal, backend::TestBackend, style::Color};
+        let (_dir, mut a) = fixture();
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        a.log.push(("Ultron".into(), "line\n\n".repeat(45)));
+        t.draw(|f| view::render(f, &mut a)).unwrap();
+        let buf = t.backend().buffer();
+        assert_eq!(buf[(0, 0)].bg, Color::Rgb(0, 0, 0));
+        assert_eq!(buf[(79, 0)].bg, Color::Rgb(0, 0, 0));
+        assert_eq!(buf[(0, 20)].symbol(), "▎");
+        assert_ne!(buf[(79, 1)].symbol(), " ");
+        for kind in [ScrollUp, ScrollDown] {
+            for _ in 0..200 {
+                a.mouse(MouseEvent {
+                    kind,
+                    column: 2,
+                    row: 5,
+                    modifiers: M::NONE,
+                });
+            }
+            t.draw(|f| view::render(f, &mut a)).unwrap();
+            assert!(a.scroll < 200);
+            assert_eq!(a.scroll == 0, kind == ScrollDown);
+        }
     }
 }

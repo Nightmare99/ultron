@@ -23,6 +23,12 @@ struct Args {
     provider: Option<String>,
     #[arg(short, long)]
     resume: Option<String>,
+    /// Give a new or resumed conversation a unique name
+    #[arg(long, conflicts_with = "rename")]
+    name: Option<String>,
+    /// Rename the saved conversation selected with --resume and exit
+    #[arg(long, requires = "resume")]
+    rename: Option<String>,
     #[arg(long)]
     history: bool,
     #[arg(long)]
@@ -104,7 +110,7 @@ async fn main() -> Result<()> {
     }
     if args.history {
         for (id, title) in b.store.sessions()? {
-            println!("{id}  {title}")
+            println!("{title}  ·  {id}")
         }
         return Ok(());
     }
@@ -114,6 +120,14 @@ async fn main() -> Result<()> {
     }
     if let Some(key) = args.resume {
         b.reset(Some(key))?;
+    }
+    let rename = args.rename.is_some();
+    if let Some(name) = args.name.or(args.rename) {
+        let name = b.store.rename(&b.session, &name)?;
+        if rename {
+            println!("Renamed to {name}");
+            return Ok(());
+        }
     }
     if let Some(model) = args.model {
         b.model = model
@@ -146,6 +160,9 @@ async fn main() -> Result<()> {
     }
     let (tx, mut rx) = channel();
     let connecting = login(&cmd).is_some();
+    if !connecting {
+        b.store.remember_command(&cmd)?;
+    }
     let mut manual = None;
     let task = if let Some(provider) = login(&cmd) {
         let mut options = ultron_core::LoginOptions {

@@ -486,12 +486,17 @@ pub fn render(f: &mut Frame, a: &mut App) {
     } else {
         format!("◆  {path}")
     };
+    let left = if a.title.is_empty() {
+        left
+    } else {
+        format!("{left}   ·   {}", a.title)
+    };
     let model = if let Some(e) = a.b.settings.effort.get(&a.b.model) {
         format!("{}  ·  {e}", a.b.model)
     } else {
         a.b.model.clone()
     };
-    let model = fit(&model, width * 2 / 3);
+    let model = fit(&model, width - width / 3);
     let mw = model.width() as u16;
     draw(f, x, 1, width - mw - 1, &left, p.fg);
     draw(f, x + width - mw, 1, mw, &model, accent);
@@ -705,5 +710,36 @@ pub fn render(f: &mut Frame, a: &mut App) {
             x + 4 + pre.last().unwrap().width() as u16,
             y + (pre.len() - skip - 1) as u16,
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn markdown_formats_inline_and_fenced_text_without_markup() {
+        let p = Palette::new(&Default::default());
+        let lines = format_entry(
+            "Ultron",
+            "# Result\n\n**bold** and *italic* with \x60code\x60\n\n~~~rust\nlet answer = 42;\n~~~",
+            60,
+            CYAN,
+            &p,
+        );
+        let text = lines
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("bold and italic with code") && text.contains("let answer = 42;"),
+            "{text}"
+        );
+        assert!(!text.contains("**") && !text.contains("~~~"));
+        assert!(
+            lines.iter().flat_map(|l| &l.spans).any(
+                |s| s.content.contains("bold") && s.style.add_modifier.contains(Modifier::BOLD)
+            )
+        );
     }
 }

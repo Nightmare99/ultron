@@ -74,6 +74,8 @@ pub struct Store {
 #[derive(Default, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
+    #[serde(default)]
+    pub name: String,
     pub model: String,
     pub updated: u64,
     pub transcript: Vec<(String, String)>,
@@ -117,7 +119,7 @@ pub(super) fn read<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Res
     }
     serde_json::from_slice(&fs::read(path)?).with_context(|| format!("Invalid {}", path.display()))
 }
-fn valid(s: &str) -> Result<()> {
+pub(super) fn valid(s: &str) -> Result<()> {
     ensure!(
         !s.is_empty()
             && s.bytes()
@@ -146,12 +148,14 @@ impl Store {
         let home = home.canonicalize()?;
         let hash = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
         let workspace = home.join("workspaces").join(&hash[..20]);
-        fs::create_dir_all(workspace.join("sessions"))?;
-        Ok(Self {
+        fs::create_dir_all(&workspace)?;
+        let store = Self {
             root,
             home,
             workspace,
-        })
+        };
+        store.prepare_sessions()?;
+        Ok(store)
     }
     pub fn settings(&self) -> Result<Settings> {
         read(&self.home.join("config.json"))
@@ -213,44 +217,6 @@ impl Store {
             }
         }
         Ok(())
-    }
-    fn session_path(&self, key: &str) -> Result<PathBuf> {
-        valid(key)?;
-        Ok(self.workspace.join(format!("sessions/{key}.json")))
-    }
-    pub fn session(&self, key: &str) -> Result<Session> {
-        let p = self.session_path(key)?;
-        ensure!(p.exists(), "No session {key} in this workspace");
-        read(&p)
-    }
-    pub fn load_or_new(&self, key: &str) -> Result<Session> {
-        let mut s: Session = read(&self.session_path(key)?)?;
-        s.id = key.into();
-        Ok(s)
-    }
-    pub fn save(&self, s: &Session) -> Result<()> {
-        let mut v = serde_json::to_value(s)?;
-        v["updated"] = json!(now());
-        write(&self.session_path(&s.id)?, &v)
-    }
-    pub fn sessions(&self) -> Result<Vec<(String, String)>> {
-        let mut list = vec![];
-        for file in fs::read_dir(self.workspace.join("sessions"))?.flatten() {
-            if let Some(name) = file.path().file_stem().and_then(|n| n.to_str())
-                && let Ok(s) = self.session(name)
-            {
-                list.push((
-                    s.updated,
-                    s.id,
-                    s.transcript
-                        .first()
-                        .map(|(_, t)| clip(&t.replace('\n', " "), 84))
-                        .unwrap_or_default(),
-                ));
-            }
-        }
-        list.sort_by_key(|s| std::cmp::Reverse(s.0));
-        Ok(list.into_iter().map(|(_, id, t)| (id, t)).collect())
     }
     pub fn catalog(&self, kind: &str) -> BTreeMap<String, Entry> {
         let mut entries = BTreeMap::new();

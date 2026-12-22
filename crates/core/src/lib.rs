@@ -28,6 +28,7 @@ mod outline;
 pub use logging::Logging;
 mod mcp;
 mod providers;
+mod sessions;
 mod storage;
 mod tools;
 pub use storage::*;
@@ -205,8 +206,7 @@ impl Backend {
     }
     pub fn reset(&mut self, session: Option<String>) -> Result<()> {
         if let Some(key) = session {
-            self.store.session(&key)?;
-            self.session = key;
+            self.session = self.store.session(&key)?.id;
         } else {
             self.session = id();
         }
