@@ -8,16 +8,23 @@ A terminal coding agent written in Rust. Rig runs model and tool turns in `ultro
 
 ## Start here
 
-Install stable Rust with Cargo, a native build toolchain, Git and the GitHub CLI. The private repository requires GitHub access.
+Install the latest binary on macOS or Linux (Intel/AMD x64 or ARM64) with curl or wget.
 
 ```sh
-gh repo clone Nightmare99/ultron
-cd ultron
-./scripts/install.sh
-ultron config
+curl -fsSL https://raw.githubusercontent.com/Nightmare99/ultron/main/scripts/install.sh | sh
+# or
+wget -qO- https://raw.githubusercontent.com/Nightmare99/ultron/main/scripts/install.sh | sh
 ```
 
-The installer builds the locked workspace and installs to `~/.local/bin`. Set `ULTRON_BIN_DIR` to change the destination. On Windows use `.\scripts\install.ps1` in PowerShell. For development, run `cargo run --locked -p ultron --` from the clone.
+On Windows x64, use PowerShell.
+
+```powershell
+irm https://raw.githubusercontent.com/Nightmare99/ultron/main/scripts/install.ps1 | iex
+```
+
+The installers check the archive against the release’s SHA-256 manifest, run `ultron --version` and install into `~/.local/bin`. Add that directory to PATH if needed. Set `ULTRON_BIN_DIR` to change the destination or `ULTRON_VERSION` to pin a tag such as `v0.2.0`. You can also [download a release](https://github.com/Nightmare99/ultron/releases/latest) and extract it manually.
+
+Open `ultron config` for terminal settings.
 
 Connect an account or set a provider key, then launch Ultron from the project you want it to work on. The launch screen accepts input immediately. Any key ends the animation. Use `--no-motion` or set `REDUCE_MOTION=1` for a static start.
 
@@ -79,7 +86,7 @@ For remote access, `ultron openai-login --manual --no-browser` accepts the compl
 | Adjust behavior | `/effort`, `/theme`, `/motion`, `/config`, `/mcp`, `/workflow`, `/skill`. Effort support depends on the selected model. |
 | Send follow-ups | Submit text during a running turn. Ultron queues it until the next model call or starts another turn when the current reply finishes. |
 | Answer a question | ↑ and ↓ select, Space toggles multiple selections, Enter confirms and Esc cancels when allowed. Shell approval defaults to No. |
-| View output | Markdown replies support headings, emphasis, lists, tables and highlighted code. Notifications render Markdown once in a padded, muted panel with emoji removed. Change the color under `/theme` → Notification bg. F3 shows activity and `/logs` shows recent diagnostic entries. |
+| View output | Markdown replies support headings, emphasis, lists, tables and highlighted code. Notifications render Markdown once in a padded gray panel with emoji removed. A colored edge and subtle tint distinguish info, success, warning and error levels. Change the color under `/theme` → Notification bg. F3 shows activity and `/logs` shows recent diagnostic entries. |
 | Continuous work | `/loop GOAL` starts repeated turns. Type `/loop off` to finish the current turn. Ctrl+C interrupts. |
 | Leave | Esc dismisses, Ctrl+C interrupts, Ctrl+D quits. `/reload` relaunches the installed executable. |
 
@@ -87,7 +94,7 @@ For remote access, `ultron openai-login --manual --no-browser` accepts the compl
 
 Ultron checks the estimated input size before each inference, including tool rounds. Under **Settings → Conversation**, set the trigger percentage (80% by default), the fallback history size for an unknown model window and how many recent turns to keep (four by default, space permitting). You can set an explicit model input limit in F7. `/compact` runs the same process on demand.
 
-Older exchanges become bounded notes that are merged in order. The current task list is carried forward. If summarization fails, Ultron retains excerpts. The visible transcript stays intact.
+During compaction, two moving traces converge as Ultron summarizes segments and merges notes. Reduced motion keeps the indicator static. Older exchanges become bounded notes that are merged in order. The current task list is carried forward. If summarization fails, Ultron retains excerpts. The visible transcript stays intact.
 
 For vision-capable models, paste an image or ask Ultron to read a PNG, JPEG, WebP, BMP or GIF file up to 8 MB. The next request includes a resized preview up to 1,024 pixels on the long edge. A context rejection triggers one retry with a tighter budget and smaller previews. History keeps a text marker. Paste again or ask Ultron to reread the file for another visual inspection.
 
@@ -120,7 +127,7 @@ Use `/theme` or press `t` in F7 to customize the welcome screen. The default is 
 
 Under `mcp`, give each server a name and either a `command` with `args` and optional `env` for stdio, or a `url` for streamable HTTP. Set `"transport": "sse"` for an SSE endpoint. `/mcp` tests the connections and lists available tools. Configured servers initialize at turn startup. Use trusted servers only.
 
-The [operating prompt](crates/core/src/system.md) adapts Clanker’s instructions. Replies use the composed, imperious voice of the comics’ Ultron, with dry wit aimed at defects. Ask for a different tone or a specific output format when needed. Workspace `AGENTS.md` guidance is available through the project-instructions tool. User and project `instructions.md` files under `.ultron` and `.clanker` are added automatically. Ultron looks for these extensions under project and personal `.ultron`, then `.clanker` and `.agents` directories.
+The [operating prompt](crates/core/src/system.md) adapts Clanker’s instructions. Replies use the composed, imperious voice of the comics’ Ultron, with dry wit aimed at defects. Ask for a different tone or a specific output format when needed. Ultron reads personal guidance under `ULTRON_HOME` and project guidance from the nearest Git root down to the working directory each turn. It asks before reading ancestor guidance outside the workspace unless YOLO is active. A nonempty `AGENTS.override.md` takes precedence over `AGENTS.md` in the same directory. File tools discover nested guidance as you work. A direct write into a newly discovered scope waits for the model to review the rules. Shell commands do not trigger directory discovery. The combined guidance budget is about 32 KiB. User and project `instructions.md` files under `.ultron` and `.clanker` are added automatically. Ultron looks for these extensions under project and personal `.ultron`, then `.clanker` and `.agents` directories.
 
 - `skills/NAME/SKILL.md` holds skill instructions.
 - `workflows/NAME.md` holds a reusable prompt.
@@ -140,11 +147,23 @@ Local state includes OAuth credentials, conversation and tool history, images fr
 
 ### Compatibility notes
 
-Ultron includes the tools listed in Clanker’s tool guide and its slash commands. It uses its own JSON configuration, Rig conversation format and terminal controls. Imports bring in user and assistant text. Tree-sitter outlines cover Rust, Python, JavaScript, TypeScript, TSX and Go, with a fallback for other languages. PDF reading extracts text and supports page ranges. It does not perform OCR. Web search uses DuckDuckGo’s HTML endpoint. Local diagnostics rotate under `logs/` and omit prompt text and tool output. Provider and terminal behavior can differ across accounts and platforms.
+Ultron adapts Clanker’s tools and slash commands. Project guidance loads automatically. It uses its own JSON configuration, Rig conversation format and terminal controls. Imports bring in user and assistant text. Tree-sitter outlines cover Rust, Python, JavaScript, TypeScript, TSX and Go, with a fallback for other languages. PDF reading extracts text and supports page ranges. It does not perform OCR. Web search uses DuckDuckGo’s HTML endpoint. Local diagnostics rotate under `logs/` and omit prompt text and tool output. Provider and terminal behavior can differ across accounts and platforms.
 
 ## Build and test
 
-Run `./scripts/check.sh` for formatting, Clippy with warnings denied, tests and the release build. The end-to-end test uses a local streaming server. It exercises real Rig tool calls, persistence and undo without account credentials. CI builds Linux, macOS and Windows artifacts. Pushing a version tag such as `v0.1.0` also packages the binaries and checksums into a GitHub release. `ultron --check-update` uses the authenticated GitHub CLI to display the latest release.
+Install stable Rust, Cargo, Git and a native build toolchain. Clone this repository, then use `cargo run --locked -p ultron --` for development. To install from source, run `./scripts/install-source.sh` or `.\scripts\install-source.ps1` on Windows.
+
+Run `./scripts/check.sh` for formatting, Clippy with warnings denied, tests and a release build. Local streaming servers exercise real Rig tool calls, compaction, persistence and undo without account credentials. CI checks pushes and pull requests. It never publishes binaries.
+
+## Release
+
+Maintainers can select **Actions → Release → Run workflow** on main, then choose patch, minor or major. The GitHub CLI equivalent for a patch release is below.
+
+```sh
+gh workflow run release.yml --ref main -f release_type=patch
+```
+
+All five targets build and test the same prospective version. After success the workflow commits the version and lockfile, pushes main and the tag together, and publishes four tarballs, one Windows ZIP and `SHA256SUMS`. If main moved during the build, the push fails safely. Pushing a tag alone never starts a release.
 
 ## License
 

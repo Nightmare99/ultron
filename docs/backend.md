@@ -40,3 +40,9 @@ Use `store.sessions()` to list IDs and names. Pass either to `reset` and access 
 Use `queue_followup` to send instructions while the model is busy. `Event::FollowUp` marks consumption. On completion, use `take_pending` to check for late arrivals. `Backend::agents`, `steer` and `stop_agent` provide specialist controls. `Backend::refresh_models` updates an account without signing in again.
 
 The provider adapter consumes SSE while fulfilling Rig's completion request. Rig handles tool selection and multi-turn history. Native tool calls, results and images are converted at the protocol boundary. Provider-specific replay data for the active round stays separate from user-visible text.
+
+## Progress and guidance
+
+Render `Event::Notification(level, markdown)` once. System notices remain separate. `Event::Compaction` carries segment and merge counts followed by the number of messages summarized and retained. Keep the progress display transient and reset it on cancellation or error.
+
+The backend loads scoped AGENTS files at the start of each turn and on file-tool access. Their contents enter the system context separately from the persisted transcript. Frontends should handle approval requests for parent directories like other external file approvals.
