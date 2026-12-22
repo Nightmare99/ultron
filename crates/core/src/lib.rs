@@ -32,6 +32,12 @@ mod storage;
 mod tools;
 pub use storage::*;
 
+pub struct Choices {
+    pub options: Vec<String>,
+    pub multi_select: bool,
+    pub allow_other: bool,
+    pub allow_cancel: bool,
+}
 pub enum Event {
     Text(String),
     Notice(String),
@@ -40,6 +46,7 @@ pub enum Event {
     Question {
         prompt: String,
         approval: bool,
+        choices: Option<Choices>,
         reply: oneshot::Sender<String>,
     },
     Usage(u64, u64),
@@ -82,10 +89,19 @@ impl Turn {
         let _ = self.tx.send(e);
     }
     async fn ask(&self, prompt: String, approval: bool) -> Result<String> {
+        self.question(prompt, approval, None).await
+    }
+    async fn question(
+        &self,
+        prompt: String,
+        approval: bool,
+        choices: Option<Choices>,
+    ) -> Result<String> {
         let (reply, answer) = oneshot::channel();
         self.emit(Event::Question {
             prompt,
             approval,
+            choices,
             reply,
         });
         let answer = answer.await.context("Cancelled")?;

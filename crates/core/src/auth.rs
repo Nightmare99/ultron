@@ -218,6 +218,7 @@ async fn browser(p: &str, tx: &Sender, options: LoginOptions) -> Result<V> {
         tx.send(Event::Question {
             prompt: "Unofficial Google integration. Clanker reports account bans. Continue?".into(),
             approval: true,
+            choices: None,
             reply,
         })
         .ok();

@@ -529,8 +529,8 @@ pub fn render(f: &mut Frame, a: &mut App) {
         draw(f, x + 4, y + i as u16, width - 5, line, p.fg)
     }
     if a.input.is_empty() {
-        let hint = if let Some((_, approval, _)) = &a.question {
-            if *approval {
+        let hint = if let Some(q) = &a.question {
+            if q.approval {
                 "Approve?  y / N  ·  Enter to confirm"
             } else {
                 "Your answer…"
@@ -587,11 +587,38 @@ pub fn render(f: &mut Frame, a: &mut App) {
             }
         }
     }
-    if let Some((prompt, _, _)) = &a.question {
+    if let Some(q) = &a.question {
         body.y = 2;
         body.height = y.saturating_sub(3);
         f.render_widget(Clear, body);
-        let lines = rows(prompt, body.width as usize);
+        let mut lines = rows(&q.prompt, body.width as usize);
+        if let Some(c) = &q.choices {
+            let count = c.options.len() + usize::from(c.allow_other);
+            let n = count.min(body.height.saturating_sub(1) as usize);
+            body.height -= n as u16;
+            let first = (q.selected + 1).saturating_sub(n);
+            for i in first..first + n {
+                let label = c.options.get(i).map_or("Other…", String::as_str);
+                let mark = if q.checked.contains(&i) {
+                    "✓"
+                } else if q.selected == i {
+                    "›"
+                } else {
+                    " "
+                };
+                draw(
+                    f,
+                    x,
+                    body.bottom() + (i - first) as u16,
+                    width,
+                    &format!("{mark} {label}"),
+                    if q.selected == i { accent } else { p.fg },
+                );
+            }
+        }
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
         let start = a
             .scroll
             .min(lines.len().saturating_sub(body.height as usize));
@@ -602,7 +629,17 @@ pub fn render(f: &mut Frame, a: &mut App) {
             body,
         );
     }
-    let footer = if a.question.is_some() {
+    let footer = if let Some(c) = a.question.as_ref().and_then(|q| q.choices.as_ref()) {
+        format!(
+            "↑ ↓ move   {}↵ choose{}",
+            if c.multi_select {
+                "Space toggle   "
+            } else {
+                ""
+            },
+            if c.allow_cancel { "   Esc cancel" } else { "" }
+        )
+    } else if a.question.is_some() {
         "PgUp/Dn review    Esc decline".into()
     } else if !a.choices.is_empty() {
         "↑ ↓ navigate    Tab complete    ↵ choose".into()
@@ -629,7 +666,7 @@ pub fn render(f: &mut Frame, a: &mut App) {
     } else if a.png.is_some() {
         "◈  PNG attached".into()
     } else if width >= 58 {
-        "↵ send    / commands    F5 compose".into()
+        "↵ send    / commands    F5 compose    F7 models".into()
     } else {
         "↵ send   / commands".into()
     };

@@ -186,13 +186,58 @@ async fn main() -> Result<()> {
             Event::Question {
                 prompt,
                 approval,
+                choices,
                 reply,
             } => {
                 use std::io::IsTerminal;
-                eprint!("{prompt} {} ", if approval { "[y/N]" } else { ">" });
+                eprintln!("{prompt}");
+                if let Some(c) = &choices {
+                    for (i, opt) in c.options.iter().enumerate() {
+                        eprintln!("  {}. {opt}", i + 1)
+                    }
+                    if c.multi_select {
+                        eprintln!("Select numbers separated by commas.")
+                    }
+                    if c.allow_other {
+                        eprintln!("Type your own answer or o for Other.")
+                    }
+                    if c.allow_cancel {
+                        eprintln!("Enter 0 to cancel.")
+                    }
+                }
+                eprint!("{} ", if approval { "[y/N]" } else { ">" });
                 let mut answer = String::new();
-                if io::stdin().is_terminal() {
+                if !approval || io::stdin().is_terminal() {
                     io::stdin().read_line(&mut answer)?;
+                }
+                let mut answer = answer.trim().to_owned();
+                if let Some(c) = choices {
+                    if answer == "0" || answer.is_empty() {
+                        answer.clear()
+                    } else if answer == "o" && c.allow_other {
+                        answer.clear();
+                        eprint!("Other > ");
+                        io::stdin().read_line(&mut answer)?;
+                    } else if let Some(values) = answer
+                        .split([',', ' '])
+                        .filter(|x| !x.is_empty())
+                        .map(|x| {
+                            c.options
+                                .get(x.parse::<usize>().ok()?.checked_sub(1)?)
+                                .cloned()
+                        })
+                        .collect::<Option<Vec<_>>>()
+                    {
+                        if values.len() > 1 && !c.multi_select {
+                            bail!("Choose one answer")
+                        }
+                        answer = values.join(", ")
+                    } else if !c.allow_other {
+                        bail!("Choose a listed answer")
+                    }
+                    if answer.trim().is_empty() && !c.allow_cancel {
+                        bail!("Answer required")
+                    }
                 }
                 let _ = reply.send(answer.trim().into());
             }

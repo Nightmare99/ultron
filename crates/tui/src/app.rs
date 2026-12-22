@@ -44,14 +44,21 @@ const COMMANDS: &[(&str, &str)] = &[
     ("motion", "Toggle animation"),
     ("history", "List conversations"),
     ("logs", "View diagnostic logs"),
-    ("mcp", "Configured MCP servers"),
+    ("mcp", "Test MCP servers and list tools"),
     ("config", "Show settings"),
     ("reload", "Restart in this session"),
     ("help", "Keyboard shortcuts"),
     ("clear", "Start a new session"),
     ("exit", "Quit Ultron"),
 ];
-type Answer = oneshot::Sender<String>;
+pub struct Question {
+    pub prompt: String,
+    pub approval: bool,
+    pub choices: Option<ultron_core::Choices>,
+    pub selected: usize,
+    pub checked: Vec<usize>,
+    reply: oneshot::Sender<String>,
+}
 pub struct App {
     pub b: Backend,
     pub cache: view::ChatCache,
@@ -68,7 +75,7 @@ pub struct App {
     pub intro: bool,
     pub motion: bool,
     reduced: bool,
-    pub question: Option<(String, bool, Answer)>,
+    pub question: Option<Question>,
     pub expanded: bool,
     pub png: Option<Vec<u8>>,
     pub tokens: u64,
@@ -76,7 +83,7 @@ pub struct App {
     pub panel: Option<(String, String)>,
     pub loop_goal: Option<String>,
     pub elapsed: Instant,
-    queue: VecDeque<(String, bool, Answer)>,
+    queue: VecDeque<Question>,
     tx: Sender,
     history: Vec<String>,
     hist: usize,
@@ -177,10 +184,7 @@ pub async fn start(b: Backend, no_motion: bool) -> Result<()> {
                     dirty = true;
                 }
             }
-            if a.question
-                .as_ref()
-                .is_some_and(|(_, _, reply)| reply.is_closed())
-            {
+            if a.question.as_ref().is_some_and(|q| q.reply.is_closed()) {
                 a.answer(String::new());
                 dirty = true;
             }
@@ -258,6 +262,14 @@ impl App {
                 &mut self.b,
                 KeyEvent::new(if up { K::Up } else { K::Down }, M::NONE),
             );
+        } else if let Some(q) = &mut self.question
+            && let Some(c) = &q.choices
+        {
+            q.selected = if up {
+                q.selected.saturating_sub(1)
+            } else {
+                (q.selected + 1).min(c.options.len() - 1 + usize::from(c.allow_other))
+            };
         } else if !self.choices.is_empty() && self.question.is_none() && self.panel.is_none() {
             self.selected = if up {
                 self.selected.saturating_sub(1)
@@ -295,18 +307,27 @@ impl App {
             Event::Question {
                 prompt,
                 approval,
+                choices,
                 reply,
             } => {
+                let question = Question {
+                    prompt,
+                    approval,
+                    choices,
+                    reply,
+                    selected: 0,
+                    checked: vec![],
+                };
                 self.panel = None;
                 self.editor = None;
                 self.scroll = 0;
                 self.choices.clear();
                 if self.question.is_some() {
-                    self.queue.push_back((prompt, approval, reply))
+                    self.queue.push_back(question)
                 } else {
                     self.draft = std::mem::take(&mut self.input);
                     self.cursor = 0;
-                    self.question = Some((prompt, approval, reply))
+                    self.question = Some(question)
                 }
             }
             Event::Done(result) => {
@@ -314,6 +335,14 @@ impl App {
                 self.streaming = false;
                 match result {
                     Ok(t) => {
+                        if let Some(body) = t.strip_prefix("MCP servers\n")
+                            && self
+                                .panel
+                                .as_ref()
+                                .is_some_and(|(title, _)| title == "MCP servers")
+                        {
+                            self.panel("MCP servers", body.into());
+                        }
                         if t.starts_with("Connected ") || t.starts_with("Refreshed ") {
                             self.note(t)
                         }
@@ -330,8 +359,8 @@ impl App {
         }
     }
     fn answer(&mut self, s: String) {
-        if let Some((_, _, reply)) = self.question.take() {
-            let _ = reply.send(s);
+        if let Some(q) = self.question.take() {
+            let _ = q.reply.send(s);
         }
         self.scroll = 0;
         self.question = self.queue.pop_front();
@@ -361,6 +390,14 @@ impl App {
         self.selected = 0;
     }
     fn insert(&mut self, s: &str) {
+        if let Some(q) = &mut self.question
+            && let Some(c) = &q.choices
+        {
+            if !c.allow_other {
+                return;
+            }
+            q.selected = c.options.len();
+        }
         self.input.insert_str(self.cursor, s);
         self.cursor += s.len();
         self.complete()
@@ -528,7 +565,14 @@ impl App {
             "/agents"|"/tasks" => self.panel("Tasks  /stop ID · /steer ID text", self.b.agents()),
             "/stop" => {self.b.stop_agent(arg)?;self.note(format!("Stopped {arg}"))}
             "/steer"=>{let (key,message)=arg.split_once(' ').context("Usage /steer ID text")?; self.b.steer(key,message)?;self.note(format!("Follow-up queued for {key}"))}
-            "/mcp" => self.panel("MCP servers", self.b.settings.mcp.keys().cloned().collect::<Vec<_>>().join("\n")),
+            "/mcp" => {
+                let b=self.b.clone();let tx=self.tx.clone();
+                self.panel("MCP servers","Checking connections…".into());
+                self.task=Some(tokio::spawn(async move{
+                    let result=b.mcp_status().await;
+                    let _=tx.send(Event::Done(Ok(format!("MCP servers\n{result}"))));
+                }))
+            },
             "/config" => self.panel("Settings", format!("{}\nSession {}\nModel {}\nTheme {}\nMax turns {}\nShell approval {}\nRun ultron config to edit.", s.home.display(), self.b.session, self.b.model, self.b.settings.theme, self.b.settings.max_turns, !self.b.yolo)),
             "/logs"=>self.panel("Logs",self.b.logs()?),
             "/transcript" => self.panel("Activity", self.log.iter().map(|(k, t)| format!("{k}\n{t}\n")).collect::<Vec<_>>().join("\n")),
@@ -572,6 +616,55 @@ impl App {
             self.quit = true;
             return Ok(());
         }
+        if let Some(q) = &mut self.question
+            && let Some(c) = &q.choices
+            && !(ctrl && k.code == K::Char('c'))
+        {
+            let count = c.options.len() + usize::from(c.allow_other);
+            match k.code {
+                K::Esc => {
+                    if c.allow_cancel {
+                        self.answer(String::new())
+                    }
+                }
+                K::Up | K::Down | K::Tab => {
+                    q.selected = (q.selected + if k.code == K::Up { count - 1 } else { 1 }) % count;
+                }
+                K::Char(' ') if c.multi_select && q.selected < c.options.len() => {
+                    if let Some(pos) = q.checked.iter().position(|&i| i == q.selected) {
+                        q.checked.remove(pos);
+                    } else {
+                        q.checked.push(q.selected)
+                    }
+                }
+                K::Enter => {
+                    let mut picked: Vec<_> =
+                        q.checked.iter().map(|&i| c.options[i].clone()).collect();
+                    if q.selected == c.options.len() {
+                        if self.input.trim().is_empty() {
+                            return Ok(());
+                        }
+                        picked.push(self.input.trim().into());
+                    } else if picked.is_empty() {
+                        picked.push(c.options[q.selected].clone())
+                    }
+                    self.answer(picked.join(", "));
+                }
+                K::PageUp | K::PageDown => self.scroll_by(k.code == K::PageUp, 8),
+                K::Char(ch) if !ctrl && c.allow_other => {
+                    q.selected = c.options.len();
+                    self.insert(&ch.to_string())
+                }
+                _ if c.allow_other && q.selected == c.options.len() => {
+                    return self.edit_input(k, ctrl, alt);
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        self.edit_input(k, ctrl, alt)
+    }
+    fn edit_input(&mut self, k: KeyEvent, ctrl: bool, alt: bool) -> Result<()> {
         if let Some(e) = &mut self.editor {
             match e.key(&mut self.b, k) {
                 Action::Close => self.editor = None,
@@ -818,6 +911,7 @@ mod tests {
         a.event(Event::Question {
             prompt: "run?".into(),
             approval: true,
+            choices: None,
             reply,
         });
         a.key(KeyEvent::new(K::Enter, M::NONE)).unwrap();

@@ -142,7 +142,11 @@ const SPECS: &[(&str, &str, &str)] = &[
     ),
     ("todo_read", "Read plan", ""),
     ("notify", "Send progress to user", "message"),
-    ("ask_user", "Ask for input", "question"),
+    (
+        "ask_user",
+        "Ask for input with 2–10 choices, or a free-form answer",
+        "question options? multi_select? allow_other? allow_cancel?",
+    ),
     (
         "remember",
         "Save durable memory",
@@ -194,6 +198,8 @@ pub fn list(t: &Turn) -> Vec<Box<dyn ToolDyn>> {
                 required.push(k)
             }
             props[k] = match k {
+                "options" => json!({"type":"array","items":{"type":"string"}}),
+                "multi_select" | "allow_other" | "allow_cancel" => json!({"type":"boolean"}),
                 "todos" => {
                     json!({"type":"array","items":{"type":"object","properties":{"content":{"type":"string"},"active_form":{"type":"string"},"status":{"type":"string"}},"required":["content","status"]}})
                 }
@@ -414,7 +420,32 @@ async fn dispatch(t: &Turn, n: &str, a: V) -> Result<String> {
             t.emit(Event::Notice(arg(&a, "message")?.into()));
             Ok("Sent".into())
         }
-        "ask_user" => t.ask(arg(&a, "question")?.into(), false).await,
+        "ask_user" => {
+            let prompt = arg(&a, "question")?.to_owned();
+            if a["options"].is_null() {
+                return t.ask(prompt, false).await;
+            }
+            let options: Vec<String> = serde_json::from_value(a["options"].clone())?;
+            ensure!(
+                (2..=10).contains(&options.len())
+                    && options
+                        .iter()
+                        .all(|x| !x.trim().is_empty() && !x.contains(['\r', '\n'])),
+                "Supply 2–10 nonempty one-line choices"
+            );
+            let choices = Choices {
+                options,
+                multi_select: a["multi_select"] == true,
+                allow_other: a["allow_other"] != false,
+                allow_cancel: a["allow_cancel"] != false,
+            };
+            let answer = t.question(prompt, false, Some(choices)).await?;
+            Ok(if answer.is_empty() {
+                "Cancelled".into()
+            } else {
+                answer
+            })
+        }
         "remember" | "forget" | "revise_memory" => s.memory(n, a),
         "recall" | "list_memories" => s.memories(a["query"].as_str().unwrap_or("")),
         "load_skill" | "load_agent" => {
@@ -494,6 +525,23 @@ mod tests {
                 cancel: Default::default(),
             },
         )
+    }
+    #[tokio::test]
+    async fn notify_emits_only_one_notice() {
+        let (_dir, mut turn) = fixture();
+        let (tx, mut rx) = channel();
+        turn.tx = tx;
+        let tool = list(&turn)
+            .into_iter()
+            .find(|t| t.name() == "notify")
+            .unwrap();
+        let result = tool
+            .call(json!({"message":"Ready"}).to_string())
+            .await
+            .unwrap();
+        assert_eq!(result, "Sent");
+        assert!(matches!(rx.try_recv(),Ok(Event::Notice(s)) if s=="Ready"));
+        assert!(rx.try_recv().is_err());
     }
     #[test]
     fn stale_reads_and_ambiguous_edits_are_rejected() {
