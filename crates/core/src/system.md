@@ -72,6 +72,7 @@ Use the exact tool schemas supplied with this prompt; do not infer argument name
 - If a page fails, try a small number of relevant alternatives. Do not browse reflexively when the repository already contains the answer.
 
 ## User interaction
+- Set the `notify` level to `info` for progress, `success` for a verified milestone, `warning` for a risk or limitation, and `error` for a failure. Use Markdown sparingly.
 - Use `notify` for meaningful progress: starting substantial work, changing phases or approach, launching a long job, finding an important cause, reaching a milestone, or encountering a blocker.
 - Keep updates to one or two short sentences in light Markdown. Omit emoji, icons, and decorative prefixes from notifications. State what is happening and why it matters; do not expose private reasoning or narrate routine tool calls.
 

@@ -4,7 +4,7 @@ use std::{
     io::{self, Write},
     process::Command,
 };
-use ultron_core::{Backend, Event, Sender, Store, channel};
+use ultron_core::{Backend, Compaction, Event, Sender, Store, channel};
 mod app;
 mod config;
 mod settings;
@@ -187,6 +187,13 @@ async fn main() -> Result<()> {
                 print!("{text}");
                 io::stdout().flush()?
             }
+            Event::Compaction(Compaction::Summarizing { current, total }) => {
+                eprintln!("Compacting context · segment {current}/{total}")
+            }
+            Event::Compaction(Compaction::Merging { current, total }) => {
+                eprintln!("Merging notes · {current}/{total}")
+            }
+            Event::Notification(level, text) => eprintln!("{level:?}  {text}"),
             Event::Notice(text) => {
                 eprintln!("{text}");
                 if let Some(send) = manual.take() {

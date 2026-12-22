@@ -49,7 +49,23 @@ pub struct Choices {
     pub allow_other: bool,
     pub allow_cancel: bool,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compaction {
+    Summarizing { current: usize, total: usize },
+    Merging { current: usize, total: usize },
+    Finished { summarized: usize, kept: usize },
+}
 pub enum Event {
+    Compaction(Compaction),
+    Notification(Level, String),
     Text(String),
     FollowUp(String),
     Notice(String),

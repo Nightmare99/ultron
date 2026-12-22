@@ -7,10 +7,10 @@ use std::sync::OnceLock;
 use unicode_width::UnicodeWidthStr;
 
 pub const BG: Color = Color::Rgb(0, 0, 0);
-pub const SURFACE: Color = Color::Rgb(11, 19, 22);
+pub const SURFACE: Color = Color::Rgb(21, 21, 21);
 pub const FG: Color = Color::Rgb(232, 242, 245);
 pub const SUB: Color = Color::Rgb(144, 165, 173);
-const LINE: Color = Color::Rgb(47, 66, 73);
+const LINE: Color = Color::Rgb(63, 63, 63);
 pub const RED: Color = Color::Rgb(255, 128, 123);
 pub const GOOD: Color = Color::Rgb(116, 214, 176);
 const CYAN: Color = Color::Rgb(66, 230, 245);
@@ -52,7 +52,7 @@ impl Palette {
             fg: get("text", FG),
             sub: get("secondary", SUB),
             panel: get("panel", SURFACE),
-            notification: get("notification", Color::Rgb(22, 32, 39)),
+            notification: get("notification", Color::Rgb(32, 32, 32)),
             good: get("added", GOOD),
             red: get("removed", RED),
         }
@@ -322,6 +322,14 @@ fn wrap(line: Line<'_>, width: usize, out: &mut Vec<Line<'static>>) {
     out.push(current);
 }
 
+fn blend(base: Color, ink: Color, amount: f32) -> Color {
+    let (Color::Rgb(r, g, b), Color::Rgb(x, y, z)) = (base, ink) else {
+        return ink;
+    };
+    let ch = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * amount) as u8;
+    Color::Rgb(ch(r, x), ch(g, y), ch(b, z))
+}
+
 fn format_entry(
     name: &str,
     text: &str,
@@ -397,7 +405,14 @@ fn format_entry(
         return lines;
     }
     let clean = text.replace('\t', "    ");
-    let notice = name == "Notification";
+    let level = name.strip_prefix("Notification · ");
+    let notice = name == "Notification" || level.is_some();
+    let tone = match level {
+        Some("Success") => p.good,
+        Some("Warning") => Color::Rgb(235, 188, 101),
+        Some("Error") => p.red,
+        _ => accent,
+    };
     if !notice && name != "Ultron ·" {
         lines.push(
             Line::from(name.to_owned())
@@ -411,7 +426,7 @@ fn format_entry(
         } else {
             width
         };
-        let options = tui_markdown::Options::new(Markdown(accent)).table_width(width);
+        let options = tui_markdown::Options::new(Markdown(tone)).table_width(width);
         let parsed = tui_markdown::from_str_with_options(&clean, &options);
         for mut line in parsed.lines {
             line.style = Style::default()
@@ -432,8 +447,19 @@ fn format_entry(
         lines.insert(0, Line::default());
         lines.push(Line::default());
         for line in &mut lines {
-            line.style.bg = Some(p.notification);
-            line.spans.insert(0, Span::raw("  "));
+            line.style.bg = Some(if level.is_some_and(|l| l != "Info") {
+                blend(p.notification, tone, 0.065)
+            } else {
+                p.notification
+            });
+            line.spans.insert(
+                0,
+                if level.is_some() {
+                    Span::styled("▎ ", tone)
+                } else {
+                    Span::raw("  ")
+                },
+            );
         }
     }
     lines.push(Line::default());
@@ -654,6 +680,60 @@ pub fn selection(f: &mut Frame, a: (u16, u16), b: (u16, u16), highlight: bool) -
     rows.join("\n")
 }
 
+// Mirrored traces converge on a fixed pair of bars. Keep the label stationary
+// and reserve exactly one row, regardless of the frame or segment count.
+fn compact_line(
+    phase: ultron_core::Compaction,
+    tick: Option<u64>,
+    width: u16,
+    accent: Color,
+) -> Line<'static> {
+    use ultron_core::Compaction::*;
+    let (label, current, total) = match phase {
+        Summarizing { current, total } => ("Compacting context", current, total),
+        Merging { current, total } => ("Merging notes", current, total),
+        Finished { .. } => return Line::default(),
+    };
+    let label = if width < 34 { "Compacting" } else { label };
+    let detail = if total > 1 {
+        format!("   {current}/{total}")
+    } else {
+        String::new()
+    };
+    let half = ((width as usize).saturating_sub(label.len() + detail.len() + 8) / 2).min(14);
+    let mut spans = Vec::new();
+    if half > 0 {
+        let wave = |d: usize| {
+            let offset = match tick {
+                Some(n) => (n as usize + d) % 12,
+                None => d.min(6),
+            };
+            let glyph = match offset {
+                0 => "█",
+                1 => "▓",
+                2 => "▒",
+                3 => "░",
+                _ => "·",
+            };
+            let brightness = match offset {
+                0 => 1.,
+                1 => 0.85,
+                2 => 0.72,
+                3 => 0.55,
+                _ => 0.28,
+            };
+            Span::styled(glyph, blend(BG, accent, brightness))
+        };
+        spans.extend((1..=half).rev().map(wave));
+        spans.push(Span::styled("▐▌", accent));
+        spans.extend((1..=half).map(wave));
+        spans.push(Span::raw("  "));
+    }
+    spans.push(Span::styled(label, accent).bold());
+    spans.push(Span::styled(detail, SUB));
+    Line::from(spans).centered()
+}
+
 pub fn render(f: &mut Frame, a: &mut App) {
     let full = f.area();
     let w = full.width;
@@ -752,6 +832,19 @@ pub fn render(f: &mut Frame, a: &mut App) {
         draw(f, x + 5, y, width - 6, hint, p.sub);
     }
     let mut body = Rect::new(x, 3, width, (y - 1).saturating_sub(4));
+    if let Some((since, phase)) = a.compacting
+        && body.height >= 2
+        && a.scroll == 0
+        && a.question.is_none()
+        && a.choices.is_empty()
+    {
+        body.height -= 2;
+        let tick = a.motion.then(|| (since.elapsed().as_millis() / 80) as u64);
+        f.render_widget(
+            compact_line(phase, tick, width, accent),
+            Rect::new(x, body.bottom() + 1, width, 1),
+        );
+    }
     if body.height > 0 {
         if a.log.is_empty() {
             let mut hero = body;
@@ -792,7 +885,7 @@ pub fn render(f: &mut Frame, a: &mut App) {
             f.render_widget(Clear, rect);
             f.render_widget(
                 Block::default().bg(if i == a.selected {
-                    Color::Rgb(27, 48, 54)
+                    Color::Rgb(42, 42, 42)
                 } else {
                     p.panel
                 }),
@@ -866,6 +959,8 @@ pub fn render(f: &mut Frame, a: &mut App) {
         "PgUp/Dn review    Esc decline".into()
     } else if !a.choices.is_empty() {
         "↑ ↓ navigate    Tab complete    ↵ choose".into()
+    } else if let Some((since, _)) = a.compacting {
+        format!("Compacting   {}s   ^C interrupt", since.elapsed().as_secs())
     } else if a.task.is_some() {
         let pulse = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let mark = if a.motion {
@@ -946,6 +1041,47 @@ pub fn render(f: &mut Frame, a: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_frames_move_inward_without_shifting_the_label() {
+        let phase = ultron_core::Compaction::Summarizing {
+            current: 1,
+            total: 3,
+        };
+        for width in [22, 40, 96] {
+            let a = compact_line(phase, Some(0), width, CYAN);
+            let b = compact_line(phase, Some(3), width, CYAN);
+            assert_eq!(a.width(), b.width());
+            assert!(a.width() <= width as usize);
+            assert!(a.to_string().contains("1/3"));
+            if width >= 40 {
+                assert_ne!(a, b);
+            }
+            assert_eq!(
+                compact_line(phase, None, width, CYAN),
+                compact_line(phase, None, width, CYAN)
+            );
+        }
+    }
+    #[test]
+    fn severity_has_distinct_tints_and_neutral_defaults() {
+        let palette = Palette::new(&Default::default());
+        let mut colors = Vec::new();
+        for level in ["Info", "Success", "Warning", "Error"] {
+            let rows = format_entry(
+                &format!("Notification · {level}"),
+                "**Status**",
+                32,
+                CYAN,
+                &palette,
+            );
+            assert_eq!(rows.len(), 4);
+            assert!(rows[1].to_string().contains("Status"));
+            let bg = rows[1].style.bg.unwrap();
+            assert!(!colors.contains(&bg));
+            colors.push(bg);
+        }
+        assert_eq!(colors[0], Color::Rgb(32, 32, 32));
+    }
     #[test]
     fn notification_tints_each_wrapped_row_and_keeps_separator_black() {
         let mut settings = ultron_core::Settings::default();

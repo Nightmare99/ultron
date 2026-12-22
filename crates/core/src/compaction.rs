@@ -208,12 +208,11 @@ impl providers::Model {
         let mut fallback_used = false;
         let mut unavailable = false;
         for (index, chunk) in segments.iter().enumerate() {
-            if segments.len() > 1 && t.progress.is_none() && !unavailable {
-                t.emit(Event::Notice(format!(
-                    "Summarizing segment {} of {}",
-                    index + 1,
-                    segments.len()
-                )));
+            if t.progress.is_none() && !unavailable {
+                t.emit(Event::Compaction(Compaction::Summarizing {
+                    current: index + 1,
+                    total: segments.len(),
+                }));
             }
             let mut stack = vec![(chunk.as_str(), 0)];
             while let Some((part, depth)) = stack.pop() {
@@ -247,7 +246,14 @@ impl providers::Model {
             }
             let count = notes.len();
             let chunks = pack(std::mem::take(&mut notes), budget);
-            for chunk in chunks {
+            let total = chunks.len();
+            for (index, chunk) in chunks.into_iter().enumerate() {
+                if t.progress.is_none() {
+                    t.emit(Event::Compaction(Compaction::Merging {
+                        current: index + 1,
+                        total,
+                    }));
+                }
                 let reduced = self
                     .summarize_part(REDUCE, &chunk)
                     .await
@@ -345,9 +351,6 @@ impl providers::Model {
         if cut == 0 {
             return Ok(String::new());
         }
-        if turn.progress.is_none() {
-            turn.emit(Event::Notice("Compacting conversation…".into()))
-        }
         let room = budget.saturating_sub(size(&h[cut..]) + 256);
         ensure!(
             room >= 128,
@@ -359,6 +362,12 @@ impl providers::Model {
         ))];
         if h.get(cut).is_none_or(user_input) {
             prefix.push(Message::assistant("Context restored."));
+        }
+        if turn.progress.is_none() {
+            turn.emit(Event::Compaction(Compaction::Finished {
+                summarized: cut,
+                kept: h.len() - cut,
+            }));
         }
         h.splice(..cut, prefix);
         Ok(summary)

@@ -97,6 +97,7 @@ pub struct App {
     pub started: Instant,
     pub intro: bool,
     pub motion: bool,
+    pub compacting: Option<(Instant, Compaction)>,
     reduced: bool,
     pub question: Option<Question>,
     pub expanded: bool,
@@ -161,6 +162,7 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         reduced,
         intro: motion,
         motion,
+        compacting: None,
         question: None,
         expanded: false,
         png: None,
@@ -455,6 +457,20 @@ impl App {
                 self.log.push((format!("› {n}"), args))
             }
             Event::Usage(i, o) => self.tokens += i + o,
+            Event::Compaction(Compaction::Finished { summarized, kept }) => {
+                self.compacting = None;
+                self.note(format!(
+                    "Context compacted · {summarized} messages summarized · {kept} kept"
+                ));
+            }
+            Event::Compaction(phase) => {
+                let since = self.compacting.map_or_else(Instant::now, |s| s.0);
+                self.compacting = Some((since, phase));
+            }
+            Event::Notification(level, body) => {
+                self.streaming = false;
+                self.log.push((format!("Notification · {level:?}"), body));
+            }
             Event::Notice(t) => {
                 self.log.push(("Notification".into(), t));
                 self.streaming = false;
@@ -487,6 +503,7 @@ impl App {
                 }
             }
             Event::Done(result) => {
+                self.compacting = None;
                 self.task = None;
                 self.accepting = false;
                 let pending = self.b.take_pending();
@@ -1187,6 +1204,7 @@ impl App {
         {
             if let Some(task) = self.task.take() {
                 task.abort();
+                self.compacting = None;
                 self.b.stop_agents();
                 self.pending.clear();
                 self.b.take_pending();

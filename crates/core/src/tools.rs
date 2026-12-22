@@ -161,8 +161,8 @@ pub(super) const SPECS: &[(&str, &str, &str)] = &[
     ("todo_read", "Read plan", ""),
     (
         "notify",
-        "Send a concise progress update without emoji, icons or decorative prefixes",
-        "message",
+        "Send a concise Markdown update without emoji. Optional level (info, success, warning or error) and short title.",
+        "message level? title?",
     ),
     (
         "ask_user",
@@ -224,6 +224,7 @@ pub fn list(t: &Turn) -> Vec<Box<dyn ToolDyn>> {
                 required.push(k)
             }
             props[k] = match k {
+                "level" => json!({"type":"string","enum":["info","success","warning","error"]}),
                 "options" => json!({"type":"array","items":{"type":"string"}}),
                 "multi_select" | "allow_other" | "allow_cancel" => json!({"type":"boolean"}),
                 "todos" => {
@@ -501,7 +502,20 @@ async fn dispatch(t: &Turn, n: &str, a: V) -> Result<String> {
         "notify" => {
             let message = notification_text(arg(&a, "message")?);
             ensure!(!message.is_empty(), "Provide a text update without emoji");
-            t.emit(Event::Notice(message));
+            let level = match a["level"].as_str().or_else(|| a["severity"].as_str()) {
+                Some("success") => Level::Success,
+                Some("warning" | "warn") => Level::Warning,
+                Some("error") => Level::Error,
+                _ => Level::Info,
+            };
+            let title =
+                notification_text(a["title"].as_str().unwrap_or("")).replace(['\n', '\r'], " ");
+            let body = if title.is_empty() {
+                message
+            } else {
+                format!("**{title}**\n\n{message}")
+            };
+            t.emit(Event::Notification(level, body));
             Ok("Sent".into())
         }
         "ask_user" => {
@@ -673,7 +687,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result, "Sent");
-        assert!(matches!(rx.try_recv(),Ok(Event::Notice(s)) if s=="Ready"));
+        assert!(matches!(rx.try_recv(),Ok(Event::Notification(Level::Info,s)) if s=="Ready"));
+        tool.call(json!({"level":"warning","title":"⚠️ Check","message":"**Failed**"}).to_string())
+            .await
+            .unwrap();
+        assert!(
+            matches!(rx.try_recv(),Ok(Event::Notification(Level::Warning,s)) if s=="**Check**\n\n**Failed**")
+        );
         assert!(rx.try_recv().is_err());
     }
     #[tokio::test]
