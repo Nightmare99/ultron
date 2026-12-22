@@ -150,4 +150,4 @@ Run `./scripts/check.sh` for formatting, Clippy with warnings denied, tests and 
 
 Ultron’s original code and documentation use the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE), based on the [upstream template](https://github.com/the-shop/mitnc). The identifier is `LicenseRef-MITNC-1.0`.
 
-Clanker material retains its [original MIT notice](LICENSE-CLANKER). Third-party dependencies and the supplied face artwork remain subject to their respective rights.
+Third-party dependencies and the supplied face artwork remain subject to their respective rights.
