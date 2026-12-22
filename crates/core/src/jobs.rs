@@ -215,3 +215,15 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn guard_also_applies_to_unattended_shell() {
+        assert!(check_command("rm -rf /", &[]).is_err());
+        assert!(check_command("echo ok; mkfs.ext4 disk", &[]).is_err());
+        assert!(check_command("git push", &["push".into()]).is_err());
+        assert!(check_command("cargo test", &[]).is_ok());
+    }
+}

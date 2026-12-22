@@ -90,7 +90,20 @@ impl Turn {
     fn prompt(&self) -> String {
         let s = &self.app.store;
         let mut text = include_str!("system.md").to_owned();
+        if self.child {
+            if let Some((head, tail)) = text.split_once("## Agents")
+                && let Some((_, rest)) = tail.split_once("# COMPLETION")
+            {
+                text = format!("{head}# COMPLETION{rest}");
+            }
+            text.push_str(
+                "\nYou are a specialist. Report evidence and changed paths to the parent agent.",
+            );
+        }
         for p in [
+            dirs::home_dir()
+                .unwrap_or_default()
+                .join(".clanker/instructions.md"),
             s.home.join("instructions.md"),
             s.root.join(".ultron/instructions.md"),
             s.root.join(".clanker/instructions.md"),

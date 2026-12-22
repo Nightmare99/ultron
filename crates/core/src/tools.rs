@@ -481,6 +481,48 @@ pub struct Run {
     steer: mpsc::UnboundedSender<String>,
     pub abort: tokio::task::AbortHandle,
 }
+/// Overlay the working tree without staging or committing anything in the parent.
+async fn snapshot(source: &Store, target: &Store) -> Result<()> {
+    for args in [
+        vec![
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "HEAD",
+            "--",
+            ".",
+        ],
+        vec![
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            ".",
+        ],
+    ] {
+        let result = tokio::process::Command::new("git")
+            .args(args)
+            .current_dir(&source.root)
+            .output()
+            .await?;
+        ensure!(result.status.success(), "Unable to enumerate local changes");
+        for rel in result.stdout.split(|b| *b == 0).filter(|b| !b.is_empty()) {
+            let name = std::str::from_utf8(rel)?;
+            let Ok(src) = source.path(name) else { continue };
+            let dst = target.path(name)?;
+            if src.is_file() {
+                fs::create_dir_all(dst.parent().context("Missing worktree directory")?)?;
+                fs::copy(src, dst)?;
+            } else if !src.exists() && dst.is_file() {
+                fs::remove_file(dst)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
     let runs = &t.app.shared.runs;
     let key = if n == "spawn_subagent" {
@@ -491,6 +533,7 @@ async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
             .catalog("agents")
             .remove(name)
             .context("Unknown agent")?;
+        t.emit(Event::Notice(format!("Starting {name}")));
         let mut child = t.clone();
         child.child = true;
         child.cancel = Default::default();
@@ -508,7 +551,17 @@ async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
             .map(|v| serde_json::from_value::<Vec<String>>(v.clone()))
             .transpose()?;
         if a["isolation"] == "worktree" {
+            let prefix = tokio::process::Command::new("git")
+                .args(["rev-parse", "--show-prefix"])
+                .current_dir(&t.app.store.root)
+                .output()
+                .await?;
+            ensure!(
+                prefix.status.success() && prefix.stdout.iter().all(u8::is_ascii_whitespace),
+                "Worktree isolation needs a Git repository root"
+            );
             let dir = t.app.store.home.join("trees").join(&key);
+            fs::create_dir_all(dir.parent().unwrap())?;
             let result = tokio::process::Command::new("git")
                 .current_dir(&t.app.store.root)
                 .args(["worktree", "add", "--detach"])
@@ -518,6 +571,7 @@ async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
                 .await?;
             ensure!(result.status.success(), "Git worktree creation failed");
             child.app.store = Store::new(dir, t.app.store.home.clone())?;
+            snapshot(&t.app.store, &child.app.store).await?;
         }
         child.app.shared = Default::default();
         let (send, state) = watch::channel("running".to_string());
@@ -552,6 +606,10 @@ async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
                     .into_iter()
                     .map(|c| c.path.display().to_string())
                     .collect::<Vec<_>>();
+                child.emit(Event::Notice(format!(
+                    "Agent {} finished",
+                    child.app.session
+                )));
                 let _ = send.send(format!(
                     "{summary}\nWorkspace {} · changes {changes:?}",
                     child.app.store.root.display()
