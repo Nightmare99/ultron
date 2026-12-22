@@ -81,10 +81,7 @@ async fn exchange(p: &str, mut cache: V, mut form: V) -> Result<V> {
     } else {
         form["client_id"] =
             json!(std::env::var("ANTIGRAVITY_CLIENT_ID").unwrap_or_else(|_| GOOGLE.into()));
-        form["client_secret"] = json!(
-            std::env::var("ANTIGRAVITY_CLIENT_SECRET")
-                .context("Set ANTIGRAVITY_CLIENT_SECRET for your installed OAuth client")?
-        );
+        form["client_secret"] = json!(google_registration()?);
         "https://oauth2.googleapis.com/token"
     };
     let v = send(client().post(url).form(&form)).await?;
@@ -131,7 +128,7 @@ pub async fn credentials(s: &Store, p: &str) -> Result<V> {
     write(&path, &fresh)?;
     Ok(fresh)
 }
-async fn device(tx: &Sender) -> Result<V> {
+async fn device(tx: &Sender, no_browser: bool) -> Result<V> {
     let v = send(
         client()
             .post("https://github.com/login/device/code")
@@ -144,7 +141,9 @@ async fn device(tx: &Sender) -> Result<V> {
         field(&v, "user_code")?
     )))
     .ok();
-    let _ = webbrowser::open(uri);
+    if !no_browser {
+        let _ = webbrowser::open(uri);
+    }
     let mut interval = v["interval"].as_u64().unwrap_or(5);
     loop {
         sleep(Duration::from_secs(interval)).await;
@@ -176,13 +175,45 @@ fn callback(line: &str, path: &str, state: &str) -> Result<String> {
     );
     q.get("code").cloned().context("Authorization declined")
 }
-async fn browser(p: &str, tx: &Sender) -> Result<V> {
+fn verify_redirect(input: &str, redirect: &str, path: &str, state: &str) -> Result<String> {
+    let url = Url::parse(input.trim()).context("Expected the full callback URL")?;
+    ensure!(
+        url.origin() == Url::parse(redirect)?.origin() && url.path() == path,
+        "Unexpected callback origin or path"
+    );
+    callback(
+        &format!(
+            "GET {}?{} HTTP/1.1",
+            url.path(),
+            url.query().unwrap_or_default()
+        ),
+        path,
+        state,
+    )
+}
+
+fn google_registration() -> Result<String> {
+    if let Ok(value) = std::env::var("ANTIGRAVITY_CLIENT_SECRET") {
+        return Ok(value);
+    }
+    if std::env::var_os("ANTIGRAVITY_CLIENT_ID").is_none() {
+        let registration = include_str!(concat!(env!("OUT_DIR"), "/google-registration"));
+        if !registration.is_empty() {
+            return Ok(registration.into());
+        }
+    }
+    bail!("Provide ANTIGRAVITY_CLIENT_SECRET for your installed Google OAuth client")
+}
+
+#[derive(Default)]
+pub struct LoginOptions {
+    pub no_browser: bool,
+    pub manual: Option<oneshot::Receiver<String>>,
+}
+async fn browser(p: &str, tx: &Sender, options: LoginOptions) -> Result<V> {
     let google = p == "antigravity";
     if google {
-        ensure!(
-            std::env::var_os("ANTIGRAVITY_CLIENT_SECRET").is_some(),
-            "Unofficial integration. Set ANTIGRAVITY_CLIENT_SECRET for your installed Google OAuth client."
-        );
+        google_registration()?;
         let (reply, answer) = oneshot::channel();
         tx.send(Event::Question {
             prompt: "Unofficial Google integration. Clanker reports account bans. Continue?".into(),
@@ -202,13 +233,26 @@ async fn browser(p: &str, tx: &Sender) -> Result<V> {
     } else {
         vec![std::net::SocketAddr::from(([127, 0, 0, 1], 1455))]
     };
-    let listener = TcpListener::bind(&ports[..]).await?;
+    let listener = if options.manual.is_some() {
+        None
+    } else {
+        Some(
+            TcpListener::bind(&ports[..])
+                .await
+                .context("Callback port in use. Try --manual --no-browser")?,
+        )
+    };
+    let port = if let Some(l) = &listener {
+        l.local_addr()?.port()
+    } else {
+        ports[0].port()
+    };
     let path = if google {
         "/oauth-callback"
     } else {
         "/auth/callback"
     };
-    let redirect = format!("http://localhost:{}{path}", listener.local_addr()?.port());
+    let redirect = format!("http://localhost:{port}{path}");
     let state = uuid::Uuid::new_v4().simple().to_string();
     let verifier = format!(
         "{}{}",
@@ -248,7 +292,14 @@ async fn browser(p: &str, tx: &Sender) -> Result<V> {
         "Finish signing in in your browser\n{url}"
     )))
     .ok();
-    let _ = webbrowser::open(url.as_str());
+    if !options.no_browser {
+        let _ = webbrowser::open(url.as_str());
+    }
+    if let Some(input) = options.manual {
+        let code = verify_redirect(&input.await?, &redirect, path, &state)?;
+        return exchange(p,json!({}),json!({"code":code,"redirect_uri":redirect,"code_verifier":verifier,"grant_type":"authorization_code"})).await;
+    }
+    let listener = listener.context("Missing callback listener")?;
     loop {
         let (mut stream, _) = listener.accept().await?;
         let mut line = String::new();
@@ -457,16 +508,16 @@ async fn discover(p: &str, v: &mut V) -> Result<Vec<String>> {
     ensure!(!list.is_empty(), "No available models");
     Ok(list)
 }
-pub async fn login(s: &Store, p: &str, tx: Sender) -> Result<String> {
+pub async fn login(s: &Store, p: &str, tx: Sender, options: LoginOptions) -> Result<String> {
     ensure!(
         matches!(p, "copilot" | "chatgpt" | "antigravity"),
         "Unsupported login"
     );
     let mut cache = timeout(Duration::from_secs(600), async {
         if p == "copilot" {
-            device(&tx).await
+            device(&tx, options.no_browser).await
         } else {
-            browser(p, &tx).await
+            browser(p, &tx, options).await
         }
     })
     .await
@@ -495,6 +546,29 @@ mod tests {
             json!({"current":{"use_responses_lite":true},"older":{}})
         );
         assert!(catalogue("chatgpt", &json!({"models":[]})).is_err());
+    }
+    #[test]
+    fn manual_callback_is_bound_to_the_loopback_origin() {
+        let redirect = "http://localhost:1455/auth/callback";
+        assert_eq!(
+            verify_redirect(
+                &format!("{redirect}?code=test&state=abc"),
+                redirect,
+                "/auth/callback",
+                "abc"
+            )
+            .unwrap(),
+            "test"
+        );
+        assert!(
+            verify_redirect(
+                "https://example.org/auth/callback?code=test&state=abc",
+                redirect,
+                "/auth/callback",
+                "abc"
+            )
+            .is_err()
+        );
     }
     #[test]
     fn oauth_redirect_is_bound_to_login() {

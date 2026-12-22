@@ -111,13 +111,13 @@ fn routes(store: Store, path: &str) -> Router {
         .route(&format!("{path}/settings"), api)
         .route(&format!("{path}/accounts"), accounts)
 }
-pub async fn serve(store: Store) -> Result<()> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+pub async fn serve(store: Store, port: u16, no_browser: bool) -> Result<()> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let address = listener.local_addr()?;
     let path = format!("/{}", uuid::Uuid::new_v4());
     let url = format!("http://{address}{path}/");
     println!("Open {url}\nPress Ctrl+C to stop");
-    if std::env::var_os("ULTRON_NO_BROWSER").is_none() {
+    if !no_browser && std::env::var_os("ULTRON_NO_BROWSER").is_none() {
         let _ = webbrowser::open(&url);
     }
     axum::serve(listener, routes(store, &path)).await?;

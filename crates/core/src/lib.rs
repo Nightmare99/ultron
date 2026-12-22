@@ -18,6 +18,7 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 mod auth;
+pub use auth::LoginOptions;
 mod imports;
 mod jobs;
 mod logging;
@@ -229,7 +230,15 @@ impl Backend {
         auth::refresh(&self.store, provider).await
     }
     pub async fn login(&self, provider: &str, tx: Sender) -> Result<String> {
-        auth::login(&self.store, provider, tx).await
+        self.login_with(provider, tx, LoginOptions::default()).await
+    }
+    pub async fn login_with(
+        &self,
+        provider: &str,
+        tx: Sender,
+        options: LoginOptions,
+    ) -> Result<String> {
+        auth::login(&self.store, provider, tx, options).await
     }
     pub async fn turn(&self, input: String, image: Option<Vec<u8>>, tx: Sender) -> Result<String> {
         self.log("INFO", "turn started");

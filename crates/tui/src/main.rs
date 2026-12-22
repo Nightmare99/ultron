@@ -34,6 +34,14 @@ struct Args {
     check_update: bool,
     #[arg(long)]
     no_motion: bool,
+    /// Suppress browser launch for login or config
+    #[arg(long)]
+    no_browser: bool,
+    /// Paste a hidden loopback URL for remote login
+    #[arg(long)]
+    manual: bool,
+    #[arg(long, default_value_t = 0)]
+    port: u16,
     #[arg(trailing_var_arg = true)]
     prompt: Vec<String>,
 }
@@ -59,7 +67,21 @@ async fn run(b: Backend, cmd: String, png: Option<Vec<u8>>, tx: Sender) {
 }
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+    // trailing_var_arg retains flags after the command verb.
+    if let Some(verb) = args.prompt.first().cloned()
+        && (login(&verb).is_some() || verb == "config")
+    {
+        let mut flags = args.prompt.drain(1..);
+        while let Some(flag) = flags.next() {
+            match flag.as_str() {
+                "--manual" => args.manual = true,
+                "--no-browser" => args.no_browser = true,
+                "--port" => args.port = flags.next().context("Missing port")?.parse()?,
+                _ => bail!("Unknown option {flag}"),
+            }
+        }
+    }
     let mut b = Backend::open(Store::current()?)?;
     if args.check_update {
         let status = Command::new("gh")
@@ -106,7 +128,7 @@ async fn main() -> Result<()> {
     let cmd = args.prompt.join(" ");
     match cmd.as_str() {
         "" => return app::start(b, args.no_motion).await,
-        "config" => return config::serve(b.store).await,
+        "config" => return config::serve(b.store, args.port, args.no_browser).await,
         "refresh" => {
             println!("{}", b.refresh_models("chatgpt").await?.join("\n"));
             return Ok(());
@@ -124,7 +146,24 @@ async fn main() -> Result<()> {
     }
     let (tx, mut rx) = channel();
     let connecting = login(&cmd).is_some();
-    let task = tokio::spawn(run(b, cmd, None, tx));
+    let mut manual = None;
+    let task = if let Some(provider) = login(&cmd) {
+        let mut options = ultron_core::LoginOptions {
+            no_browser: args.no_browser,
+            manual: None,
+        };
+        if args.manual && provider != "copilot" {
+            let (send, recv) = tokio::sync::oneshot::channel();
+            manual = Some(send);
+            options.manual = Some(recv);
+        }
+        tokio::spawn(async move {
+            let result = b.login_with(provider, tx.clone(), options).await;
+            let _ = tx.send(Event::Done(result));
+        })
+    } else {
+        tokio::spawn(run(b, cmd, None, tx))
+    };
     loop {
         let event = tokio::select! {
         e=rx.recv()=>e.context("Agent closed")?,
@@ -135,7 +174,14 @@ async fn main() -> Result<()> {
                 print!("{text}");
                 io::stdout().flush()?
             }
-            Event::Notice(text) => eprintln!("{text}"),
+            Event::Notice(text) => {
+                eprintln!("{text}");
+                if let Some(send) = manual.take() {
+                    let answer =
+                        rpassword::prompt_password("Paste the full callback URL (hidden) > ")?;
+                    let _ = send.send(answer);
+                }
+            }
             Event::Tool(name, args) => eprintln!("  › {name} {args}"),
             Event::Question {
                 prompt,
