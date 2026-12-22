@@ -104,7 +104,7 @@ pub(super) const SPECS: &[(&str, &str, &str)] = &[
     ),
     (
         "read_file",
-        "Read numbered lines (one-based start/end or zero-based offset + limit). PDF pages example 1-4,7",
+        "Read numbered lines (one-based start/end or zero-based offset + limit). PDF pages example 1-4,7. Read a PNG, JPEG, GIF, BMP or WebP image to inspect it visually",
         "file_path start_line? end_line? offset? limit? pages?",
     ),
     (
@@ -386,6 +386,20 @@ async fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
                 path.is_file() && path.metadata()?.len() <= 8_000_000,
                 "Expected regular file under 8 MB"
             );
+            if n == "read_file"
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+                        )
+                    })
+            {
+                let label = t.attach(&fs::read(&path)?)?;
+                return Ok(format!("{} · {label}", path.display()));
+            }
             if path.extension().is_some_and(|x| x == "pdf") {
                 return outline::pdf(&path, a["pages"].as_str());
             }
@@ -616,6 +630,7 @@ mod tests {
                 progress: None,
                 followups: Default::default(),
                 evidence: Default::default(),
+                images: Default::default(),
                 cancel: Default::default(),
             },
         )

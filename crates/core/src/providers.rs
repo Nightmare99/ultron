@@ -12,7 +12,8 @@ use std::env::var;
 
 #[derive(Clone)]
 pub(super) struct Model {
-    turn: Turn,
+    pub(super) turn: Turn,
+    pub(super) checkpoint: Arc<Mutex<compaction::Checkpoint>>,
     // Signed and encrypted provider state is valid only for this model's
     // live tool round. Keep it out of transcript, disk, and frontend events.
     replay: Arc<Mutex<BTreeMap<String, Replay>>>,
@@ -63,13 +64,36 @@ impl Model {
         ensure!(!name.is_empty(), "Specify provider:model");
         Ok(Self {
             replay: Default::default(),
+            checkpoint: Default::default(),
             provider: provider.into(),
             name: name.into(),
             turn,
         })
     }
-    async fn complete(&self, mut r: CompletionRequest) -> Result<CompletionResponse<()>> {
-        if let Some(p) = &self.turn.progress {
+    async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse<()>> {
+        let images = std::mem::take(&mut *self.turn.images.lock().unwrap());
+        let mut r = request.clone();
+        self.prepare_request(&mut r, &images, false).await?;
+        match self.send(r, false).await {
+            Err(e) if compaction::overflow(&e.to_string()) => {
+                if self.turn.progress.is_none() {
+                    self.turn.emit(Event::Notice(
+                        "Context limit reached. Retrying with a smaller request…".into(),
+                    ));
+                }
+                let mut retry = request;
+                self.prepare_request(&mut retry, &images, true).await?;
+                self.send(retry, false).await
+            }
+            result => result,
+        }
+    }
+    pub(super) async fn send(
+        &self,
+        mut r: CompletionRequest,
+        summary: bool,
+    ) -> Result<CompletionResponse<()>> {
+        if !summary && let Some(p) = &self.turn.progress {
             let mut progress = p.lock().unwrap();
             progress.check()?;
             if let Some(instructions) = progress.instructions() {
@@ -237,7 +261,16 @@ impl Model {
             body["parallel_tool_calls"] = json!(false);
             body["reasoning"]["context"] = json!("all_turns");
         }
-        let res = req.json(&body).send().await?.error_for_status()?;
+        let res = req.json(&body).send().await?;
+        if matches!(res.status().as_u16(), 400 | 413 | 422) {
+            let status = res.status();
+            let error = res.text().await.unwrap_or_default();
+            if status.as_u16() == 413 || compaction::overflow(&error) {
+                bail!("Provider context length exceeded ({status})")
+            }
+            bail!("Provider rejected request ({status})")
+        }
+        let res = res.error_for_status()?;
         let mut stream = res.bytes_stream().eventsource();
         let mut response = Decoder::default();
         while let Some(event) = stream.next().await {
@@ -250,8 +283,14 @@ impl Model {
                 continue;
             }
             let v: V = serde_json::from_str(&data)?;
+            if response.text.is_empty()
+                && ["error", "response.failed"].contains(&v["type"].as_str().unwrap_or_default())
+                && compaction::overflow(&data)
+            {
+                bail!("Provider context length exceeded")
+            }
             let delta = response.feed(wire, &v)?;
-            if self.turn.progress.is_none() && !delta.is_empty() {
+            if !summary && self.turn.progress.is_none() && !delta.is_empty() {
                 self.turn.emit(Event::Text(delta));
             }
         }
@@ -261,7 +300,7 @@ impl Model {
         if let Some(p) = &self.turn.progress {
             p.lock().unwrap().charge(response.input, response.output)?;
         }
-        if let Some(call) = response.calls.values().next() {
+        if !summary && let Some(call) = response.calls.values().next() {
             self.replay
                 .lock()
                 .unwrap()

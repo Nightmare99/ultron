@@ -1,6 +1,6 @@
 # Ultron
 
-A terminal coding agent written in Rust. Rig runs model and tool turns in `ultron-core`. Ratatui renders an event stream from that library. The same backend also powers single-prompt runs and a local settings page.
+A terminal coding agent written in Rust. Rig runs model and tool turns in `ultron-core`. Ratatui renders an event stream from that library. The same backend also powers single-prompt runs and terminal settings.
 
 ![Ultron terminal with the startup face, current workspace and model](docs/terminal.png)
 
@@ -73,15 +73,23 @@ For remote access, `ultron openai-login --manual --no-browser` accepts the compl
 | Discover commands | Type `/`, use arrows, Tab to complete and Enter to choose. F1 opens help. |
 | Compose | Enter sends. Alt+Enter inserts a line. F5 expands the editor. Use Ctrl+Enter where supported, or F5 followed by Enter. Ctrl+V reads the system clipboard, including PNG image input. |
 | Navigate | Mouse wheel and Page Up or Page Down scroll inside the active view. Drag to copy text. F3 shows activity, F2 shows specialists, F4 shows file changes and F6 shows memory. |
-| Review and undo | `/changes`, `/undo` or `/undo turn`. Ultron checks the current file against recorded output before restoring it. In F4, use ← and → to select an edit. Press u twice to undo it or t twice to undo the turn. Only file-tool edits are recorded. |
+| Review and undo | `/changes`, `/undo` or `/undo turn`. Ultron checks the current file against recorded output before restoring it. In F4, use ← and → to select an edit. Press u twice to undo it or t twice to undo the turn. The inline preview shows numbered lines and counts for the entire file. F4 opens the complete diff for recorded file-tool edits. |
 | Manage context | `/compact`, `/history`, `/restore`, `/clear` or `/import`. Import reads local Codex, Claude Code, Copilot CLI or OpenCode conversations for the workspace. It imports prose and omits tool payloads. |
-| Work with memory | `/remember TEXT`, `/remember global TEXT`, `/memories QUERY`, `/revise ID TEXT`, `/forget ID`. A successful save shows the memory title, scope and ID. Search titles and contents with F6 or `/memories QUERY`. Memories default to the workspace. |
+| Work with memory | `/remember TEXT`, `/remember global TEXT`, `/memories QUERY`, `/revise ID TEXT`, `/forget ID`. A successful save shows the memory title, scope and ID. Search titles and contents with F6 or `/memories QUERY`. All keywords must match, in any order. Removing a memory leaves earlier conversation records intact. Memories default to the workspace. |
 | Adjust behavior | `/effort`, `/theme`, `/motion`, `/config`, `/mcp`, `/workflow`, `/skill`. Effort support depends on the selected model. |
 | Send follow-ups | Submit text during a running turn. Ultron queues it until the next model call or starts another turn when the current reply finishes. |
 | Answer a question | ↑ and ↓ select, Space toggles multiple selections, Enter confirms and Esc cancels when allowed. Shell approval defaults to No. |
-| View output | Markdown replies support headings, emphasis, lists, tables and highlighted code. Notifications appear once, with emoji removed and a muted slate background. Change the color under `/theme` → Notification bg. F3 shows activity and `/logs` shows recent diagnostic entries. |
+| View output | Markdown replies support headings, emphasis, lists, tables and highlighted code. Notifications render Markdown once in a padded, muted panel with emoji removed. Change the color under `/theme` → Notification bg. F3 shows activity and `/logs` shows recent diagnostic entries. |
 | Continuous work | `/loop GOAL` starts repeated turns. Type `/loop off` to finish the current turn. Ctrl+C interrupts. |
 | Leave | Esc dismisses, Ctrl+C interrupts, Ctrl+D quits. `/reload` relaunches the installed executable. |
+
+## Context and images
+
+Ultron checks the estimated input size before each inference, including tool rounds. Under **Settings → Conversation**, set the trigger percentage (80% by default), the fallback history size for an unknown model window and how many recent turns to keep (four by default, space permitting). You can set an explicit model input limit in F7. `/compact` runs the same process on demand.
+
+Older exchanges become bounded notes that are merged in order. The current task list is carried forward. If summarization fails, Ultron retains excerpts. The visible transcript stays intact.
+
+For vision-capable models, paste an image or ask Ultron to read a PNG, JPEG, WebP, BMP or GIF file up to 8 MB. The next request includes a resized preview up to 1,024 pixels on the long edge. A context rejection triggers one retry with a tighter budget and smaller previews. History keeps a text marker. Paste again or ask Ultron to reread the file for another visual inspection.
 
 ## Configuration and extensions
 
@@ -128,7 +136,7 @@ File tools accept absolute paths such as `/tmp/notes.txt`, `~/` paths and paths 
 
 Use trusted workspaces. Shell commands request approval by default. Granting shell access for the session leaves file tool prompts enabled. Extra blocked substrings are read from the profile’s `blacklist`, project `.ultron/blacklist` and `.clanker/blacklist`, one entry per line. Approved commands and configured MCP processes run with your OS permissions and can access files outside the workspace. Use an isolated environment when working with untrusted code. Interrupting a turn cannot roll back completed actions or guarantee termination of detached descendants.
 
-Local state includes OAuth credentials, conversation and tool history, pasted images, memories and edit snapshots. Protect that directory. Context, file contents and tool results can be sent to the selected model. Web search sends queries to DuckDuckGo and depends on its HTML interface. Clanker's plaintext configuration and account tokens are not migrated automatically.
+Local state includes OAuth credentials, conversation and tool history, images from older sessions, memories and edit snapshots. Protect that directory. Context, file contents and tool results can be sent to the selected model. Web search sends queries to DuckDuckGo and depends on its HTML interface. Clanker's plaintext configuration and account tokens are not migrated automatically.
 
 ### Compatibility notes
 
