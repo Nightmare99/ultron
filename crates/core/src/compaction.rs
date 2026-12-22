@@ -446,10 +446,7 @@ impl providers::Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::{
-        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-        net::TcpListener,
-    };
+    use crate::test_provider::*;
 
     #[test]
     fn chunks_bound_bytes_and_keep_both_ends() {
@@ -462,58 +459,6 @@ mod tests {
         assert!(!overflow("401 unauthorized"));
     }
 
-    async fn setup() -> (tempfile::TempDir, Backend, TcpListener) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path().into(), dir.path().join("state")).unwrap();
-        let mut app = Backend::open(store).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        app.model = "ollama:test".into();
-        app.settings.options.insert(
-            app.model.clone(),
-            ModelOptions {
-                base_url: format!("http://{}", listener.local_addr().unwrap()),
-                timeout: Some(5),
-                ..Default::default()
-            },
-        );
-        (dir, app, listener)
-    }
-    async fn respond(listener: &TcpListener, delta: V, status: u16) -> V {
-        let (socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        let mut stream = BufReader::new(socket);
-        let mut len = 0;
-        loop {
-            let mut line = String::new();
-            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
-            if line == "\r\n" {
-                break;
-            }
-            if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
-                len = v.trim().parse().unwrap();
-            }
-        }
-        let mut buf = vec![0; len];
-        stream.read_exact(&mut buf).await.unwrap();
-        let req = serde_json::from_slice(&buf).unwrap();
-        let frame = json!({"choices":[{"finish_reason":if delta["tool_calls"].is_array(){"tool_calls"}else{"stop"},"delta":delta}]});
-        let s = format!("data: {frame}\n\ndata: [DONE]\n\n");
-        let response = format!(
-            "HTTP/1.1 {status} Test\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{s}",
-            s.len()
-        );
-        stream
-            .get_mut()
-            .write_all(response.as_bytes())
-            .await
-            .unwrap();
-        req
-    }
-    fn call(id: &str, name: &str, args: V) -> V {
-        json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]})
-    }
     #[tokio::test]
     async fn image_tool_triggers_compaction_then_retries_once_without_replaying_tools() {
         let (dir, mut b, server) = setup().await;

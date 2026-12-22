@@ -7,6 +7,7 @@ use std::{
 use ultron_core::{Backend, Compaction, Event, Sender, Store, channel};
 mod app;
 mod config;
+mod library;
 mod settings;
 mod view;
 
@@ -14,7 +15,7 @@ mod view;
 #[command(
     version,
     about = "Ultron · a terminal coding agent",
-    after_help = "Commands: config, copilot-login, openai-login, antigravity-login, logout <provider>, models, refresh [provider]\nStart without a prompt for the terminal interface."
+    after_help = "Commands: config, copilot-login, openai-login, antigravity-login, logout <provider>, models, refresh [provider], skills, agents, skill <name> <task>, agent <name> <task>\nStart without a prompt for the terminal interface."
 )]
 struct Args {
     #[arg(short, long)]
@@ -147,6 +148,17 @@ async fn main() -> Result<()> {
             println!("{}", b.refresh_models(cmd[8..].trim()).await?.join("\n"));
             return Ok(());
         }
+        "skills" | "agents" => {
+            for (name, entry) in b.store.catalog(&cmd) {
+                println!(
+                    "{name}  ·  {}\n  {}\n  {}",
+                    entry.source,
+                    entry.description(),
+                    entry.path.display()
+                );
+            }
+            return Ok(());
+        }
         "models" => {
             println!("{}", b.models().join("\n"));
             return Ok(());
@@ -154,6 +166,11 @@ async fn main() -> Result<()> {
         _ if cmd.starts_with("logout ") => return b.store.logout(cmd[7..].trim()),
         _ => {}
     }
+    let cmd = if cmd.starts_with("agent ") || cmd.starts_with("skill ") {
+        format!("/{cmd}")
+    } else {
+        cmd
+    };
     let (tx, mut rx) = channel();
     let connecting = login(&cmd).is_some();
     if !connecting {

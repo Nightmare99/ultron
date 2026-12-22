@@ -203,12 +203,7 @@ pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
     let runs = &t.app.shared.runs;
     let key = if n == "spawn_subagent" {
         let name = arg(a, "name").or_else(|_| arg(a, "agent_name"))?;
-        let entry = t
-            .app
-            .store
-            .catalog("agents")
-            .remove(name)
-            .context("Unknown agent")?;
+        let entry = t.app.store.entry("agents", name)?;
         t.emit(Event::Notice(format!("Starting {name}")));
         let mut child = t.clone();
         let limits = t.app.settings.subagents.clone().lower(a);
@@ -236,14 +231,24 @@ pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
         let key = child.app.session.clone();
         let task = arg(a, "task").or_else(|_| arg(a, "prompt"))?.to_string();
 
-        if let Some(model) = entry.meta["model"].as_str() {
+        if let Some(model) = entry.meta["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && *v != "inherit")
+        {
+            ensure!(
+                model.contains(':') || child.app.models().iter().any(|n| n == model),
+                "Unknown agent model {model}. Set an alias in /model or use provider:model."
+            );
             child.app.model = model.into()
         }
         let allow = entry
             .meta
             .get("tools")
             .map(|v| serde_json::from_value::<Vec<String>>(v.clone()))
-            .transpose()?;
+            .transpose()
+            .context("Agent tools must be a YAML list of tool names")?
+            .map(|names| names.into_iter().map(|n| n.trim().to_owned()).collect());
 
         let title = format!("{name} · {} · {task}", child.app.model);
         let (send, state) = watch::channel(String::new());
@@ -392,5 +397,82 @@ mod tests {
             p.record("read_file", "a", "Error: missing");
         }
         assert!(p.check().is_err());
+    }
+}
+
+#[cfg(test)]
+mod integration {
+    use super::*;
+    use crate::test_provider::*;
+
+    #[tokio::test]
+    async fn custom_agent_uses_its_model_tools_and_returns_results_to_the_parent() {
+        let (dir, mut app, server) = setup().await;
+        let agents = dir.path().join(".agents/agents");
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(agents.join("auditor.md"),"---\nname: fixture-auditor\ndescription: Inspect the example\nmodel: ollama:secondary\ntools: [read_file]\n---\nReport only verified facts.").unwrap();
+        fs::write(dir.path().join("input.txt"), "verified data").unwrap();
+        app.settings
+            .options
+            .insert("ollama:secondary".into(), app.options());
+        let skill = app.store.home.join("skills/fixture-skill");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"),"---\nname: fixture-skill\ndescription: Inspect this example\n---\nVerify before publishing.").unwrap();
+        let mock = tokio::spawn(async move {
+            let first = respond(
+                &server,
+                call(
+                    "delegate",
+                    "spawn_subagent",
+                    json!({"name":"fixture-auditor","task":"Inspect input"}),
+                ),
+                200,
+            )
+            .await;
+            assert_eq!(first["model"], "test");
+            assert!(
+                first["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Verify before publishing.")
+            );
+            let child = respond(
+                &server,
+                call("read", "read_file", json!({"file_path":"input.txt"})),
+                200,
+            )
+            .await;
+            assert_eq!(child["model"], "secondary");
+            assert!(
+                child["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Report only verified facts.")
+            );
+            assert_eq!(child["tools"].as_array().unwrap().len(), 1);
+            assert_eq!(child["tools"][0]["function"]["name"], "read_file");
+            let result = respond(&server, json!({"content":"Verified by auditor."}), 200).await;
+            assert!(result.to_string().contains("verified data"));
+            let parent = respond(&server, json!({"content":"Final report."}), 200).await;
+            assert_eq!(parent["model"], "test");
+            assert!(parent.to_string().contains("Verified by auditor."));
+            let direct = respond(&server, json!({"content":"Direct result."}), 200).await;
+            assert_eq!(direct["model"], "secondary");
+            assert!(direct.to_string().contains("Direct task"));
+        });
+        let (tx, _rx) = channel();
+        let answer = app
+            .turn("/skill fixture-skill Check it".into(), None, tx.clone())
+            .await
+            .unwrap();
+        assert_eq!(answer, "Final report.");
+        assert!(app.agents().contains("Verified by auditor."));
+        let report = app
+            .turn("/agent fixture-auditor Direct task".into(), None, tx)
+            .await
+            .unwrap();
+        mock.await.unwrap();
+        assert!(report.contains("Direct result."));
+        assert_eq!(app.store.session(&app.session).unwrap().transcript.len(), 4);
     }
 }

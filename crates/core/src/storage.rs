@@ -103,11 +103,6 @@ impl Change {
             .to_string()
     }
 }
-pub struct Entry {
-    pub path: PathBuf,
-    pub meta: V,
-    pub text: String,
-}
 pub(super) fn write(path: &Path, value: &impl Serialize) -> Result<()> {
     let dir = path.parent().context("missing directory")?;
     fs::create_dir_all(dir)?;
@@ -229,49 +224,6 @@ impl Store {
             }
         }
         Ok(())
-    }
-    pub fn catalog(&self, kind: &str) -> BTreeMap<String, Entry> {
-        let mut entries = BTreeMap::new();
-        let home = dirs::home_dir().unwrap_or_default();
-        for base in [
-            self.root.join(".ultron"),
-            self.home.clone(),
-            self.root.join(".clanker"),
-            home.join(".clanker"),
-            self.root.join(".agents"),
-            home.join(".agents"),
-        ] {
-            let Ok(files) = fs::read_dir(base.join(kind)) else {
-                continue;
-            };
-            for item in files.flatten() {
-                let mut path = item.path();
-                let mut name = path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                if kind == "skills" {
-                    path.push("SKILL.md")
-                }
-                if !path.extension().is_some_and(|x| x == "md") {
-                    continue;
-                }
-                let Ok(text) = fs::read_to_string(&path) else {
-                    continue;
-                };
-                let meta: V = text
-                    .strip_prefix("---")
-                    .and_then(|s| s.split_once("\n---"))
-                    .and_then(|(yaml, _)| serde_yaml::from_str(yaml).ok())
-                    .unwrap_or_default();
-                if let Some(n) = meta["name"].as_str() {
-                    name = n.into()
-                }
-                entries.entry(name).or_insert(Entry { path, meta, text });
-            }
-        }
-        entries
     }
     fn memory_files(&self) -> [PathBuf; 2] {
         [

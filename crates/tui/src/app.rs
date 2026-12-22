@@ -30,9 +30,11 @@ const COMMANDS: &[(&str, &str)] = &[
     ("changes", "Review file edits"),
     ("undo", "Undo the last file edit"),
     ("compact", "Summarize conversation context"),
-    ("skill", "Load a skill"),
+    ("skills", "Browse skills"),
+    ("skill", "Use a skill"),
+    ("agent", "Run a specialist"),
     ("workflow", "Run a saved prompt"),
-    ("agents", "Review specialist runs"),
+    ("agents", "Browse available agents"),
     ("tasks", "Review specialist runs"),
     ("stop", "Stop a task by ID"),
     ("steer", "Send a task ID and follow-up"),
@@ -82,6 +84,7 @@ pub struct App {
     toast: Option<(Instant, String)>,
     pub b: Backend,
     pub cache: view::ChatCache,
+    pub library: Option<library::Library>,
     pub preferences: Option<config::Preferences>,
     pub editor: Option<Editor>,
     pub updates: std::collections::BTreeMap<usize, ultron_core::FileUpdate>,
@@ -146,6 +149,7 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         toast: None,
         logo: view::load_logo(&b.settings.logo).ok(),
         cache: Default::default(),
+        library: None,
         preferences: None,
         editor: None,
         updates: Default::default(),
@@ -275,6 +279,10 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
                             e.paste(&text);
                             continue;
                         }
+                        if let Some(lib) = &mut a.library {
+                            lib.paste(&text);
+                            continue;
+                        }
                         if a.preferences.is_some() {
                             continue;
                         }
@@ -390,6 +398,8 @@ impl App {
                 &mut self.b,
                 KeyEvent::new(if up { K::Up } else { K::Down }, M::NONE),
             );
+        } else if let Some(lib) = &mut self.library {
+            lib.key(&self.b, if up { K::Up } else { K::Down });
         } else if let Some(p) = &mut self.preferences {
             p.key(&mut self.b, if up { K::Up } else { K::Down });
         } else if let Some(q) = &mut self.question
@@ -490,6 +500,7 @@ impl App {
                     checked: vec![],
                 };
                 self.panel = None;
+                self.library = None;
                 self.preferences = None;
                 self.editor = None;
                 self.scroll = 0;
@@ -643,17 +654,21 @@ impl App {
                     .into_iter()
                     .map(|m| (m, String::new()))
                     .collect(),
-                "/workflow" | "/skill" => self
-                    .b
-                    .store
-                    .catalog(if cmd == "/skill" {
-                        "skills"
-                    } else {
-                        "workflows"
-                    })
-                    .into_iter()
-                    .map(|(k, v)| (k, v.meta["description"].as_str().unwrap_or("").into()))
-                    .collect(),
+                "/workflow" | "/skill" | "/agent" => {
+                    if cmd != "/workflow" && q.contains(' ') {
+                        return;
+                    }
+                    self.b
+                        .store
+                        .catalog(match cmd {
+                            "/skill" => "skills",
+                            "/agent" => "agents",
+                            _ => "workflows",
+                        })
+                        .into_iter()
+                        .map(|(k, v)| (k, v.description().into()))
+                        .collect()
+                }
                 "/resume" | "/restore" => self
                     .b
                     .store
@@ -863,9 +878,7 @@ impl App {
             "/appearance" | "/theme" if arg.is_empty() => {
                 self.editor = Some(Editor::appearance(&self.b))
             }
-            "/restore" | "/resume" | "/effort" | "/workflow" | "/skill" | "/import"
-                if arg.is_empty() =>
-            {
+            "/restore" | "/resume" | "/effort" | "/workflow" | "/import" if arg.is_empty() => {
                 self.menu(cmd)
             }
             "/model" => {
@@ -955,7 +968,10 @@ impl App {
             "/forget" => self.note(s.memory("forget", json!({"id":arg}))?),
             "/changes" => self.review(None)?,
             "/undo" => self.undo_latest(arg == "turn")?,
-            "/agents" | "/tasks" => self.panel("Tasks  /stop ID · /steer ID text", self.b.agents()),
+            "/skills" | "/agents" => {
+                self.library = Some(library::Library::new(&self.b, cmd == "/agents", arg))
+            }
+            "/tasks" => self.panel("Tasks  /stop ID · /steer ID text", self.b.agents()),
             "/stop" => {
                 self.b.stop_agent(arg)?;
                 self.note(format!("Stopped {arg}"))
@@ -984,24 +1000,24 @@ impl App {
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
-            "/workflow" | "/skill" => {
-                let e = s
-                    .catalog(if cmd == "/skill" {
-                        "skills"
-                    } else {
-                        "workflows"
-                    })
-                    .remove(arg)
-                    .context("No such entry")?;
-                if cmd == "/skill" {
-                    self.set(format!(
-                        "Use the following skill from {}\n{}\n\nTask: ",
-                        e.path.display(),
-                        e.text
-                    ))
-                } else {
-                    self.launch(format!("Execute this workflow in order:\n{}", e.text))
+            "/skill" | "/agent" => {
+                let agents = cmd == "/agent";
+                let kind = if agents { "agents" } else { "skills" };
+                if agents && self.png.is_some() {
+                    bail!("Agent tasks accept text only. Remove the attachment first.")
                 }
+                if arg.is_empty() {
+                    self.library = Some(library::Library::new(&self.b, agents, ""));
+                } else if s.entry(kind, arg).is_ok() {
+                    self.set(format!("{cmd} {arg} "));
+                } else {
+                    s.invocation(kind, arg)?;
+                    self.launch(text);
+                }
+            }
+            "/workflow" => {
+                let e = s.entry("workflows", arg)?;
+                self.launch(format!("Execute this workflow in order:\n{}", e.text))
             }
             "/loop" if arg == "off" => self.loop_goal = None,
             "/loop" if arg.is_empty() => {
@@ -1114,6 +1130,34 @@ impl App {
                 }
                 Action::Stay => {}
             }
+            return Ok(());
+        }
+        if let Some(lib) = &mut self.library {
+            match lib.key(&self.b, k.code) {
+                library::Action::Close => self.library = None,
+                library::Action::Stay => {}
+                library::Action::Use(prefix) => {
+                    self.library = None;
+                    if self.task.is_none() {
+                        let draft = if self.input.starts_with('/') {
+                            String::new()
+                        } else {
+                            self.input.clone()
+                        };
+                        self.set(prefix + &draft);
+                    } else {
+                        self.note("Finish the current turn before starting another.".into())
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if k.code == K::F(9)
+            && self.question.is_none()
+            && self.panel.is_none()
+            && self.preferences.is_none()
+        {
+            self.library = Some(library::Library::new(&self.b, false, ""));
             return Ok(());
         }
         if let Some(p) = &mut self.preferences {
@@ -1306,7 +1350,15 @@ impl App {
                     let text = self.input.trim().to_string();
                     if matches!(
                         text.split_whitespace().next(),
-                        Some("/tasks" | "/agents" | "/steer" | "/stop" | "/logs" | "/changes")
+                        Some(
+                            "/tasks"
+                                | "/agents"
+                                | "/skills"
+                                | "/steer"
+                                | "/stop"
+                                | "/logs"
+                                | "/changes"
+                        )
                     ) || text == "/loop off"
                     {
                         self.set(String::new());
@@ -1347,7 +1399,7 @@ impl App {
                 [
                     "",
                     "/help",
-                    "/agents",
+                    "/tasks",
                     "/transcript",
                     "/changes",
                     "",
@@ -1369,6 +1421,28 @@ mod tests {
         let store = Store::new(tmp.path().into(), tmp.path().join("profile")).unwrap();
         let a = build_app(Backend::open(store).unwrap(), true, channel().0).unwrap();
         (tmp, a)
+    }
+    #[test]
+    fn library_previews_filter_and_prepares_a_task_without_running_it() {
+        let (_tmp, mut a) = fixture();
+        a.set("build a checker".into());
+        press(&mut a, K::F(9));
+        a.library.as_mut().unwrap().paste("skill-creation");
+        press(&mut a, K::Right);
+        for (w, h) in [(22, 7), (40, 14), (105, 27)] {
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            term.draw(|f| view::render(f, &mut a)).unwrap();
+        }
+        press(&mut a, K::Enter);
+        assert_eq!(a.input, "/skill skill-creation build a checker");
+        assert!(a.task.is_none());
+        a.command("/agents".into()).unwrap();
+        a.library.as_mut().unwrap().paste("reviewer");
+        press(&mut a, K::Enter);
+        assert_eq!(a.input, "/agent reviewer ");
+        press(&mut a, K::F(2));
+        assert!(a.panel.as_ref().unwrap().0.starts_with("Tasks"));
     }
     #[test]
     fn native_settings_save_discard_toggle_and_disconnect() {

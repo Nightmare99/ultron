@@ -562,11 +562,14 @@ async fn dispatch(t: &Turn, n: &str, a: V) -> Result<String> {
             } else {
                 "agents"
             };
-            let entry = s
-                .catalog(kind)
-                .remove(arg(&a, "name")?)
-                .context("Not found")?;
-            Ok(format!("{}\n{}", entry.path.display(), entry.text))
+            let entry = s.entry(kind, arg(&a, "name")?)?;
+            Ok(format!(
+                "{} · {}\n{}\n{}",
+                entry.source,
+                entry.path.display(),
+                entry.meta,
+                entry.text
+            ))
         }
         "web_read" | "web_search" => web::run(n, &a).await,
         n if n.starts_with("bash_") || n == "execute_shell" => jobs::execute(t, n, &a).await,

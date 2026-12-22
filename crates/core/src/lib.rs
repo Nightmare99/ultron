@@ -28,13 +28,17 @@ mod logging;
 mod outline;
 mod paths;
 pub use logging::Logging;
+mod catalog;
 mod changes;
+pub use catalog::Entry;
 mod compaction;
 mod guidance;
 mod mcp;
 mod providers;
 mod sessions;
 mod storage;
+#[cfg(test)]
+mod test_provider;
 mod tools;
 mod vision;
 pub use changes::{DiffLine, FileUpdate};
@@ -217,10 +221,7 @@ impl Turn {
                 "\nAvailable {k}\n{}",
                 s.catalog(k)
                     .iter()
-                    .map(|(n, c)| format!(
-                        "{n} – {}\n",
-                        c.meta["description"].as_str().unwrap_or("")
-                    ))
+                    .map(|(n, c)| format!("{n} – {}\n", clip(c.description(), 500)))
                     .collect::<String>()
             );
         }
@@ -373,17 +374,52 @@ impl Backend {
             t.emit(Event::Text(summary.clone()));
             return Ok(summary);
         }
+        let selected = if let Some(command) = input.strip_prefix("/agent ") {
+            ensure!(image.is_none(), "Direct agent tasks only accept text");
+            ensure!(
+                !self
+                    .settings
+                    .disabled_tools
+                    .iter()
+                    .any(|n| n == "spawn_subagent"),
+                "Subagents are disabled in Settings"
+            );
+            Some(self.store.invocation("agents", command)?)
+        } else if let Some(command) = input.strip_prefix("/skill ") {
+            Some(self.store.invocation("skills", command)?)
+        } else {
+            None
+        };
         let mut guard = sessions::TurnGuard {
             turn: &t,
             input: &input,
             saved: false,
         };
-        let msg = if let Some(bytes) = image {
-            Message::user(format!("{input}\n[Clipboard {}]", t.attach(&bytes)?))
+        let reply = if let Some((name, _, task)) = &selected
+            && input.starts_with("/agent ")
+        {
+            let report =
+                agents::delegate(&t, "spawn_subagent", &json!({"name":name,"task":task})).await?;
+            history.push(Message::user(input.clone()));
+            history.push(Message::assistant(report.clone()));
+            t.emit(Event::Text(report.clone()));
+            report
         } else {
-            Message::user(input.clone())
+            let mut instructions = t.prompt();
+            if let Some((name, entry, _)) = &selected {
+                instructions += &format!(
+                    "\nThe user selected skill {name}. It is already loaded from {}. Apply it to the task.\n{}",
+                    entry.path.display(),
+                    entry.text
+                );
+            }
+            let msg = if let Some(bytes) = image {
+                Message::user(format!("{input}\n[Clipboard {}]", t.attach(&bytes)?))
+            } else {
+                Message::user(input.clone())
+            };
+            t.run(&mut history, msg, instructions, None).await?
         };
-        let reply = t.run(&mut history, msg, t.prompt(), None).await?;
         session.transcript.push(("You".into(), input.clone()));
         for msg in t.followups.lock().unwrap().iter() {
             history.insert(history.len().saturating_sub(1), Message::user(msg.clone()));

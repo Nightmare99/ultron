@@ -263,7 +263,7 @@ fn rows(text: &str, width: usize) -> Vec<String> {
     lines
 }
 #[derive(Clone)]
-struct Markdown(Color);
+pub(super) struct Markdown(pub(super) Color);
 impl tui_markdown::StyleSheet for Markdown {
     fn heading(&self, _: u8) -> Style {
         Style::default().fg(self.0).bold()
@@ -287,7 +287,7 @@ impl tui_markdown::StyleSheet for Markdown {
 
 // Wrap already styled text, retaining grapheme boundaries and code indentation.
 // Materializing physical lines lets wheel scrolling use exactly the same layout.
-fn wrap(line: Line<'_>, width: usize, out: &mut Vec<Line<'static>>) {
+pub(super) fn wrap(line: Line<'_>, width: usize, out: &mut Vec<Line<'static>>) {
     use unicode_segmentation::UnicodeSegmentation;
     let mut current = Line::default();
     let mut used = 0;
@@ -747,6 +747,10 @@ pub fn render(f: &mut Frame, a: &mut App) {
     }
     if let Some(editor) = &a.editor {
         editor.render(f, &a.b);
+        return;
+    }
+    if let Some(lib) = &mut a.library {
+        lib.render(f, &a.b);
         return;
     }
     if let Some(p) = &a.preferences {
