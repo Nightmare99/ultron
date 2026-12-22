@@ -15,6 +15,7 @@ fn streaming_round_trip_edit_restore_undo() {
     let home = tmp.path().join("state");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("sample.txt"), "before").unwrap();
+    fs::write(root.join("AGENTS.md"), "Test workspace guidance").unwrap();
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = server.local_addr().unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_ultron"))
@@ -68,6 +69,8 @@ fn streaming_round_trip_edit_restore_undo() {
         let system = req["messages"][0]["content"].as_str().unwrap();
         assert!(system.contains("Ultron from the Marvel comics"));
         assert!(system.contains("Omit emoji"));
+        assert_eq!(system.matches("Test workspace guidance").count(), 1);
+        assert!(!system.contains("read_project_instructions"));
         let tools = req["tools"].as_array().unwrap();
         for name in include_str!("clanker-tools.txt").lines() {
             assert!(

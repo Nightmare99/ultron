@@ -375,6 +375,10 @@ impl providers::Model {
             .iter()
             .cloned()
             .partition(|m| matches!(m, Message::System { .. }));
+        let guidance = self.turn.guidance.lock().unwrap().render();
+        if !guidance.is_empty() {
+            system.push(Message::system(guidance));
+        }
         let seen = history.len();
         self.checkpoint.lock().unwrap().apply(&mut history);
         clean(&mut history);

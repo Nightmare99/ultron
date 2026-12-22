@@ -229,6 +229,7 @@ pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
         }));
         child.progress = Some(progress.clone());
         child.images = Default::default();
+        child.guidance = Default::default();
         child.cancel = Default::default();
         child.app.session = id();
         child.id = id();

@@ -30,6 +30,7 @@ mod paths;
 pub use logging::Logging;
 mod changes;
 mod compaction;
+mod guidance;
 mod mcp;
 mod providers;
 mod sessions;
@@ -96,6 +97,7 @@ struct Turn {
     followups: Arc<Mutex<Vec<String>>>,
     evidence: Arc<Mutex<Vec<String>>>,
     images: Arc<Mutex<Vec<String>>>,
+    guidance: Arc<Mutex<guidance::Guidance>>,
     cancel: tokio_util::sync::CancellationToken,
 }
 impl Turn {
@@ -223,6 +225,7 @@ impl Turn {
         allow: Option<Vec<String>>,
     ) -> futures::future::BoxFuture<'a, Result<String>> {
         Box::pin(async move {
+            self.start_guidance().await;
             let model = providers::Model::new(self.clone())?;
             let mut tools = tools::list(self);
             tools.extend(mcp::connect(self).await);
@@ -339,6 +342,7 @@ impl Backend {
             followups: Default::default(),
             evidence: Default::default(),
             images: Default::default(),
+            guidance: Default::default(),
             cancel: Default::default(),
         };
         let _cancel_on_drop = t.cancel.clone().drop_guard();

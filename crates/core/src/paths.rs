@@ -131,7 +131,6 @@ impl Turn {
                 "list_directory" => "List directory",
                 "grep_search" => "Search file contents recursively",
                 "glob_search" => "Search file names recursively",
-                "read_project_instructions" => "Read AGENTS.md in this directory",
                 "edit_file" | "write_file" | "append_file" if preview => {
                     "Read file to preview changes"
                 }

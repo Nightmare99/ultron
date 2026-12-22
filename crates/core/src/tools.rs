@@ -98,11 +98,6 @@ impl ToolDyn for Tool {
 // A trailing ? marks optional parameters. Keep schemas next to tool descriptions.
 pub(super) const SPECS: &[(&str, &str, &str)] = &[
     (
-        "read_project_instructions",
-        "Read applicable AGENTS.md files",
-        "working_directory?",
-    ),
-    (
         "read_file",
         "Read numbered lines (one-based start/end or zero-based offset + limit). PDF pages example 1-4,7. Read a PNG, JPEG, GIF, BMP or WebP image to inspect it visually",
         "file_path start_line? end_line? offset? limit? pages?",
@@ -263,7 +258,6 @@ pub(super) fn arg<'a>(a: &'a V, k: &str) -> Result<&'a str> {
 async fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
     let s = &t.app.store;
     let requested = match n {
-        "read_project_instructions" => a["working_directory"].as_str().unwrap_or("."),
         "list_directory" | "glob_search" | "grep_search" => a["path"].as_str().unwrap_or("."),
         "read_file" | "outline_file" | "write_file" | "edit_file" | "append_file" => {
             arg(a, "file_path")?
@@ -274,25 +268,19 @@ async fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
         .file_target(n, Path::new(requested), a["preview"] == true)
         .await?;
     let external = !path.starts_with(&s.root);
+    if !external {
+        let dir = if path.is_dir() {
+            path.as_path()
+        } else {
+            path.parent().unwrap_or(&s.root)
+        };
+        t.enter_directory(
+            dir,
+            matches!(n, "edit_file" | "write_file" | "append_file") && a["preview"] != true,
+        )?;
+    }
     let mut out = String::new();
     match n {
-        "read_project_instructions" => {
-            let boundary = if external { &path } else { &s.root };
-            let mut paths: Vec<_> = path
-                .ancestors()
-                .take_while(|p| p.starts_with(boundary))
-                .collect();
-            paths.reverse();
-            for dir in paths {
-                let p = s.resolve_path(&dir.join("AGENTS.md"))?;
-                if p.is_file() {
-                    out += &format!("{}\n{}\n", p.display(), fs::read_to_string(&p)?)
-                }
-            }
-            if out.is_empty() {
-                out = "No AGENTS.md found".into()
-            }
-        }
         "list_directory" => {
             for item in fs::read_dir(path)?.flatten() {
                 out += &format!(
@@ -631,9 +619,33 @@ mod tests {
                 followups: Default::default(),
                 evidence: Default::default(),
                 images: Default::default(),
+                guidance: Default::default(),
                 cancel: Default::default(),
             },
         )
+    }
+    #[test]
+    fn guidance_obeys_directory_scope_and_protects_first_writes() {
+        let (_dir, t) = fixture();
+        let root = &t.app.store.root;
+        let child = root.join("src");
+        fs::create_dir(&child).unwrap();
+        fs::write(root.join("AGENTS.md"), "default root").unwrap();
+        fs::write(root.join("AGENTS.override.md"), "custom root").unwrap();
+        fs::write(child.join("AGENTS.md"), "nested guidance").unwrap();
+        t.enter_directory(root, false).unwrap();
+        let guide = t.guidance.lock().unwrap().render();
+        assert!(
+            guide.contains("custom root")
+                && !guide.contains("default root")
+                && !guide.contains("nested guidance")
+        );
+        assert!(t.enter_directory(&child, true).is_err());
+        let guide = t.guidance.lock().unwrap().render();
+        assert!(guide.find("custom root").unwrap() < guide.find("nested guidance").unwrap());
+        t.enter_directory(&child, true).unwrap();
+        assert_eq!(t.guidance.lock().unwrap().render(), guide);
+        assert!(!builtin_tools().any(|n| n == "read_project_instructions"));
     }
     #[test]
     fn notification_preserves_markdown_numbers_and_non_latin_text() {
@@ -799,16 +811,7 @@ mod tests {
         .await
         .unwrap();
         assert!(glob.contains("demo.rs"));
-        let info = decide(
-            &mut t,
-            "read_project_instructions",
-            json!({"working_directory":"../other"}),
-            "yes",
-            "AGENTS.md",
-        )
-        .await
-        .unwrap();
-        assert!(info.contains("local guidance") && !info.contains("unrelated"));
+        assert!(t.guidance.lock().unwrap().render().is_empty());
         dispatch(
             &t,
             "write_file",
