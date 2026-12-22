@@ -1,0 +1,16 @@
+[package]
+name="ultron"
+version="0.1.0"
+edition="2024"
+
+[dependencies]
+ultron-core={path="../core"}
+anyhow.workspace=true
+tokio.workspace=true
+serde_json.workspace=true
+ratatui="0.30"
+crossterm="0.29"
+clap={version="4",features=["derive"]}
+unicode-width="0.2"
+arboard="3"
+image={version="0.25",default-features=false,features=["png"]}
