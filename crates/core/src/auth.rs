@@ -383,3 +383,38 @@ pub async fn login(s: &Store, p: &str, tx: Sender) -> Result<String> {
         models[0]
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn oauth_redirect_is_bound_to_login() {
+        let url = "GET /auth/callback?code=abc%2Bdef&state=123 HTTP/1.1";
+        assert_eq!(callback(url, "/auth/callback", "123").unwrap(), "abc+def");
+        assert!(callback(url, "/auth/callback", "456").is_err());
+        assert!(callback(url, "/oauth-callback", "123").is_err());
+        assert!(
+            callback(
+                "GET /auth/callback?state=123 HTTP/1.1",
+                "/auth/callback",
+                "123"
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn account_headers_isolate_routing() {
+        let v = json!({"access_token":"fixture","account_id":"example"});
+        for p in ["copilot", "chatgpt", "antigravity"] {
+            let r = account(client().get("http://localhost"), p, &v)
+                .unwrap()
+                .build()
+                .unwrap();
+            assert_eq!(r.headers()["authorization"], "Bearer fixture");
+            assert_eq!(
+                r.headers().contains_key("chatgpt-account-id"),
+                p == "chatgpt"
+            );
+        }
+    }
+}

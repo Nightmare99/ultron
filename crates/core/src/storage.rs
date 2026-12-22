@@ -14,6 +14,7 @@ pub struct Settings {
     pub motion: bool,
     pub mcp: BTreeMap<String, V>,
     pub disabled_tools: Vec<String>,
+    pub blocked_commands: Vec<String>,
     pub banner: Option<String>,
 }
 impl Default for Settings {
@@ -36,6 +37,7 @@ impl Default for Settings {
             motion: true,
             mcp: Default::default(),
             disabled_tools: vec![],
+            blocked_commands: vec![],
             banner: None,
         }
     }
@@ -117,6 +119,8 @@ impl Store {
     }
     pub fn new(root: PathBuf, home: PathBuf) -> Result<Self> {
         let root = root.canonicalize()?;
+        fs::create_dir_all(&home)?;
+        let home = home.canonicalize()?;
         let hash = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
         let workspace = home.join("workspaces").join(&hash[..20]);
         fs::create_dir_all(workspace.join("sessions"))?;
@@ -310,6 +314,24 @@ impl Store {
     pub fn undo(&self, key: &str, turn: bool) -> Result<String> {
         let mut list = self.changes(key)?;
         let last = list.last().context("Nothing to undo")?.turn.clone();
+        // Preflight the complete group, including repeated edits to one file.
+        let mut expected: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
+        for c in list.iter().rev().take_while(|c| c.turn == last) {
+            let path = self.path(&c.path)?;
+            let actual = match expected.remove(&path) {
+                Some(v) => v,
+                None => Some(fs::read_to_string(&path)?),
+            };
+            ensure!(
+                actual.as_ref() == Some(&c.after),
+                "File changed since edit. Refusing to overwrite {}",
+                path.display()
+            );
+            expected.insert(path, c.before.clone());
+            if !turn {
+                break;
+            }
+        }
         let mut count = 0;
         while let Some(c) = list.last() {
             if count > 0 && (!turn || c.turn != last) {
@@ -334,6 +356,8 @@ impl Store {
     }
     pub(super) fn path(&self, rel: impl AsRef<Path>) -> Result<PathBuf> {
         let p = self.root.join(rel);
+        #[cfg(windows)]
+        let p = if p.exists() { p.canonicalize()? } else { p };
         ensure!(
             p.starts_with(&self.root)
                 && !p

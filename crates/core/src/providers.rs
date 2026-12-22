@@ -555,3 +555,70 @@ impl Decoder {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fragmented_chat_arguments() {
+        let mut d = Decoder::default();
+        for args in [r#"{"path":"#, r#""."}"#] {
+            d.feed(Chat,&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":args}}]}}]})).unwrap();
+        }
+        assert_eq!(d.calls[&0].args, r#"{"path":"."}"#);
+        assert!(d.finish().is_err(), "missing tool name");
+    }
+    #[test]
+    fn decodes_native_calls() {
+        for (wire, frames) in [
+            (
+                Responses,
+                vec![
+                    json!({"type":"response.output_item.done","item":{"type":"function_call","call_id":"call-1","name":"todo_read","arguments":"{}"}}),
+                    json!({"type":"response.completed"}),
+                ],
+            ),
+            (
+                Claude,
+                vec![
+                    json!({"type":"content_block_start","content_block":{"type":"tool_use","id":"id-1","name":"todo_read"}}),
+                    json!({"type":"content_block_delta","delta":{"partial_json":"{}"}}),
+                    json!({"type":"message_stop"}),
+                ],
+            ),
+            (
+                Google,
+                vec![
+                    json!({"response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"todo_read","args":{}},"thoughtSignature":"sig"}]},"finishReason":"STOP"}]}}),
+                ],
+            ),
+        ] {
+            let mut decoder = Decoder::default();
+            for frame in frames {
+                decoder.feed(wire, &frame).unwrap();
+            }
+            assert!(decoder.finished);
+            let result = decoder.finish().unwrap();
+            let AssistantContent::ToolCall(call) = result.choice.first() else {
+                panic!("missing tool")
+            };
+            assert_eq!(call.function.name, "todo_read");
+            assert_eq!(call.function.arguments, json!({}));
+            if wire == Google {
+                assert_eq!(call.signature.as_deref(), Some("sig"))
+            }
+        }
+    }
+    #[test]
+    fn incomplete_streams_fail() {
+        let mut d = Decoder::default();
+        assert!(
+            d.feed(Responses, &json!({"type":"response.incomplete"}))
+                .is_err()
+        );
+        assert!(
+            d.feed(Chat, &json!({"choices":[{"finish_reason":"length"}]}))
+                .is_err()
+        );
+    }
+}

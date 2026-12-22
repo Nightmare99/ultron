@@ -130,12 +130,30 @@ impl Job {
         )
     }
 }
+// Defense in depth for obvious destructive commands, including in --yolo.
+// A shell is not a security boundary.
+fn check_command(command: &str, blocked: &[String]) -> Result<()> {
+    let normalized = command.to_lowercase();
+    let guard = regex::Regex::new(
+        r"(?x)(?:^|[;&|\s])(?:mkfs(?:\.\w+)?\b|rm\s+(-\w+\s+)+/\*?(?:\s|$)|dd\s+[^;]*of=/dev/|chmod\s+-r\s+777\s+/(?:\s|$))|>\s*/dev/(?:sd|disk|nvme)|:\(\)\s*\{\s*:\s*\|\s*:",
+    )?;
+    ensure!(
+        !guard.is_match(&normalized)
+            && !blocked
+                .iter()
+                .any(|s| normalized.contains(&s.to_lowercase())),
+        "Blocked shell command"
+    );
+    Ok(())
+}
+
 pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
     let jobs = &turn.app.shared.jobs;
     let start = std::time::Instant::now();
     let limit = Duration::from_secs(a["timeout"].as_u64().unwrap_or(120).min(3600));
     if matches!(name, "execute_shell" | "bash_background") {
         let cmd = a["command"].as_str().context("Missing command")?;
+        check_command(cmd, &turn.app.settings.blocked_commands)?;
         if !turn.app.yolo {
             turn.ask(
                 format!(

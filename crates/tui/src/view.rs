@@ -287,7 +287,11 @@ pub fn render(f: &mut Frame, a: &App) {
     } else {
         (h / 3).clamp(1, 6)
     };
-    let num = input.len().max(pre.len()).min(max_rows as usize) as u16;
+    let num = if a.expanded {
+        max_rows
+    } else {
+        input.len().max(pre.len()).min(max_rows as usize) as u16
+    };
     let skip = pre.len().saturating_sub(num as usize);
     let y = h - num - 3;
     let box_area = Rect::new(x, y - 1, width, num + 2);
@@ -323,7 +327,9 @@ pub fn render(f: &mut Frame, a: &App) {
     let mut body = Rect::new(x + 1, 3, width - 2, (y - 1).saturating_sub(4));
     if body.height > 0 {
         if a.log.is_empty() {
-            welcome(f, a, body, accent)
+            let mut hero = body;
+            hero.height = hero.height.saturating_sub(a.choices.len().min(7) as u16);
+            welcome(f, a, hero, accent)
         } else {
             chat(f, a, body, accent)
         }
@@ -376,7 +382,11 @@ pub fn render(f: &mut Frame, a: &App) {
             body,
         );
     }
-    let footer = if a.task.is_some() {
+    let footer = if a.question.is_some() {
+        "PgUp/Dn review    Esc decline".into()
+    } else if !a.choices.is_empty() {
+        "↑ ↓ navigate    Tab complete    ↵ choose".into()
+    } else if a.task.is_some() {
         let pulse = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let mark = if a.motion {
             pulse[(a.elapsed.elapsed().as_millis() / 80 % 10) as usize]

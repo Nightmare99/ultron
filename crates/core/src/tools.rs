@@ -593,3 +593,114 @@ async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
     }
     Ok(state.borrow().clone())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> (tempfile::TempDir, Turn) {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path().into(), tmp.path().join("state")).unwrap();
+        let (tx, _) = channel();
+        (
+            tmp,
+            Turn {
+                app: Backend::open(store).unwrap(),
+                tx,
+                id: id(),
+                child: false,
+                cancel: Default::default(),
+            },
+        )
+    }
+    #[test]
+    fn stale_reads_and_ambiguous_edits_are_rejected() {
+        let (_dir, t) = fixture();
+        let s = &t.app.store;
+        let path = s.root.join("demo");
+        fs::write(&path, "a a").unwrap();
+        let args = json!({"file_path":"demo","old_string":"a","new_string":"b"});
+        assert!(files(&t, "edit_file", &args).is_err());
+        files(&t, "read_file", &args).unwrap();
+        assert!(files(&t, "edit_file", &args).is_err());
+        fs::write(&path, "a").unwrap();
+        assert!(files(&t, "edit_file", &args).is_err());
+        files(&t, "read_file", &args).unwrap();
+        files(&t, "edit_file", &args).unwrap();
+        fs::write(&path, "manual edit").unwrap();
+        assert!(s.undo(&t.app.session, false).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "manual edit");
+    }
+    #[test]
+    fn traversal_and_private_state_are_denied() {
+        let (_dir, t) = fixture();
+        let s = &t.app.store;
+        for path in ["../outside", ".git/config", ".env", "state/config.json"] {
+            assert!(s.path(path).is_err(), "{path}")
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&s.home, s.root.join("link")).unwrap();
+            assert!(s.path("link/file").is_err());
+        }
+    }
+    #[tokio::test]
+    async fn approval_denial_prevents_execution() {
+        let (_dir, mut t) = fixture();
+        let (tx, mut rx) = channel();
+        t.tx = tx;
+        let future = dispatch(
+            &t,
+            "execute_shell",
+            json!({"command":"echo unexpected > demo"}),
+        );
+        let (result, _) = tokio::join!(future, async {
+            let Some(Event::Question {
+                approval, reply, ..
+            }) = rx.recv().await
+            else {
+                panic!()
+            };
+            assert!(approval);
+            reply.send("no".into()).unwrap();
+        });
+        assert!(result.is_err());
+        assert!(!t.app.store.root.join("demo").exists());
+    }
+    #[tokio::test]
+    async fn background_job_captures_output() {
+        let (_dir, mut t) = fixture();
+        t.app.yolo = true;
+        let task = dispatch(&t, "bash_background", json!({"command":"echo output-ok"}))
+            .await
+            .unwrap();
+        let result = dispatch(
+            &t,
+            "bash_wait",
+            json!({"job_id":task.strip_prefix("job_id: ").unwrap(),"timeout":5}),
+        )
+        .await
+        .unwrap();
+        assert!(result.contains("exit 0"));
+        assert!(result.matches("output-ok").count() >= 2)
+    }
+    #[test]
+    fn memory_scope_and_updates() {
+        let (_dir, t) = fixture();
+        let s = &t.app.store;
+        let key = s.memory("remember", json!({"text":"first"})).unwrap();
+        s.memory("revise_memory", json!({"id":key,"text":"second"}))
+            .unwrap();
+        assert!(s.memories("second").unwrap().contains(&key));
+        s.memory("forget", json!({"id":key})).unwrap();
+        assert_eq!(s.memories("").unwrap(), "");
+    }
+    #[test]
+    fn import_preserves_prose_only() {
+        let (_dir, t) = fixture();
+        let s = &t.app.store;
+        let p = s.root.join("sample.jsonl");
+        fs::write(&p,json!({"type":"user","message":{"content":[{"type":"text","text":"request"},{"type":"tool_result","content":"hidden"}]}}).to_string()).unwrap();
+        let session = s.import("claude", p.to_str().unwrap()).unwrap();
+        assert_eq!(session.transcript, vec![("You".into(), "request".into())]);
+    }
+}

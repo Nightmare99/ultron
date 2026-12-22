@@ -40,6 +40,7 @@ fn streaming_round_trip_edit_restore_undo() {
             );
             std::thread::sleep(Duration::from_millis(20))
         };
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();

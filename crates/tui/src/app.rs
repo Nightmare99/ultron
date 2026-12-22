@@ -72,8 +72,7 @@ pub struct App {
     reload: bool,
     draft: String,
 }
-pub async fn start(b: Backend, no_motion: bool) -> Result<()> {
-    let (tx, mut rx) = channel();
+fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
     let branch = Command::new("git")
         .args(["branch", "--show-current"])
         .output()
@@ -87,7 +86,7 @@ pub async fn start(b: Backend, no_motion: bool) -> Result<()> {
         .map(|(_, t)| t.clone())
         .collect();
     let motion = b.settings.motion && !no_motion && std::env::var_os("REDUCE_MOTION").is_none();
-    let mut a = App {
+    Ok(App {
         b,
         log,
         input: String::new(),
@@ -115,7 +114,11 @@ pub async fn start(b: Backend, no_motion: bool) -> Result<()> {
         quit: false,
         reload: false,
         draft: String::new(),
-    };
+    })
+}
+pub async fn start(b: Backend, no_motion: bool) -> Result<()> {
+    let (tx, mut rx) = channel();
+    let mut a = build_app(b, no_motion, tx)?;
     let mut terminal = ratatui::init();
     let result = (|| -> Result<()> {
         execute!(io::stdout(), EnableBracketedPaste)?;
@@ -397,6 +400,7 @@ impl App {
             "/restore" | "/resume" => {
                 self.b.reset(Some(arg.into()))?;
                 self.log = s.session(arg)?.transcript;
+                self.scroll=0;
                 self.tokens = 0;
             }
             "/import" => {
@@ -469,7 +473,7 @@ impl App {
             self.scroll = self.scroll.saturating_sub(8);
             return Ok(());
         }
-        if self.panel.is_some() {
+        if self.panel.is_some() && !(ctrl && k.code == K::Char('c')) {
             match k.code {
                 K::Down => self.scroll += 1,
                 K::Up => self.scroll = self.scroll.saturating_sub(1),
@@ -490,6 +494,7 @@ impl App {
                 task.abort();
                 self.b.stop_agents();
                 self.loop_goal = None;
+                self.panel = None;
                 self.question = None;
                 self.queue.clear();
                 self.note("Interrupted".into())
@@ -531,6 +536,31 @@ impl App {
                 self.input.remove(self.cursor);
                 self.complete()
             }
+            K::Up | K::Down if self.expanded && !alt => {
+                let before = &self.input[..self.cursor];
+                let row_start = before.rfind('\n').map_or(0, |i| i + 1);
+                let column = before[row_start..].chars().count();
+                let target = if k.code == K::Up {
+                    if row_start == 0 {
+                        return Ok(());
+                    }
+                    before[..row_start - 1].rfind('\n').map_or(0, |i| i + 1)
+                } else {
+                    let Some(next) = self.input[self.cursor..].find('\n') else {
+                        return Ok(());
+                    };
+                    self.cursor + next + 1
+                };
+                self.cursor = target
+                    + self.input[target..]
+                        .split('\n')
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(column)
+                        .map(char::len_utf8)
+                        .sum::<usize>();
+            }
             K::Up | K::Down if !self.choices.is_empty() => {
                 let count = self.choices.len();
                 self.selected =
@@ -559,6 +589,10 @@ impl App {
                     return Ok(());
                 }
                 if self.task.is_some() {
+                    if self.input.trim() == "/loop off" {
+                        self.loop_goal = None;
+                        self.set(String::new());
+                    }
                     return Ok(());
                 }
                 let mut text = self.input.trim().to_string();
@@ -586,5 +620,75 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> (tempfile::TempDir, App) {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path().into(), tmp.path().join("profile")).unwrap();
+        let a = build_app(Backend::open(store).unwrap(), true, channel().0).unwrap();
+        (tmp, a)
+    }
+    #[test]
+    fn resize_with_menu_composer_and_panel() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (_dir, mut a) = fixture();
+        for (w, h) in [
+            (1, 1),
+            (21, 6),
+            (22, 7),
+            (32, 12),
+            (80, 24),
+            (96, 32),
+            (220, 45),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            a.panel = None;
+            a.set(String::new());
+            a.expanded = false;
+            terminal.draw(|f| view::render(f, &a)).unwrap();
+            a.insert("/");
+            terminal.draw(|f| view::render(f, &a)).unwrap();
+            a.set("λ\n文💡".repeat(30));
+            a.expanded = true;
+            terminal.draw(|f| view::render(f, &a)).unwrap();
+            a.command("/help".into()).unwrap();
+            terminal.draw(|f| view::render(f, &a)).unwrap();
+        }
+    }
+    #[test]
+    fn picker_changes_model_and_persists() {
+        let (_dir, mut a) = fixture();
+        a.command("/model".into()).unwrap();
+        a.key(KeyEvent::new(K::Down, M::NONE)).unwrap();
+        let model = a.choices[1].0[7..].to_string();
+        a.key(KeyEvent::new(K::Enter, M::NONE)).unwrap();
+        assert_eq!(a.b.store.settings().unwrap().model, model);
+    }
+    #[test]
+    fn approval_keeps_existing_draft_and_defaults_to_no() {
+        let (_dir, mut a) = fixture();
+        a.insert("yes");
+        let (reply, mut answer) = oneshot::channel();
+        a.event(Event::Question {
+            prompt: "run?".into(),
+            approval: true,
+            reply,
+        });
+        a.key(KeyEvent::new(K::Enter, M::NONE)).unwrap();
+        assert_eq!(answer.try_recv().unwrap(), "");
+        assert_eq!(a.input, "yes");
+    }
+    #[test]
+    fn unicode_composer_moves_by_character() {
+        let (_dir, mut a) = fixture();
+        a.expanded = true;
+        a.insert("λ💡\n文");
+        a.key(KeyEvent::new(K::Up, M::NONE)).unwrap();
+        a.key(KeyEvent::new(K::Backspace, M::NONE)).unwrap();
+        assert_eq!(a.input, "💡\n文");
     }
 }
