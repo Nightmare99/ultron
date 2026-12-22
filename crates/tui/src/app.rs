@@ -57,6 +57,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("help", "Keyboard shortcuts"),
     ("clear", "Start a new session"),
     ("exit", "Quit Ultron"),
+    ("quit", "Quit Ultron"),
+    ("q", "Quit Ultron"),
 ];
 pub struct Question {
     pub prompt: String,
@@ -842,7 +844,7 @@ impl App {
         let arg = arg.trim();
         let s = self.b.store.clone();
         match cmd {
-            "/exit" | "/quit" => self.quit = true,
+            "/exit" | "/quit" | "/q" => self.quit = true,
             "/reload" => {
                 self.quit = true;
                 self.reload = true

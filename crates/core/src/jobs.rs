@@ -1,13 +1,65 @@
 use super::*;
 use portable_pty::{Child, CommandBuilder, PtySize};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::process::{Command, Stdio};
+
+#[derive(Default)]
+struct Capture {
+    tail: Vec<u8>,
+    total: u64,
+    log: Option<fs::File>,
+}
+
+impl Capture {
+    fn append(&mut self, chunk: &[u8]) {
+        if let Some(log) = &mut self.log
+            && log.write_all(chunk).is_err()
+        {
+            self.log = None;
+        }
+        self.total += chunk.len() as u64;
+        self.tail.extend_from_slice(chunk);
+        if self.tail.len() > 65536 {
+            self.tail.drain(..16384);
+        }
+    }
+    fn read(&mut self, offset: Option<u64>, lines: Option<u64>) -> Result<(u64, String)> {
+        // Leave room for UTF-8 replacement characters and the status header.
+        const PAGE: usize = 15000;
+        let mut buf;
+        let (bytes, start) = if let Some(offset) = offset {
+            let start = offset.min(self.total);
+            let log = self.log.as_mut().context("Background log unavailable")?;
+            log.seek(SeekFrom::Start(start))?;
+            buf = vec![0; PAGE.min((self.total - start) as usize)];
+            let result = log.read_exact(&mut buf);
+            log.seek(SeekFrom::End(0))?;
+            result?;
+            (buf.as_slice(), start)
+        } else {
+            let n = PAGE.min(self.tail.len());
+            (&self.tail[self.tail.len() - n..], self.total - n as u64)
+        };
+        let n = match std::str::from_utf8(bytes) {
+            Err(e) if e.error_len().is_none() && e.valid_up_to() > 0 => e.valid_up_to(),
+            _ => bytes.len(),
+        };
+        let body = String::from_utf8_lossy(&bytes[..n]);
+        let body = if let Some(lines) = lines {
+            let skip = body.lines().count().saturating_sub(lines as usize);
+            body.lines().skip(skip).collect::<Vec<_>>().join("\n")
+        } else {
+            body.into_owned()
+        };
+        Ok((start + n as u64, body))
+    }
+}
 
 pub(super) struct Job {
     pub owner: String,
     child: Box<dyn Child + Sync>,
     stdin: Option<Box<dyn Write + Send>>,
-    output: Arc<Mutex<Vec<u8>>>,
+    output: Arc<Mutex<Capture>>,
     readers: Vec<std::thread::JoinHandle<()>>,
     _master: Option<Box<dyn portable_pty::MasterPty + Send>>,
     status: Option<u32>,
@@ -37,8 +89,17 @@ impl Job {
         }
         let _ = self.child.kill();
     }
-    fn launch(root: &Path, command: &str, pty: bool, label: String) -> Result<Self> {
-        let output = Arc::new(Mutex::new(Vec::new()));
+    fn launch(
+        root: &Path,
+        command: &str,
+        pty: bool,
+        label: String,
+        background: bool,
+    ) -> Result<Self> {
+        let output = Arc::new(Mutex::new(Capture {
+            log: background.then(tempfile::tempfile).transpose()?,
+            ..Default::default()
+        }));
         let capture = |mut reader: Box<dyn Read + Send>| {
             let data = output.clone();
             std::thread::spawn(move || {
@@ -47,11 +108,7 @@ impl Job {
                     if n == 0 {
                         break;
                     }
-                    let mut buf = data.lock().unwrap();
-                    buf.extend_from_slice(&chunk[..n]);
-                    if buf.len() > 65536 {
-                        buf.drain(..16384);
-                    }
+                    data.lock().unwrap().append(&chunk[..n]);
                 }
             })
         };
@@ -142,14 +199,18 @@ impl Job {
         }
         Ok(self.status.is_some() && self.readers.iter().all(|r| r.is_finished()))
     }
+    fn status_line(&self) -> String {
+        let state = self
+            .status
+            .map(|s| format!("exit {s}"))
+            .unwrap_or_else(|| "running".into());
+        format!("{} · {state}", clip(&self.label, 512))
+    }
     fn report(&self) -> String {
         format!(
-            "{} · {}\n{}",
-            self.label,
-            self.status
-                .map(|s| format!("exit {s}"))
-                .unwrap_or_else(|| "running".into()),
-            String::from_utf8_lossy(&self.output.lock().unwrap())
+            "{}\n{}",
+            self.status_line(),
+            String::from_utf8_lossy(&self.output.lock().unwrap().tail)
         )
     }
 }
@@ -173,7 +234,22 @@ fn check_command(command: &str, blocked: &[String]) -> Result<()> {
 pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
     let jobs = &turn.app.shared.jobs;
 
-    let limit = Duration::from_secs(a["timeout"].as_u64().unwrap_or(120).min(3600));
+    let seconds = a["timeout"]
+        .as_f64()
+        .unwrap_or(if name == "bash_wait" { 300. } else { 120. });
+    let limit = Duration::from_secs_f64(seconds.clamp(0., 3600.));
+    if name == "bash_status" && a["job_id"].is_null() {
+        let mut lines = vec![];
+        for (id, job) in jobs.lock().unwrap().iter_mut() {
+            job.poll()?;
+            lines.push(format!("{id} · {}", job.status_line()));
+        }
+        return Ok(if lines.is_empty() {
+            "No background jobs".into()
+        } else {
+            lines.join("\n")
+        });
+    }
     if matches!(name, "execute_shell" | "bash_background") {
         let cmd = a["command"].as_str().context("Missing command")?;
         let mut blocked = turn.app.settings.blocked_commands.clone();
@@ -222,6 +298,7 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
             cmd,
             pty,
             a["name"].as_str().unwrap_or(cmd).into(),
+            name == "bash_background",
         )?;
         if let Some(input) = a["input"].as_str() {
             job.input(input)?
@@ -230,7 +307,7 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
             let key = id();
             job.owner = turn.id.clone();
             jobs.lock().unwrap().insert(key.clone(), job);
-            if a["timeout"].is_u64() {
+            if a["timeout"].is_number() {
                 let shared = Arc::downgrade(&turn.app.shared);
                 let name = key.clone();
                 tokio::spawn(async move {
@@ -258,9 +335,18 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
         return Ok(job.report());
     }
     let key = a["job_id"].as_str().context("Missing job_id")?;
-    if name == "bash_input" && !turn.app.shell_approved() {
-        turn.ask(format!("Send to {key}?\n{}", a["input"]), true)
-            .await?;
+    let mut input = String::new();
+    if name == "bash_input" {
+        let legacy = a["input"].is_null();
+        input.push_str(
+            a[if legacy { "text" } else { "input" }]
+                .as_str()
+                .context("Missing input")?,
+        );
+        input.push_str(a["end"].as_str().unwrap_or(if legacy { "\n" } else { "" }));
+        if !turn.app.shell_approved() {
+            turn.ask(format!("Send to {key}?\n{input:?}"), true).await?;
+        }
     }
     let start = std::time::Instant::now();
     loop {
@@ -268,9 +354,17 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
             let mut map = jobs.lock().unwrap();
             let job = map.get_mut(key).context("Unknown job")?;
             if name == "bash_input" {
-                let data = a["input"].as_str().context("Missing input")?;
-
-                job.input(data)?;
+                job.input(&input)?;
+            }
+            if name == "bash_output" {
+                job.poll()?;
+                let mut output = job.output.lock().unwrap();
+                let (next, body) = output.read(a["since_byte"].as_u64(), a["tail"].as_u64())?;
+                return Ok(format!(
+                    "[{key} {} · {} bytes · next_byte={next}]\n{body}",
+                    job.status_line(),
+                    output.total
+                ));
             }
             if name == "bash_kill" && job.status.is_none() {
                 job.terminate();
@@ -286,6 +380,25 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incremental_reads_survive_eviction_and_resume_at_character_boundaries() {
+        let mut c = Capture {
+            log: Some(tempfile::tempfile().unwrap()),
+            ..Default::default()
+        };
+        c.append(&vec![b'a'; 14999]);
+        c.append("文".as_bytes());
+        for _ in 0..20 {
+            c.append(&[b'X'; 4096]);
+        }
+        let (next, page) = c.read(Some(0), None).unwrap();
+        assert_eq!(page.len(), 14999);
+        assert!(c.read(Some(next), None).unwrap().1.starts_with('文'));
+        let mark = c.total;
+        c.append(b"\nlast\n");
+        assert_eq!(c.read(Some(mark), None).unwrap().1, "\nlast\n");
+        assert_eq!(c.read(None, Some(1)).unwrap().1, "last");
+    }
     #[test]
     fn guard_also_applies_to_unattended_shell() {
         assert!(check_command("rm -rf /", &[]).is_err());

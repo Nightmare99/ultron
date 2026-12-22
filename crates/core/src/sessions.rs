@@ -39,7 +39,7 @@ impl Store {
             .context("This conversation is busy in another window")?;
         Ok(Lease(file))
     }
-    fn profile_lock(&self) -> Result<Lease> {
+    pub(super) fn profile_lock(&self) -> Result<Lease> {
         let file = File::options()
             .read(true)
             .write(true)

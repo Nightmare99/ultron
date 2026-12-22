@@ -40,6 +40,10 @@ impl ToolDyn for Tool {
                     "url",
                     "message",
                     "id",
+                    "memory_id",
+                    "agent_name",
+                    "job_id",
+                    "tags",
                 ]
                 .iter()
                 .find_map(|k| a[k].as_str())
@@ -99,8 +103,8 @@ impl ToolDyn for Tool {
 pub(super) const SPECS: &[(&str, &str, &str)] = &[
     (
         "read_file",
-        "Read numbered lines (one-based start/end or zero-based offset + limit). PDF pages example 1-4,7. Read a PNG, JPEG, GIF, BMP or WebP image to inspect it visually",
-        "file_path start_line? end_line? offset? limit? pages?",
+        "Read numbered lines (one-based start/end or zero-based offset + limit). PDF pages example 1-4,7. For visual PDF previews use include_images with up to four pages. Read a PNG, JPEG, GIF, BMP or WebP image to inspect it visually",
+        "file_path start_line? end_line? offset? limit? pages? include_images?",
     ),
     (
         "outline_file",
@@ -139,13 +143,17 @@ pub(super) const SPECS: &[(&str, &str, &str)] = &[
         "Launch background job",
         "command name? input? pty? timeout?",
     ),
-    ("bash_status", "Check job status", "job_id"),
-    ("bash_output", "Read output tail", "job_id"),
+    ("bash_status", "Check one job or list all jobs", "job_id?"),
+    (
+        "bash_output",
+        "Read the last N lines or poll from a prior next_byte offset",
+        "job_id tail? since_byte?",
+    ),
     ("bash_wait", "Wait for exit or timeout", "job_id timeout?"),
     (
         "bash_input",
-        "Write to stdin, include newline if needed",
-        "job_id input",
+        "Write input to stdin. Optional end is appended verbatim",
+        "job_id input end?",
     ),
     ("bash_kill", "Terminate job", "job_id"),
     (
@@ -172,16 +180,20 @@ pub(super) const SPECS: &[(&str, &str, &str)] = &[
     (
         "remember",
         "Save durable memory. Supply a short descriptive title and the full text.",
-        "text title? scope? kind? evidence? auto?",
+        "text title? tags? scope? kind? evidence? auto?",
     ),
     (
         "recall",
-        "Match all keywords in memory titles and text",
-        "query?",
+        "Match keywords in memory titles, text and tags. Optional comma-separated tags match any. Defaults to 5 results.",
+        "query? tags? n_results?",
     ),
-    ("list_memories", "List memories", ""),
+    (
+        "list_memories",
+        "List newest memories first (default 20)",
+        "limit?",
+    ),
     ("forget", "Delete a memory", "id"),
-    ("revise_memory", "Correct memory", "id text"),
+    ("revise_memory", "Correct memory", "id text evidence?"),
     (
         "web_search",
         "Search public pages. Recency d/w/m/y, domain in site, fetch_top 0–3",
@@ -224,18 +236,19 @@ pub fn list(t: &Turn) -> Vec<Box<dyn ToolDyn>> {
                 required.push(k)
             }
             props[k] = match k {
+                "timeout" => json!({"type":"number"}),
                 "level" => json!({"type":"string","enum":["info","success","warning","error"]}),
                 "options" => json!({"type":"array","items":{"type":"string"}}),
                 "multi_select" | "allow_other" | "allow_cancel" => json!({"type":"boolean"}),
                 "todos" => {
                     json!({"type":"array","items":{"type":"object","properties":{"content":{"type":"string"},"active_form":{"type":"string"},"status":{"type":"string"}},"required":["content","status"]}})
                 }
-                "timeout_seconds" | "max_tokens" | "offset" | "limit" | "max_depth" | "context"
-                | "timeout" | "index" | "max_results" | "fetch_top" | "max_length"
-                | "start_line" | "end_line" => {
+                "tail" | "since_byte" | "n_results" | "timeout_seconds" | "max_tokens"
+                | "offset" | "limit" | "max_depth" | "context" | "index" | "max_results"
+                | "fetch_top" | "max_length" | "start_line" | "end_line" => {
                     json!({"type":"integer"})
                 }
-                "ignore_case" | "auto" | "preview" | "pty" | "background" => {
+                "include_images" | "ignore_case" | "auto" | "preview" | "pty" | "background" => {
                     json!({"type":"boolean"})
                 }
                 _ => json!({"type":"string"}),
@@ -389,8 +402,25 @@ async fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
                 let label = t.attach(&fs::read(&path)?)?;
                 return Ok(format!("{} · {label}", path.display()));
             }
-            if path.extension().is_some_and(|x| x == "pdf") {
-                return outline::pdf(&path, a["pages"].as_str());
+            if path
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("pdf"))
+            {
+                let bytes = fs::read(&path)?;
+                let selection = a["pages"].as_str().map(str::to_owned);
+                let images = n == "read_file" && a["include_images"] == true;
+                let (text, previews) = tokio::task::spawn_blocking(move || {
+                    outline::pdf(bytes, selection.as_deref(), images)
+                })
+                .await
+                .context("PDF reader failed")??;
+                let mut pending = t.images.lock().unwrap();
+                ensure!(
+                    pending.len() + previews.len() <= 4,
+                    "Read additional images on the next round"
+                );
+                pending.extend(previews);
+                return Ok(text);
             }
             let text = fs::read_to_string(&path)?;
             if n == "outline_file" {
@@ -547,10 +577,16 @@ async fn dispatch(t: &Turn, n: &str, a: V) -> Result<String> {
         "remember" | "forget" | "revise_memory" => s.memory(n, a),
         "recall" | "list_memories" => {
             let query = a["query"].as_str().unwrap_or("");
-            let found = s.memories(query)?;
+            let tags = a["tags"].as_str().unwrap_or_default();
+            let limit = if n == "recall" {
+                a["n_results"].as_u64().unwrap_or(5)
+            } else {
+                a["limit"].as_u64().unwrap_or(20)
+            };
+            let found = s.find_memories(query, tags, limit as usize)?;
             Ok(if !found.is_empty() {
                 found
-            } else if query.trim().is_empty() {
+            } else if query.trim().is_empty() && tags.trim().is_empty() {
                 "No saved memories".into()
             } else {
                 "No matching memories".into()
@@ -976,7 +1012,18 @@ mod tests {
         .await
         .unwrap();
         assert!(result.contains("exit 0"));
-        assert!(result.matches("output-ok").count() >= 2)
+        assert!(result.matches("output-ok").count() >= 2);
+        let key = task.strip_prefix("job_id: ").unwrap();
+        assert!(
+            dispatch(&t, "bash_status", json!({}))
+                .await
+                .unwrap()
+                .contains(key)
+        );
+        let out = dispatch(&t, "bash_output", json!({"job_id":key,"since_byte":7}))
+            .await
+            .unwrap();
+        assert!(out.contains("next_byte=") && out.lines().last() == Some("ok"));
     }
     #[tokio::test]
     async fn remember_reports_the_title_scope_and_id_only_after_saving() {
@@ -1051,6 +1098,43 @@ mod tests {
                 .unwrap(),
             "No matching memories"
         );
+    }
+    #[tokio::test]
+    async fn memory_tags_limits_and_clanker_spellings() {
+        let (_dir, t) = fixture();
+        let key = dispatch(
+            &t,
+            "remember",
+            json!({"content":"Initial","tags":"build, release"}),
+        )
+        .await
+        .unwrap();
+        dispatch(&t, "remember", json!({"content":"Other","tags":"ci"}))
+            .await
+            .unwrap();
+        let list = dispatch(&t, "list_memories", json!({"limit":1}))
+            .await
+            .unwrap();
+        assert!(list.contains("Other") && !list.contains("Initial"));
+        dispatch(
+            &t,
+            "revise_memory",
+            json!({"memory_id":key,"replacement":"Updated","evidence":"README"}),
+        )
+        .await
+        .unwrap();
+        let line = dispatch(&t, "recall", json!({"tags":"other, RELEASE","n_results":1}))
+            .await
+            .unwrap();
+        assert!(line.contains("Updated") && !line.contains("Initial"));
+        assert_eq!(t.app.store.memories("build").unwrap(), line);
+        assert_eq!(
+            dispatch(&t, "forget", json!({"memory_id":key}))
+                .await
+                .unwrap(),
+            "Forgot Updated"
+        );
+        assert!(t.app.store.memories("build").unwrap().is_empty());
     }
     #[test]
     fn memory_scope_and_updates() {

@@ -125,37 +125,119 @@ pub(crate) fn outline(path: &Path, source: &str, max: u64) -> Result<String> {
 fn fragment<'a>(n: Node<'_>, src: &'a str) -> &'a str {
     &src[n.byte_range()]
 }
-pub fn pdf(path: &Path, selection: Option<&str>) -> Result<String> {
-    let pages = pdf_extract::extract_text_by_pages(path).map_err(|e| anyhow::anyhow!("{e}"))?;
-    ensure!(!pages.is_empty(), "PDF has no extractable text");
+pub(super) fn pdf(
+    data: Vec<u8>,
+    selection: Option<&str>,
+    images: bool,
+) -> Result<(String, Vec<String>)> {
+    use hayro::{hayro_syntax::Pdf, vello_cpu::color::palette::css::WHITE};
+    let pages = match pdf_extract::extract_text_from_mem_by_pages(&data) {
+        Ok(pages) => pages,
+        Err(_) if images => vec![],
+        Err(e) => bail!("{e}"),
+    };
+    let pdf = if images {
+        Some(Pdf::new(data).map_err(|e| anyhow::anyhow!("Cannot open PDF: {e:?}"))?)
+    } else {
+        None
+    };
+    let total = pdf.as_ref().map_or(pages.len(), |p| p.pages().len());
+    ensure!(total > 0, "PDF has no pages");
     let mut selected = std::collections::BTreeSet::new();
     if let Some(spec) = selection {
         for range in spec.split(',').map(str::trim) {
             let (a, b) = range.split_once('-').unwrap_or((range, range));
             let (start, end) = (a.trim().parse::<usize>()?, b.trim().parse::<usize>()?);
             ensure!(
-                start > 0 && start <= end && end <= pages.len(),
+                start > 0 && start <= end && end <= total,
                 "Invalid page range"
             );
             selected.extend(start..=end);
         }
     } else {
         ensure!(
-            pages.len() <= 10,
+            total <= 10,
             "{} pages. Specify pages, for example 1-5",
-            pages.len()
+            total
         );
-        selected.extend(1..=pages.len());
+        selected.extend(1..=total);
     }
-    Ok(selected
-        .into_iter()
-        .map(|i| format!("Page {i}\n{}\n", pages[i - 1]))
-        .collect())
+    ensure!(
+        !images || selected.len() <= 4,
+        "Select up to four PDF pages per visual read"
+    );
+    let mut text = String::new();
+    let mut attachments = vec![];
+    let cache = hayro::RenderCache::new();
+    for i in selected {
+        text += &format!("Page {i}");
+        if let Some(doc) = &pdf {
+            let page = &doc.pages()[i - 1];
+            let (w, h) = page.render_dimensions();
+            let scale = 1024.0 / w.max(h);
+            ensure!(
+                scale.is_finite() && w * scale >= 1. && h * scale >= 1.,
+                "Invalid page size"
+            );
+            let settings = hayro::PixmapSettings {
+                x_scale: scale,
+                y_scale: scale,
+                bg_color: WHITE,
+            };
+            let pixels = hayro::render(
+                page,
+                &cache,
+                &Default::default(),
+                &Default::default(),
+                &settings,
+            );
+            let png = pixels.into_png().context("Cannot encode PDF preview")?;
+            let (label, base64) = vision::prepare(&png, 1024)?;
+            text += &format!(" · {label}");
+            attachments.push(base64);
+        }
+        text.push('\n');
+        if let Some(body) = pages.get(i - 1) {
+            text += body;
+            text.push('\n');
+        }
+    }
+    Ok((text, attachments))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pdf_previews_are_selected_and_bounded() {
+        use pdf_extract::{Document, Object, Stream, dictionary};
+        let mut doc = Document::with_version("1.5");
+        let pages = doc.new_object_id();
+        let stream = doc.add_object(Stream::new(
+            dictionary! {},
+            b"0 0 0 rg 0 0 50 50 re f".to_vec(),
+        ));
+        let kids=(0..5).map(|_|Object::Reference(doc.add_object(dictionary!{
+            "Type"=>"Page","Parent"=>pages,"MediaBox"=>vec![0.into(),0.into(),200.into(),100.into()],
+            "Resources"=>dictionary!{}, "Contents"=>stream
+        }))).collect::<Vec<_>>();
+        doc.objects.insert(
+            pages,
+            dictionary! {"Type"=>"Pages","Kids"=>kids,"Count"=>5}.into(),
+        );
+        let catalog = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+        doc.trailer.set("Root", catalog);
+        let mut bytes = vec![];
+        doc.save_to(&mut bytes).unwrap();
+        assert!(pdf(bytes.clone(), None, true).is_err());
+        assert!(pdf(bytes.clone(), Some("0"), true).is_err());
+        let (text, images) = pdf(bytes.clone(), Some("2,2"), true).unwrap();
+        assert!(text.starts_with("Page 2"));
+        assert_eq!(images.len(), 1);
+        let image = image::load_from_memory(&STANDARD.decode(&images[0]).unwrap()).unwrap();
+        assert_eq!((image.width(), image.height()), (1024, 512));
+        assert!(pdf(bytes, Some("1-3"), false).unwrap().1.is_empty());
+    }
     #[test]
     fn nested_symbols() {
         let code = "class Test:\n    def run(self,\n            arg):\n        \"\"\"Short help.\"\"\"\n        pass\n";

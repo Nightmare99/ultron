@@ -135,6 +135,8 @@ pub fn memory_title(data: &V) -> String {
         .as_str()
         .filter(|t| !t.trim().is_empty())
         .or_else(|| data["text"].as_str())
+        .or_else(|| data["content"].as_str())
+        .or_else(|| data["replacement"].as_str())
         .unwrap_or("");
     let line = text
         .lines()
@@ -232,11 +234,33 @@ impl Store {
         ]
     }
     pub fn memories(&self, query: &str) -> Result<String> {
+        self.find_memories(query, "", usize::MAX)
+    }
+    pub(super) fn find_memories(&self, query: &str, tags: &str, limit: usize) -> Result<String> {
+        let wanted = tags
+            .split(',')
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>();
         let query = query.to_lowercase();
         let terms: Vec<_> = query.split_whitespace().collect();
-        let mut out = String::new();
+        let mut matches = vec![];
         for file in self.memory_files() {
             for item in read::<Vec<V>>(&file)? {
+                let tags = item["tags"].as_str().unwrap_or("").trim();
+                if !wanted.is_empty()
+                    && !tags
+                        .split(',')
+                        .any(|s| wanted.contains(&s.trim().to_lowercase()))
+                {
+                    continue;
+                }
+                let suffix = if tags.is_empty() {
+                    String::new()
+                } else {
+                    format!("  [{tags}]")
+                };
                 let text = item["text"].as_str().unwrap_or("");
                 let title = memory_title(&item);
                 let label = if !title.is_empty() && !text.starts_with(title.trim_end_matches('…'))
@@ -246,19 +270,44 @@ impl Store {
                     String::new()
                 };
                 let line = format!(
-                    "{}  {}  {label}{text}\n",
+                    "{}  {}  {label}{text}{suffix}\n",
                     item["id"].as_str().unwrap_or(""),
                     item["scope"].as_str().unwrap_or("workspace"),
                 );
                 let searchable = line.to_lowercase();
                 if terms.iter().all(|term| searchable.contains(term)) {
-                    out += &line
+                    matches.push((item["updated"].as_u64().unwrap_or_default(), line));
                 }
             }
         }
-        Ok(out)
+        matches.reverse();
+        matches.sort_by_key(|(updated, _)| std::cmp::Reverse(*updated));
+        Ok(matches
+            .into_iter()
+            .take(limit)
+            .map(|(_, line)| line)
+            .collect())
     }
     pub fn memory(&self, op: &str, mut data: V) -> Result<String> {
+        ensure!(data.is_object(), "Expected memory arguments");
+        if data["text"].is_null() {
+            data["text"] = data[if op == "remember" {
+                "content"
+            } else {
+                "replacement"
+            }]
+            .clone();
+        }
+        if data["id"].is_null() {
+            data["id"] = data["memory_id"].clone();
+        }
+        if let Some(map) = data.as_object_mut() {
+            for key in ["content", "replacement", "memory_id", "history"] {
+                map.remove(key);
+            }
+        }
+        data["updated"] = json!(now());
+        let _guard = self.profile_lock()?;
         for (i, file) in self.memory_files().iter().enumerate() {
             let mut items: Vec<V> = read(file)?;
             if op == "remember" {
@@ -282,7 +331,22 @@ impl Store {
                 if op == "forget" {
                     items.remove(pos);
                 } else {
-                    ensure!(data["text"].is_string(), "Missing text");
+                    ensure!(
+                        data["text"].as_str().is_some_and(|s| !s.trim().is_empty()),
+                        "Missing text"
+                    );
+                    let prior = json!({"text":items[pos]["text"],"title":items[pos]["title"],"evidence":items[pos]["evidence"],"updated":items[pos]["updated"]});
+                    let mut history = items[pos]["history"]
+                        .take()
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    history.push(prior);
+                    items[pos]["history"] = json!(history);
+                    items[pos]["updated"] = data["updated"].clone();
+                    if data["evidence"].is_string() {
+                        items[pos]["evidence"] = data["evidence"].clone();
+                    }
                     items[pos]["text"] = data["text"].clone();
                     items[pos]["title"] = json!(memory_title(&data));
                 }
