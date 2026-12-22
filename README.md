@@ -82,13 +82,13 @@ For remote access, `ultron openai-login --manual --no-browser` accepts the compl
 | Navigate | Mouse wheel and Page Up or Page Down scroll inside the active view. Drag to copy text. F3 shows activity, F2 shows specialists, F4 shows file changes and F6 shows memory. |
 | Review and undo | `/changes`, `/undo` or `/undo turn`. Ultron checks the current file against recorded output before restoring it. In F4, use ← and → to select an edit. Press u twice to undo it or t twice to undo the turn. The inline preview shows numbered lines and counts for the entire file. F4 opens the complete diff for recorded file-tool edits. |
 | Manage context | `/compact`, `/history`, `/restore`, `/clear` or `/import`. Import reads local Codex, Claude Code, Copilot CLI or OpenCode conversations for the workspace. It imports prose and omits tool payloads. |
-| Work with memory | `/remember TEXT`, `/remember global TEXT`, `/memories QUERY`, `/revise ID TEXT`, `/forget ID`. A successful save shows the memory title, scope and ID. Search titles and contents with F6 or `/memories QUERY`. All keywords must match, in any order. Removing a memory leaves earlier conversation records intact. Memories default to the workspace. |
+| Work with memory | `/remember TEXT`, `/remember global TEXT`, `/memories QUERY`, `/revise ID TEXT`, `/forget ID`. A successful save shows the memory title, scope and ID. Search titles and contents with F6 or `/memories QUERY`. All keywords must match, in any order. The agent can save comma-separated tags, filter by tag, and limit recall and list results. Revisions preserve prior values locally until the memory is deleted. Removing a memory leaves earlier conversation records intact. Memories default to the workspace. |
 | Adjust behavior | `/effort`, `/theme`, `/motion`, `/config`, `/mcp`, `/workflow`, `/skill`. Effort support depends on the selected model. |
 | Send follow-ups | Submit text during a running turn. Ultron queues it until the next model call or starts another turn when the current reply finishes. |
 | Answer a question | ↑ and ↓ select, Space toggles multiple selections, Enter confirms and Esc cancels when allowed. Shell approval defaults to No. |
 | View output | Markdown replies support headings, emphasis, lists, tables and highlighted code. Notifications render Markdown once in a padded gray panel with emoji removed. A colored edge and subtle tint distinguish info, success, warning and error levels. Change the color under `/theme` → Notification bg. F3 shows activity and `/logs` shows recent diagnostic entries. |
 | Continuous work | `/loop GOAL` starts repeated turns. Type `/loop off` to finish the current turn. Ctrl+C interrupts. |
-| Leave | Esc dismisses, Ctrl+C interrupts, Ctrl+D quits. `/reload` relaunches the installed executable. |
+| Leave | Esc dismisses, Ctrl+C interrupts, Ctrl+D, `/q`, `/quit` and `/exit` quit. `/reload` relaunches the installed executable. |
 
 ## Context and images
 
@@ -160,7 +160,7 @@ tools: [read_file, grep_search, glob_search, outline_file]
 Trace affected callers. Report concrete breaking changes with file paths and line numbers.
 ```
 
-Use F2 or `/tasks` to see specialist progress, evidence and results. Use `/steer ID TEXT` to send instructions or `/stop ID` to stop one. Time limits start after the task leaves the queue. Token limits use reported usage and may overshoot by one response. Specialists can run in parallel. Worktree isolation requires a Git repository root and leaves a detached worktree in the Ultron state directory for review. Check `git worktree list` before removing a finished tree. The parent must integrate changes explicitly.
+Use F2 or `/tasks` to see live specialist output, evidence and full results. The parent receives a shorter report limited to 800 words or 16,000 bytes. Interrupting a foreground call stops that specialist. Detached tasks remain available until stopped or the session ends. Use `/steer ID TEXT` to send instructions or `/stop ID` to stop one. Time limits start after the task leaves the queue. Token limits use reported usage and may overshoot by one response. Specialists can run in parallel. Worktree isolation requires a Git repository root and leaves a detached worktree in the Ultron state directory for review. Check `git worktree list` before removing a finished tree. The parent must integrate changes explicitly.
 
 ## Trust and limits
 
@@ -174,7 +174,7 @@ Local state includes OAuth credentials, conversation and tool history, images fr
 
 ### Compatibility notes
 
-Ultron adapts Clanker’s tools and slash commands. Project guidance loads automatically. It uses its own JSON configuration, Rig conversation format and terminal controls. Imports bring in user and assistant text. Tree-sitter outlines cover Rust, Python, JavaScript, TypeScript, TSX and Go, with a fallback for other languages. PDF reading extracts text and supports page ranges. It does not perform OCR. Web search uses DuckDuckGo’s HTML endpoint. Local diagnostics rotate under `logs/` and omit prompt text and tool output. Provider and terminal behavior can differ across accounts and platforms.
+Ultron adapts Clanker’s tools and slash commands. Project guidance loads automatically. It uses its own JSON configuration, Rig conversation format and terminal controls. Imports bring in user and assistant text. Tree-sitter outlines cover Rust, Python, JavaScript, TypeScript, TSX and Go, with a fallback for other languages. PDF reading extracts text and supports page ranges. Use `include_images` with up to four selected pages for visual review. Previews use the same one-round image budget as screenshots. Background shell tools can list jobs, return the last N lines and resume reading from a previous `next_byte` offset. Web search uses DuckDuckGo’s HTML endpoint. Local diagnostics rotate under `logs/` and omit prompt text and tool output. Provider and terminal behavior can differ across accounts and platforms.
 
 ## Build and test
 
@@ -190,7 +190,7 @@ Maintainers can select **Actions → Release → Run workflow** on main, then ch
 gh workflow run release.yml --ref main -f release_type=patch
 ```
 
-All five binaries use the same prospective version. Linux, Intel macOS and Windows run the tests on their hosted runners. The Mac also cross-compiles the Apple Silicon build and verifies its architecture and ad hoc signature. After success the workflow commits the version and lockfile, pushes main and the tag together, and publishes four tarballs, one Windows ZIP and `SHA256SUMS`. If main moved during the build, the push fails safely. Pushing a tag alone never starts a release.
+All five binaries use the same prospective version. All five targets run tests in release mode and build in parallel with per-platform dependency caches. Intel and Apple Silicon Macs each verify their native architecture and ad hoc signature. After success the workflow commits the version and lockfile, pushes main and the tag together, and publishes four tarballs, one Windows ZIP and `SHA256SUMS`. If main moved during the build, the push fails safely. Pushing a tag alone never starts a release.
 
 ## License
 

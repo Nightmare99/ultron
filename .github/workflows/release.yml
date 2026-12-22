@@ -27,11 +27,15 @@ jobs:
             platform: linux-amd64
           - os: ubuntu-24.04-arm
             platform: linux-arm64
+          - os: macos-latest
+            platform: darwin-arm64
           - os: macos-15-intel
             platform: darwin-amd64
           - os: windows-latest
             platform: windows-amd64
     runs-on: ${{ matrix.os }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -44,19 +48,33 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: 'false'
-      - name: Stamp and verify release
+          shared-key: release-${{ matrix.platform }}
+      - name: Stamp release and run tests
         shell: bash
         env:
           KIND: ${{ inputs.release_type }}
         run: |
-          version=$(python scripts/release.py "$KIND")
-          cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo test --workspace --locked
+          version=$(python scripts/release.py "$KIND" | tr -d '\r')
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          if [[ "$PLATFORM" == linux-amd64 ]]; then
+            cargo fmt --all -- --check
+            cargo clippy --workspace --all-targets --locked -- -D warnings
+          fi
+          cargo test --release --workspace --locked
+      - name: Build and verify native executable
+        shell: bash
+        run: |
           cargo build --locked --release
-          test "$(target/release/ultron --version | tr -d '\r')" = "ultron $version"
-          cp LICENSE target/release/
+          test "$(target/release/ultron --version | tr -d '\r')" = "ultron $VERSION"
+          if [[ "$PLATFORM" == darwin-* ]]; then
+            arch=x86_64
+            if [[ "$PLATFORM" == darwin-arm64 ]]; then arch=arm64; fi
+            lipo target/release/ultron -verify_arch "$arch"
+            codesign --force --sign - target/release/ultron
+            codesign --verify target/release/ultron
+          fi
+          git show HEAD:LICENSE > target/release/LICENSE
+          cmp LICENSE target/release/LICENSE
       - uses: actions/upload-artifact@v7
         with:
           name: ultron-${{ matrix.platform }}
@@ -64,27 +82,6 @@ jobs:
             target/release/ultron
             target/release/ultron.exe
             target/release/LICENSE
-          if-no-files-found: error
-          retention-days: 7
-
-      # One Mac builds both architectures, independent of ARM runner capacity.
-      - name: Cross-build Apple Silicon
-        if: matrix.platform == 'darwin-amd64'
-        run: |
-          rustup target add aarch64-apple-darwin
-          cargo build --locked --release --target aarch64-apple-darwin
-          dir=target/aarch64-apple-darwin/release
-          lipo "$dir/ultron" -verify_arch arm64
-          codesign --force --sign - "$dir/ultron"
-          codesign --verify "$dir/ultron"
-          cp LICENSE "$dir/"
-      - uses: actions/upload-artifact@v7
-        if: matrix.platform == 'darwin-amd64'
-        with:
-          name: ultron-darwin-arm64
-          path: |
-            target/aarch64-apple-darwin/release/ultron
-            target/aarch64-apple-darwin/release/LICENSE
           if-no-files-found: error
           retention-days: 7
 
