@@ -522,6 +522,7 @@ mod tests {
                 tx,
                 id: id(),
                 progress: None,
+                followups: Default::default(),
                 cancel: Default::default(),
             },
         )
@@ -633,5 +634,42 @@ mod tests {
         fs::write(&p,json!({"type":"user","message":{"content":[{"type":"text","text":"request"},{"type":"tool_result","content":"hidden"}]}}).to_string()).unwrap();
         let session = s.import("claude", p.to_str().unwrap()).unwrap();
         assert_eq!(session.transcript, vec![("You".into(), "request".into())]);
+    }
+    #[test]
+    fn followups_consumed_once_and_retained_for_later_calls() {
+        let (_dir, mut t) = fixture();
+        let (tx, mut rx) = channel();
+        t.tx = tx;
+        t.app.queue_followup("also run tests".into());
+        assert_eq!(t.followup_input().unwrap(), "also run tests");
+        assert_eq!(t.followup_input().unwrap(), "also run tests");
+        assert!(matches!(rx.try_recv(),Ok(Event::FollowUp(text)) if text=="also run tests"));
+        assert!(rx.try_recv().is_err());
+        assert!(t.app.take_pending().is_empty());
+    }
+    #[tokio::test]
+    async fn session_approval_expires_on_reset() {
+        let (_dir, mut t) = fixture();
+        let (tx, mut rx) = channel();
+        t.tx = tx;
+        let (result, _) = tokio::join!(
+            dispatch(&t, "execute_shell", json!({"command":"echo ok"})),
+            async {
+                let Some(Event::Question {
+                    choices: Some(c),
+                    reply,
+                    ..
+                }) = rx.recv().await
+                else {
+                    panic!()
+                };
+                assert_eq!(c.options[0], "No");
+                reply.send(c.options[2].clone()).unwrap();
+            }
+        );
+        assert!(result.unwrap().contains("ok"));
+        assert!(t.app.shell_approved());
+        t.app.reset(None).unwrap();
+        assert!(!t.app.shell_approved());
     }
 }

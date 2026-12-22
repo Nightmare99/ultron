@@ -458,6 +458,35 @@ fn diff_color(s: &str, p: &Palette) -> Color {
     }
 }
 
+pub fn selection(f: &mut Frame, a: (u16, u16), b: (u16, u16), highlight: bool) -> String {
+    if a == b {
+        return String::new();
+    }
+    let (start, end) = (a.min(b), a.max(b));
+    let area = f.area();
+    let mut rows = vec![];
+    let buffer = f.buffer_mut();
+    for row in start.0..=end.0.min(area.height.saturating_sub(1)) {
+        let mut col = if row == start.0 { start.1 } else { 0 };
+        let limit = if row == end.0 {
+            end.1.saturating_add(1).min(area.width)
+        } else {
+            area.width
+        };
+        let mut text = String::new();
+        while col < limit {
+            let cell = &mut buffer[(col, row)];
+            if highlight {
+                cell.set_bg(CYAN).set_fg(BG);
+            }
+            text.push_str(cell.symbol());
+            col = col.saturating_add(cell.symbol().width().max(1) as u16);
+        }
+        rows.push(text.trim_end().to_owned());
+    }
+    rows.join("\n")
+}
+
 pub fn render(f: &mut Frame, a: &mut App) {
     let full = f.area();
     let w = full.width;
@@ -535,7 +564,9 @@ pub fn render(f: &mut Frame, a: &mut App) {
     }
     if a.input.is_empty() {
         let hint = if let Some(q) = &a.question {
-            if q.approval {
+            if q.approval && q.choices.is_some() {
+                "↑ ↓ choose   ·   Enter to confirm"
+            } else if q.approval {
                 "Approve?  y / N  ·  Enter to confirm"
             } else {
                 "Your answer…"
@@ -558,6 +589,22 @@ pub fn render(f: &mut Frame, a: &mut App) {
         } else {
             chat(f, a, body, accent, &p)
         }
+    }
+    if let Some(latest) = a.pending.back()
+        && body.height > 0
+    {
+        draw(
+            f,
+            x,
+            y - 2,
+            width,
+            &format!(
+                "Queued ({})   {}",
+                a.pending.len(),
+                latest.replace('\n', " ")
+            ),
+            accent,
+        );
     }
     if !a.choices.is_empty() {
         let count = a.choices.len().min(7).min(body.height as usize);
@@ -676,7 +723,7 @@ pub fn render(f: &mut Frame, a: &mut App) {
         "↵ send   / commands".into()
     };
     draw(f, x + 1, h - 1, width - 2, &footer, p.sub);
-    let status = if a.b.yolo {
+    let status = if a.b.shell_approved() {
         "YOLO".into()
     } else if a.tokens > 0 {
         format!("{} tokens", a.tokens)
@@ -691,7 +738,7 @@ pub fn render(f: &mut Frame, a: &mut App) {
             h - 1,
             sw,
             &status,
-            if a.b.yolo { accent } else { p.sub },
+            if a.b.shell_approved() { accent } else { p.sub },
         )
     }
     if let Some((title, text)) = &a.panel {
@@ -701,6 +748,7 @@ pub fn render(f: &mut Frame, a: &mut App) {
         draw(f, x + 2, 2, width - 4, title, accent);
         let lines = rows(text, (width - 4) as usize);
         let start = a.scroll.min(lines.len().saturating_sub((h - 6) as usize));
+        a.scroll = start;
         for (i, s) in lines.iter().skip(start).take((h - 6) as usize).enumerate() {
             draw(f, x + 2, 4 + i as u16, width - 4, s, diff_color(s, &p))
         }

@@ -20,6 +20,7 @@ use tokio::sync::{mpsc, oneshot};
 mod agents;
 pub use agents::AgentLimits;
 mod auth;
+mod effort;
 pub use auth::LoginOptions;
 mod imports;
 mod jobs;
@@ -41,6 +42,7 @@ pub struct Choices {
 }
 pub enum Event {
     Text(String),
+    FollowUp(String),
     Notice(String),
     Tool(String, String),
     Result(String, String),
@@ -69,6 +71,8 @@ pub struct Backend {
 }
 #[derive(Default)]
 struct Shared {
+    pending: Mutex<Vec<String>>,
+    approved_shell: std::sync::atomic::AtomicBool,
     jobs: Mutex<BTreeMap<String, jobs::Job>>,
     runs: Mutex<BTreeMap<String, agents::Run>>,
     slots: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
@@ -80,9 +84,19 @@ struct Turn {
     tx: Sender,
     id: String,
     progress: Option<Arc<Mutex<agents::Progress>>>,
+    followups: Arc<Mutex<Vec<String>>>,
     cancel: tokio_util::sync::CancellationToken,
 }
 impl Turn {
+    fn followup_input(&self) -> Option<String> {
+        let mut pending = self.app.shared.pending.lock().unwrap();
+        let mut seen = self.followups.lock().unwrap();
+        for msg in pending.drain(..) {
+            self.emit(Event::FollowUp(msg.clone()));
+            seen.push(msg);
+        }
+        (!seen.is_empty()).then(|| seen.join("\n\n"))
+    }
     fn emit(&self, e: Event) {
         if self.progress.is_some() && matches!(e, Event::Tool(..) | Event::Result(..)) {
             return;
@@ -98,6 +112,7 @@ impl Turn {
         approval: bool,
         choices: Option<Choices>,
     ) -> Result<String> {
+        let shell = approval && choices.is_some();
         let (reply, answer) = oneshot::channel();
         self.emit(Event::Question {
             prompt,
@@ -106,6 +121,13 @@ impl Turn {
             reply,
         });
         let answer = answer.await.context("Cancelled")?;
+        if shell && answer == "Allow shell for this session" {
+            self.app
+                .shared
+                .approved_shell
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return Ok(answer);
+        }
         if approval {
             ensure!(
                 matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"),
@@ -214,6 +236,19 @@ impl Backend {
         self.shared = Default::default();
         Ok(())
     }
+    pub fn shell_approved(&self) -> bool {
+        self.yolo
+            || self
+                .shared
+                .approved_shell
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn queue_followup(&self, text: String) {
+        self.shared.pending.lock().unwrap().push(text);
+    }
+    pub fn take_pending(&self) -> Vec<String> {
+        std::mem::take(&mut *self.shared.pending.lock().unwrap())
+    }
     pub fn stop_agents(&self) {
         for run in self.shared.runs.lock().unwrap().values() {
             run.stop();
@@ -269,6 +304,7 @@ impl Backend {
             tx,
             id: id(),
             progress: None,
+            followups: Default::default(),
             cancel: Default::default(),
         };
         let _cancel_on_drop = t.cancel.clone().drop_guard();
@@ -325,8 +361,12 @@ impl Backend {
                 None,
             )
             .await?;
-        session.history = history;
         session.transcript.push(("You".into(), input));
+        for msg in t.followups.lock().unwrap().iter() {
+            history.insert(history.len().saturating_sub(1), Message::user(msg.clone()));
+            session.transcript.push(("You".into(), msg.clone()));
+        }
+        session.history = history;
         session.transcript.push(("Ultron".into(), reply.clone()));
         session.model = self.model.clone();
         self.store.save(&session)?;

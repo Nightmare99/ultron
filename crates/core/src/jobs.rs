@@ -191,14 +191,24 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
             }
         }
         check_command(cmd, &blocked)?;
-        if !turn.app.yolo {
-            turn.ask(
+        if !turn.app.shell_approved() {
+            turn.question(
                 format!(
                     "Run in {}?\n{cmd}\n{}",
                     turn.app.store.root.display(),
                     a["input"].as_str().unwrap_or("")
                 ),
                 true,
+                Some(Choices {
+                    options: vec![
+                        "No".into(),
+                        "Yes".into(),
+                        "Allow shell for this session".into(),
+                    ],
+                    multi_select: false,
+                    allow_other: false,
+                    allow_cancel: true,
+                }),
             )
             .await?;
         }
@@ -244,7 +254,7 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
         return Ok(job.report());
     }
     let key = a["job_id"].as_str().context("Missing job_id")?;
-    if name == "bash_input" && !turn.app.yolo {
+    if name == "bash_input" && !turn.app.shell_approved() {
         turn.ask(format!("Send to {key}?\n{}", a["input"]), true)
             .await?;
     }

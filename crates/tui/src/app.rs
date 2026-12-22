@@ -40,6 +40,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("memories", "Search memories"),
     ("remember", "Save a workspace memory"),
     ("forget", "Delete a memory by ID"),
+    ("revise", "Edit memory by ID and text"),
     ("theme", "Change colors"),
     ("motion", "Toggle animation"),
     ("history", "Browse saved conversations"),
@@ -62,7 +63,22 @@ pub struct Question {
     pub checked: Vec<usize>,
     reply: oneshot::Sender<String>,
 }
+type Point = (u16, u16);
+struct Selection {
+    start: Point,
+    end: Point,
+    released: bool,
+}
+struct Review {
+    changes: Vec<ultron_core::Change>,
+    index: usize,
+    confirm: Option<bool>,
+}
 pub struct App {
+    review: Option<Review>,
+    selection: Option<Selection>,
+    clipboard: Option<arboard::Clipboard>,
+    toast: Option<(Instant, String)>,
     pub b: Backend,
     pub cache: view::ChatCache,
     pub editor: Option<Editor>,
@@ -85,6 +101,8 @@ pub struct App {
     pub branch: String,
     pub panel: Option<(String, String)>,
     pub loop_goal: Option<String>,
+    pub pending: VecDeque<String>,
+    accepting: bool,
     pub elapsed: Instant,
     queue: VecDeque<Question>,
     tx: Sender,
@@ -117,6 +135,10 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
     let reduced = no_motion || std::env::var_os("REDUCE_MOTION").is_some();
     let motion = b.settings.motion && !reduced;
     Ok(App {
+        review: None,
+        selection: None,
+        clipboard: None,
+        toast: None,
         logo: view::load_logo(&b.settings.logo).ok(),
         cache: Default::default(),
         editor: None,
@@ -139,6 +161,8 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         branch,
         panel: None,
         loop_goal: None,
+        pending: Default::default(),
+        accepting: false,
         elapsed: Instant::now(),
         queue: Default::default(),
         tx,
@@ -199,8 +223,18 @@ pub async fn start(b: Backend, no_motion: bool) -> Result<()> {
                 a.answer(String::new());
                 dirty = true;
             }
+            if a.toast
+                .as_ref()
+                .is_some_and(|(start, _)| start.elapsed() >= Duration::from_secs(2))
+            {
+                dirty = true;
+                a.toast = None;
+            }
             if dirty || a.intro || a.task.is_some() {
-                terminal.draw(|f| view::render(f, &mut a))?;
+                terminal.draw(|f| {
+                    view::render(f, &mut a);
+                    a.overlay(f);
+                })?;
                 dirty = false
             }
             let wait = if a.intro {
@@ -269,10 +303,67 @@ impl App {
             self.scroll = self.scroll.saturating_sub(amount)
         }
     }
-    fn mouse(&mut self, event: event::MouseEvent) {
-        use event::MouseEventKind::*;
-        if !matches!(event.kind, ScrollUp | ScrollDown) {
+    fn overlay(&mut self, f: &mut ratatui::Frame) {
+        let area = f.area();
+        if area.is_empty() {
             return;
+        }
+        if let Some(sel) = &self.selection {
+            let text = view::selection(f, sel.start, sel.end, !sel.released);
+            if sel.released {
+                self.selection = None;
+                if !text.is_empty() {
+                    let cb = self
+                        .clipboard
+                        .take()
+                        .or_else(|| arboard::Clipboard::new().ok());
+                    self.clipboard = cb;
+                    let message = if self
+                        .clipboard
+                        .as_mut()
+                        .is_some_and(|c| c.set_text(&text).is_ok())
+                    {
+                        format!("Copied {} characters", text.chars().count())
+                    } else {
+                        "Clipboard unavailable".into()
+                    };
+                    self.toast = Some((Instant::now(), message));
+                }
+            }
+        }
+        if let Some((_, message)) = &self.toast {
+            view::draw(
+                f,
+                0,
+                area.height - 1,
+                area.width,
+                &format!("{message:<48}"),
+                view::accent(&self.b.settings),
+            )
+        }
+    }
+    fn mouse(&mut self, event: event::MouseEvent) {
+        use event::MouseButton::Left;
+        use event::MouseEventKind::*;
+        let pt = (event.row, event.column);
+        match event.kind {
+            Down(Left) => {
+                self.selection = Some(Selection {
+                    start: pt,
+                    end: pt,
+                    released: false,
+                });
+                return;
+            }
+            Drag(Left) | Up(Left) => {
+                if let Some(sel) = &mut self.selection {
+                    sel.end = pt;
+                    sel.released = matches!(event.kind, Up(Left));
+                }
+                return;
+            }
+            ScrollUp | ScrollDown => self.selection = None,
+            _ => return,
         }
         let up = event.kind == ScrollUp;
         if let Some(editor) = &mut self.editor {
@@ -305,6 +396,11 @@ impl App {
     }
     fn event(&mut self, e: Event) {
         match e {
+            Event::FollowUp(text) => {
+                self.pending.pop_front();
+                self.streaming = false;
+                self.log.push(("You".into(), text));
+            }
             Event::Text(delta) => {
                 if !self.streaming {
                     self.log.push(("Ultron".into(), String::new()));
@@ -350,6 +446,9 @@ impl App {
             }
             Event::Done(result) => {
                 self.task = None;
+                self.accepting = false;
+                let pending = self.b.take_pending();
+                self.pending.clear();
                 if let Ok(s) = self.b.store.load_or_new(&self.b.session) {
                     self.title = s.name;
                 }
@@ -367,12 +466,17 @@ impl App {
                         if t.starts_with("Connected ") || t.starts_with("Refreshed ") {
                             self.note(t)
                         }
-                        if let Some(goal) = self.loop_goal.clone() {
+                        if !pending.is_empty() {
+                            self.launch(pending.join("\n\n"))
+                        } else if let Some(goal) = self.loop_goal.clone() {
                             self.launch(goal)
                         }
                     }
                     Err(e) => {
                         self.loop_goal = None;
+                        if !pending.is_empty() {
+                            self.insert(&pending.join("\n\n"))
+                        }
                         self.note(format!("{e:#}"))
                     }
                 }
@@ -393,6 +497,7 @@ impl App {
         self.cursor = self.input.len();
     }
     fn launch(&mut self, text: String) {
+        self.accepting = !text.starts_with('/');
         self.scroll = 0;
         self.elapsed = Instant::now();
         self.streaming = false;
@@ -517,7 +622,7 @@ impl App {
                 "/theme" | "/import" => {
                     let words = match cmd {
                         "/theme" => "cyan glacier moss violet amber ember",
-                        "/effort" => "low medium high xhigh default",
+
                         _ => "codex claude copilot opencode",
                     };
                     words
@@ -541,12 +646,58 @@ impl App {
     fn menu(&mut self, cmd: &str) {
         self.set(format!("{cmd} "));
         self.complete();
+        if cmd == "/effort" {
+            let current = self
+                .b
+                .settings
+                .effort
+                .get(&self.b.model)
+                .map_or("default", String::as_str);
+            if let Some(index) = self
+                .choices
+                .iter()
+                .position(|(name, _)| name == &format!("/effort {current}"))
+            {
+                self.selected = index;
+                self.choices[index].1 = "current".into();
+            }
+        }
         if self.choices.is_empty() {
             self.set(String::new());
             self.note(format!("No entries for {cmd}"))
         }
     }
+    fn review(&mut self, index: Option<usize>) -> Result<()> {
+        let changes = self.b.store.changes(&self.b.session)?;
+        if changes.is_empty() {
+            self.panel("Changes", String::new());
+            return Ok(());
+        }
+        let last = changes.len() - 1;
+        self.review = Some(Review {
+            changes,
+            index: index.unwrap_or(last).min(last),
+            confirm: None,
+        });
+        self.show_review();
+        Ok(())
+    }
+    fn show_review(&mut self) {
+        let r = self.review.as_ref().unwrap();
+        let c = &r.changes[r.index];
+        let hint = match r.confirm {
+            Some(true) => "Press t again to undo this turn",
+            Some(false) => "Press u again to undo this edit",
+            None => "← → select   u undo edit   t undo turn",
+        };
+        self.panel = Some((
+            format!("Changes   {} / {}    {hint}", r.index + 1, r.changes.len()),
+            format!("{}   ·   turn {}\n\n{}", c.path.display(), c.turn, c.diff()),
+        ));
+        self.scroll = 0;
+    }
     fn panel(&mut self, title: &str, body: String) {
+        self.review = None;
         self.scroll = 0;
         self.panel = Some((
             title.into(),
@@ -637,10 +788,12 @@ impl App {
                 }
             }
             "/memories" => self.panel("Memories", s.memories(arg)?),
+            "/revise"=>{let (key,text)=arg.split_once(' ').context("Usage /revise ID new text")?;self.note(s.memory("revise_memory",json!({"id":key,"text":text}))?)}
+            "/remember" if arg.starts_with("global ")=>self.note(format!("Saved · {}",s.memory("remember",json!({"scope":"global","text":arg[7..]}))?)),
             "/remember" if !arg.is_empty() => self.note(format!("Saved · {}", s.memory("remember", json!({"text":arg}))?)),
             "/forget" => self.note(s.memory("forget", json!({"id":arg}))?),
-            "/changes" => self.panel("Changes   /undo · /undo turn", s.changes(&self.b.session)?.iter().rev().map(|c| c.diff()).collect()),
-            "/undo" => self.note(s.undo(&self.b.session, arg == "turn")?),
+            "/changes" => self.review(None)?,
+            "/undo" => {anyhow::ensure!(!self.b.agents_running(),"Wait for active tasks before undoing edits");self.note(s.undo(&self.b.session, arg == "turn")?)},
             "/agents"|"/tasks" => self.panel("Tasks  /stop ID · /steer ID text", self.b.agents()),
             "/stop" => {self.b.stop_agent(arg)?;self.note(format!("Stopped {arg}"))}
             "/steer"=>{let (key,message)=arg.split_once(' ').context("Usage /steer ID text")?; self.b.steer(key,message)?;self.note(format!("Follow-up queued for {key}"))}
@@ -660,6 +813,7 @@ impl App {
                 if cmd == "/skill" { self.set(format!("Use the following skill from {}\n{}\n\nTask: ", e.path.display(), e.text)) } else { self.launch(format!("Execute this workflow in order:\n{}", e.text)) }
             }
             "/loop" if arg == "off" => self.loop_goal = None,
+            "/loop" if arg.is_empty()=>{self.set("/loop ".into());},
             "/loop" if !arg.is_empty() => {
                 self.loop_goal = Some(arg.into());
                 self.launch(arg.into())
@@ -701,6 +855,9 @@ impl App {
         {
             let count = c.options.len() + usize::from(c.allow_other);
             match k.code {
+                K::Char('y' | 'Y' | 'n' | 'N') if q.approval => {
+                    q.selected = usize::from(matches!(k.code, K::Char('y' | 'Y')));
+                }
                 K::Esc => {
                     if c.allow_cancel {
                         self.answer(String::new())
@@ -770,11 +927,55 @@ impl App {
             self.scroll_by(k.code == K::PageUp, 8);
             return Ok(());
         }
+        if let Some(r) = &mut self.review
+            && self.panel.is_some()
+        {
+            match k.code {
+                K::Left | K::Right => {
+                    r.index = if k.code == K::Left {
+                        r.index.saturating_sub(1)
+                    } else {
+                        (r.index + 1).min(r.changes.len() - 1)
+                    };
+                    r.confirm = None;
+                    self.show_review();
+                    return Ok(());
+                }
+                K::Char('u' | 't') => {
+                    let turn = k.code == K::Char('t');
+                    if self.task.is_some() || self.b.agents_running() {
+                        self.panel(
+                            "Changes",
+                            "Wait for active tasks before undoing edits.".into(),
+                        );
+                    } else if r.confirm == Some(turn) {
+                        let index = r.index;
+                        match self
+                            .b
+                            .store
+                            .undo_at(&self.b.session, index, &r.changes[index], turn)
+                        {
+                            Ok(note) => {
+                                self.note(note);
+                                self.review(Some(index))?;
+                            }
+                            Err(e) => self.panel("Cannot undo", e.to_string()),
+                        }
+                    } else {
+                        r.confirm = Some(turn);
+                        self.show_review();
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         if self.panel.is_some() && !(ctrl && k.code == K::Char('c')) {
             match k.code {
                 K::Down => self.scroll += 1,
                 K::Up => self.scroll = self.scroll.saturating_sub(1),
                 _ => {
+                    self.review = None;
                     self.panel = None;
                     self.scroll = 0
                 }
@@ -790,6 +991,9 @@ impl App {
             if let Some(task) = self.task.take() {
                 task.abort();
                 self.b.stop_agents();
+                self.pending.clear();
+                self.b.take_pending();
+                self.accepting = false;
                 self.loop_goal = None;
                 self.panel = None;
                 self.question = None;
@@ -890,6 +1094,16 @@ impl App {
                         self.set(String::new());
                         self.record_input(&text)?;
                         self.command(text)?;
+                    } else if self.accepting
+                        && !text.is_empty()
+                        && !text.starts_with('/')
+                        && self.png.is_none()
+                    {
+                        self.record_input(&text)?;
+                        self.pending.push_back(text.clone());
+                        self.b.queue_followup(text);
+                        self.set(String::new());
+                        self.expanded = false;
                     }
                     return Ok(());
                 }

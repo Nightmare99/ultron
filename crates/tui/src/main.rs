@@ -228,7 +228,10 @@ async fn main() -> Result<()> {
                     io::stdin().read_line(&mut answer)?;
                 }
                 let mut answer = answer.trim().to_owned();
-                if let Some(c) = choices {
+                if let Some(c) = choices
+                    && !(approval
+                        && matches!(answer.to_lowercase().as_str(), "y" | "n" | "yes" | "no"))
+                {
                     if answer == "0" || answer.is_empty() {
                         answer.clear()
                     } else if answer == "o" && c.allow_other {

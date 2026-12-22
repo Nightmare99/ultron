@@ -76,6 +76,12 @@ impl Model {
                 r.chat_history.push(Message::user(instructions));
             }
         }
+        if self.turn.progress.is_none()
+            && !r.tools.is_empty()
+            && let Some(msg) = self.turn.followup_input()
+        {
+            r.chat_history.push(Message::user(msg));
+        }
         let app = &self.turn.app;
         let p = self.provider.as_str();
         let options = app.options();
@@ -90,6 +96,12 @@ impl Model {
             V::Null
         };
         let info = &cache["models"][&self.name];
+        if let Some(selected) = app.settings.effort.get(&app.model) {
+            ensure!(
+                effort::levels(app.target(), info).contains(selected),
+                "Unsupported effort {selected}. Choose /effort default or edit the model."
+            );
+        }
         let wire = match p {
             "chatgpt" | "responses" => Responses,
             "copilot" if options.endpoint == "responses" => Responses,
@@ -434,9 +446,11 @@ fn encode(
     }
     if let Some(e) = effort {
         let budget = match e.as_str() {
-            "low" => 1024,
-            "medium" => 4096,
-            _ => 8192,
+            "low" => 2048,
+            "medium" => 8192,
+            "xhigh" => 24576,
+            "max" => 32768,
+            _ => 16384,
         };
         match w {
             Google => {
@@ -445,7 +459,7 @@ fn encode(
             }
             Chat => b["reasoning_effort"] = json!(e),
             Responses => b["reasoning"] = json!({"effort":e}),
-            Claude => b["thinking"] = json!({"type":"enabled","budget_tokens":budget}),
+            Claude => b["output_config"]["effort"] = json!(e),
         }
     }
     Ok(b)

@@ -131,6 +131,14 @@ impl Run {
     }
 }
 impl Backend {
+    pub fn agents_running(&self) -> bool {
+        self.shared
+            .runs
+            .lock()
+            .unwrap()
+            .values()
+            .any(|r| !r.abort.is_finished())
+    }
     pub fn stop_agent(&self, key: &str) -> Result<()> {
         let map = self.shared.runs.lock().unwrap();
         map.get(key).context("Unknown task")?.stop();

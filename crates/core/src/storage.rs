@@ -81,7 +81,7 @@ pub struct Session {
     pub transcript: Vec<(String, String)>,
     pub(super) history: Vec<Message>,
 }
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct Change {
     pub turn: String,
     pub path: PathBuf,
@@ -174,20 +174,7 @@ impl Store {
             .clone()
     }
     pub fn efforts(&self, target: &str) -> Vec<String> {
-        let info = self.model_info(target);
-        let mut list = vec!["default".to_string()];
-        if let Some(levels) = info["supported_reasoning_levels"].as_array() {
-            list.extend(
-                levels
-                    .iter()
-                    .filter_map(|v| v["effort"].as_str().or_else(|| v.as_str()))
-                    .map(String::from),
-            );
-        }
-        if list.len() == 1 {
-            list.extend(["low", "medium", "high", "xhigh"].map(String::from));
-        }
-        list
+        effort::levels(target, &self.model_info(target))
     }
     pub fn models(&self) -> Vec<String> {
         let mut names = [
@@ -325,10 +312,49 @@ impl Store {
     }
     pub fn undo(&self, key: &str, turn: bool) -> Result<String> {
         let mut list = self.changes(key)?;
-        let last = list.last().context("Nothing to undo")?.turn.clone();
+        let selected = list.last().context("Nothing to undo")?.clone();
+        let index = list.len() - 1;
+        self.revert(key, &mut list, index, &selected, turn)
+    }
+    pub fn undo_at(
+        &self,
+        key: &str,
+        index: usize,
+        selected: &Change,
+        turn: bool,
+    ) -> Result<String> {
+        let mut list = self.changes(key)?;
+        self.revert(key, &mut list, index, selected, turn)
+    }
+    fn revert(
+        &self,
+        key: &str,
+        list: &mut Vec<Change>,
+        index: usize,
+        selected: &Change,
+        turn: bool,
+    ) -> Result<String> {
+        ensure!(
+            list.get(index) == Some(selected),
+            "Changes have been updated. Reopen the changes panel."
+        );
+        let targets: Vec<_> = list
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(i, c)| (i == index || (turn && c.turn == selected.turn)).then_some(i))
+            .collect();
         // Preflight the complete group, including repeated edits to one file.
         let mut expected: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
-        for c in list.iter().rev().take_while(|c| c.turn == last) {
+        for &i in &targets {
+            let c = &list[i];
+            ensure!(
+                !list[i + 1..]
+                    .iter()
+                    .any(|later| later.path == c.path && (!turn || later.turn != selected.turn)),
+                "Undo the newer edit to {} first",
+                c.path.display()
+            );
             let path = self.path(&c.path)?;
             let actual = match expected.remove(&path) {
                 Some(v) => v,
@@ -340,15 +366,10 @@ impl Store {
                 path.display()
             );
             expected.insert(path, c.before.clone());
-            if !turn {
-                break;
-            }
         }
         let mut count = 0;
-        while let Some(c) = list.last() {
-            if count > 0 && (!turn || c.turn != last) {
-                break;
-            }
+        for i in targets {
+            let c = &list[i];
             let path = self.path(&c.path)?;
             ensure!(
                 fs::read_to_string(&path)? == c.after,
@@ -360,7 +381,7 @@ impl Store {
             } else {
                 fs::remove_file(path)?
             }
-            list.pop();
+            list.remove(i);
             count += 1;
             write(&self.workspace.join(format!("{key}-changes.json")), &list)?;
         }
@@ -398,5 +419,42 @@ impl Store {
             );
         }
         Ok(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn selective_undo_checks_order_and_preserves_unrelated_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let s = Store::new(temp.path().into(), temp.path().join("profile")).unwrap();
+        let key = id();
+        for (turn, path, before, after) in [
+            ("t1", "first", "v1", "v2"),
+            ("t2", "second", "a", "b"),
+            ("t3", "first", "v2", "v3"),
+        ] {
+            s.record(
+                &key,
+                Change {
+                    turn: turn.into(),
+                    path: path.into(),
+                    before: Some(before.into()),
+                    after: after.into(),
+                },
+            )
+            .unwrap();
+            fs::write(temp.path().join(path), after).unwrap();
+        }
+        let list = s.changes(&key).unwrap();
+        assert!(s.undo_at(&key, 0, &list[0], false).is_err());
+        s.undo_at(&key, 1, &list[1], true).unwrap();
+        assert_eq!(fs::read_to_string(temp.path().join("first")).unwrap(), "v3");
+        assert_eq!(fs::read_to_string(temp.path().join("second")).unwrap(), "a");
+        assert!(s.undo_at(&key, 1, &list[1], true).is_err());
+        s.undo(&key, true).unwrap();
+        s.undo_at(&key, 0, &list[0], false).unwrap();
+        assert_eq!(fs::read_to_string(temp.path().join("first")).unwrap(), "v1");
     }
 }
