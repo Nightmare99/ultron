@@ -197,7 +197,14 @@ async fn main() -> Result<()> {
             }
             Event::FileChange(change) => eprintln!("    {}", change.summary()),
             Event::Tool(name, args) => eprintln!("  › {name} {args}"),
-            Event::Result(name, out) if name == "remember" => eprintln!("    {out}"),
+            Event::Result(name, out)
+                if matches!(
+                    name.as_str(),
+                    "remember" | "recall" | "list_memories" | "forget" | "revise_memory"
+                ) =>
+            {
+                eprintln!("    {out}")
+            }
             Event::Question {
                 prompt,
                 approval,

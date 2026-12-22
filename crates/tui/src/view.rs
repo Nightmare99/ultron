@@ -334,7 +334,26 @@ fn format_entry(
     if let Some(tool) = result
         && !text.starts_with("Error")
     {
-        if tool == "remember" {
+        if matches!(tool, "recall" | "list_memories") {
+            let mut results = text.lines();
+            for result in results.by_ref().take(5) {
+                let body = result.splitn(3, "  ").nth(2).unwrap_or(result);
+                let preview = fit(body, width.saturating_sub(4).saturating_mul(2));
+                let ellipsis = if preview.len() < body.len() {
+                    "…"
+                } else {
+                    ""
+                };
+                wrap(
+                    Line::from(format!("  {preview}{ellipsis}")).fg(p.sub),
+                    width as usize,
+                    &mut lines,
+                );
+            }
+            if results.next().is_some() {
+                lines.push(Line::from("  … F6 memories").fg(accent));
+            }
+        } else if matches!(tool, "remember" | "forget" | "revise_memory") {
             wrap(
                 Line::from(format!("  {text}")).fg(p.sub),
                 width as usize,

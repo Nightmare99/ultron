@@ -179,7 +179,11 @@ pub(super) const SPECS: &[(&str, &str, &str)] = &[
         "Save durable memory. Supply a short descriptive title and the full text.",
         "text title? scope? kind? evidence? auto?",
     ),
-    ("recall", "Search memories", "query?"),
+    (
+        "recall",
+        "Match all keywords in memory titles and text",
+        "query?",
+    ),
     ("list_memories", "List memories", ""),
     ("forget", "Delete a memory", "id"),
     ("revise_memory", "Correct memory", "id text"),
@@ -525,7 +529,17 @@ async fn dispatch(t: &Turn, n: &str, a: V) -> Result<String> {
             })
         }
         "remember" | "forget" | "revise_memory" => s.memory(n, a),
-        "recall" | "list_memories" => s.memories(a["query"].as_str().unwrap_or("")),
+        "recall" | "list_memories" => {
+            let query = a["query"].as_str().unwrap_or("");
+            let found = s.memories(query)?;
+            Ok(if !found.is_empty() {
+                found
+            } else if query.trim().is_empty() {
+                "No saved memories".into()
+            } else {
+                "No matching memories".into()
+            })
+        }
         "load_skill" | "load_agent" => {
             let kind = if n == "load_skill" {
                 "skills"
@@ -966,6 +980,35 @@ mod tests {
         assert_eq!(
             memory_title(&json!({"title":"","text":"文".repeat(80)})),
             format!("{}…", "文".repeat(72))
+        );
+    }
+    #[tokio::test]
+    async fn memory_demo_returns_search_results_and_deletion_title() {
+        let (_dir, t) = fixture();
+        let key = dispatch(
+            &t,
+            "remember",
+            json!({"title":"Temporary demo","text":"Test phrase: the demo token is sample-47."}),
+        )
+        .await
+        .unwrap();
+        let result = dispatch(&t, "recall", json!({"query":"test PHRASE demo token"}))
+            .await
+            .unwrap();
+        assert!(result.contains("sample-47"));
+        assert_eq!(
+            result,
+            dispatch(&t, "list_memories", json!({})).await.unwrap()
+        );
+        assert_eq!(
+            dispatch(&t, "forget", json!({"id":key})).await.unwrap(),
+            "Forgot Temporary demo"
+        );
+        assert_eq!(
+            dispatch(&t, "recall", json!({"query":"sample-47"}))
+                .await
+                .unwrap(),
+            "No matching memories"
         );
     }
     #[test]

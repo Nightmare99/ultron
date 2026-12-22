@@ -280,6 +280,8 @@ impl Store {
         ]
     }
     pub fn memories(&self, query: &str) -> Result<String> {
+        let query = query.to_lowercase();
+        let terms: Vec<_> = query.split_whitespace().collect();
         let mut out = String::new();
         for file in self.memory_files() {
             for item in read::<Vec<V>>(&file)? {
@@ -296,7 +298,8 @@ impl Store {
                     item["id"].as_str().unwrap_or(""),
                     item["scope"].as_str().unwrap_or("workspace"),
                 );
-                if line.to_lowercase().contains(&query.to_lowercase()) {
+                let searchable = line.to_lowercase();
+                if terms.iter().all(|term| searchable.contains(term)) {
                     out += &line
                 }
             }
@@ -323,6 +326,7 @@ impl Store {
                 return Ok(key);
             }
             if let Some(pos) = items.iter().position(|x| x["id"] == data["id"]) {
+                let title = memory_title(&items[pos]);
                 if op == "forget" {
                     items.remove(pos);
                 } else {
@@ -331,7 +335,11 @@ impl Store {
                     items[pos]["title"] = json!(memory_title(&data));
                 }
                 write(file, &items)?;
-                return Ok("Memory updated".into());
+                return Ok(if op == "forget" {
+                    format!("Forgot {title}")
+                } else {
+                    format!("Updated {}", memory_title(&items[pos]))
+                });
             }
         }
         bail!("Unknown memory")
