@@ -700,6 +700,55 @@ mod tests {
         assert_eq!(t.guidance.lock().unwrap().render(), guide);
         assert!(!builtin_tools().any(|n| n == "read_project_instructions"));
     }
+    #[tokio::test]
+    async fn nested_mixed_case_guidance_is_indexed_and_scoped_on_access() {
+        let (_dir, t) = fixture();
+        let root = &t.app.store.root;
+        let child = root.join("packages/api/src");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(root.join("Agents.MD"), "Root rule").unwrap();
+        fs::write(t.app.store.home.join("agents.md"), "Personal rule").unwrap();
+        fs::write(root.join("packages/AgEnTs.md"), "Package rule").unwrap();
+        fs::write(root.join("packages/api/agents.md"), "Ignored default").unwrap();
+        fs::write(root.join("packages/api/agents.OVERRIDE.Md"), "API rule").unwrap();
+        fs::write(child.join("file.txt"), "Hello").unwrap();
+        t.start_guidance().await;
+        let first = t.guidance.lock().unwrap().render();
+        assert!(
+            first.contains("Personal rule")
+                && first.contains("Root rule")
+                && first.contains("packages")
+        );
+        assert!(!first.contains("API rule"));
+        assert!(
+            dispatch(
+                &t,
+                "write_file",
+                json!({"file_path":"packages/api/src/new","content":"denied"})
+            )
+            .await
+            .is_err()
+        );
+        assert!(!child.join("new").exists());
+        dispatch(
+            &t,
+            "read_file",
+            json!({"file_path":"packages/api/src/file.txt"}),
+        )
+        .await
+        .unwrap();
+        let scoped = t.guidance.lock().unwrap().render();
+        assert!(!scoped.contains("Ignored default"));
+        assert!(scoped.find("Root rule").unwrap() < scoped.find("Package rule").unwrap());
+        assert!(scoped.find("Package rule").unwrap() < scoped.find("API rule").unwrap());
+        dispatch(
+            &t,
+            "write_file",
+            json!({"file_path":"packages/api/src/new","content":"ok"}),
+        )
+        .await
+        .unwrap();
+    }
     #[test]
     fn notification_preserves_markdown_numbers_and_non_latin_text() {
         assert_eq!(
