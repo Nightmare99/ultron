@@ -90,8 +90,7 @@ pub(super) fn read<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Res
     if !path.try_exists()? {
         return Ok(T::default());
     }
-    Ok(serde_json::from_slice(&fs::read(path)?)
-        .with_context(|| format!("Invalid {}", path.display()))?)
+    serde_json::from_slice(&fs::read(path)?).with_context(|| format!("Invalid {}", path.display()))
 }
 fn valid(s: &str) -> Result<()> {
     ensure!(

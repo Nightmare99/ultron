@@ -6,7 +6,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
 
 pub(super) enum Server {
-    Pipe(Child, Lines<BufReader<ChildStdout>>),
+    Pipe(Box<Child>, Lines<BufReader<ChildStdout>>),
     Http(reqwest::Client, String, Option<String>),
 }
 impl Server {
@@ -94,7 +94,7 @@ impl Server {
                 .stderr(Stdio::null())
                 .spawn()?;
             let lines = BufReader::new(child.stdout.take().unwrap()).lines();
-            Self::Pipe(child, lines)
+            Self::Pipe(Box::new(child), lines)
         };
         server.rpc("initialize",json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ultron","version":env!("CARGO_PKG_VERSION")}})).await?;
         server.rpc("notifications/initialized", json!({})).await?;

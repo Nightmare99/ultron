@@ -1,0 +1,539 @@
+use super::*;
+use crate::view;
+use crossterm::{
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, KeyCode as K, KeyEvent, KeyEventKind,
+        KeyModifiers as M,
+    },
+    execute,
+};
+use serde_json::json;
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+use tokio::sync::oneshot;
+const COMMANDS: &[(&str, &str)] = &[
+    ("model", "Choose a model"),
+    ("openai-login", "Connect ChatGPT"),
+    ("copilot-login", "Connect GitHub Copilot"),
+    ("antigravity-login", "Connect Google · unofficial"),
+    ("effort", "Set reasoning effort"),
+    ("restore", "Resume a conversation"),
+    ("import", "Import an external conversation"),
+    ("changes", "Review file edits"),
+    ("undo", "Undo the last file edit"),
+    ("compact", "Summarize conversation context"),
+    ("skill", "Load a skill"),
+    ("workflow", "Run a saved prompt"),
+    ("agents", "Review specialist runs"),
+    ("loop", "Repeat a goal until interrupted"),
+    ("memories", "Search memories"),
+    ("remember", "Save a workspace memory"),
+    ("forget", "Delete a memory by ID"),
+    ("theme", "Change colors"),
+    ("motion", "Toggle animation"),
+    ("history", "List conversations"),
+    ("logs", "Show session activity"),
+    ("mcp", "Configured MCP servers"),
+    ("config", "Show settings"),
+    ("reload", "Restart in this session"),
+    ("help", "Keyboard shortcuts"),
+    ("clear", "Start a new session"),
+    ("exit", "Quit Ultron"),
+];
+type Answer = oneshot::Sender<String>;
+pub struct App {
+    pub b: Backend,
+    pub log: Vec<(String, String)>,
+    pub input: String,
+    pub cursor: usize,
+    pub choices: Vec<(String, String)>,
+    pub selected: usize,
+    pub task: Option<tokio::task::JoinHandle<()>>,
+    pub scroll: usize,
+    pub started: Instant,
+    pub intro: bool,
+    pub motion: bool,
+    pub question: Option<(String, bool, Answer)>,
+    pub expanded: bool,
+    pub png: Option<Vec<u8>>,
+    pub tokens: u64,
+    pub branch: String,
+    pub panel: Option<(String, String)>,
+    pub loop_goal: Option<String>,
+    pub elapsed: Instant,
+    queue: VecDeque<(String, bool, Answer)>,
+    tx: Sender,
+    history: Vec<String>,
+    hist: usize,
+    streaming: bool,
+    quit: bool,
+    reload: bool,
+    draft: String,
+}
+pub async fn start(b: Backend, no_motion: bool) -> Result<()> {
+    let (tx, mut rx) = channel();
+    let branch = Command::new("git")
+        .args(["branch", "--show-current"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().into())
+        .unwrap_or_default();
+    let log = b.store.load_or_new(&b.session)?.transcript;
+    let history: Vec<_> = log
+        .iter()
+        .filter(|(r, _)| r == "You")
+        .map(|(_, t)| t.clone())
+        .collect();
+    let motion = b.settings.motion && !no_motion && std::env::var_os("REDUCE_MOTION").is_none();
+    let mut a = App {
+        b,
+        log,
+        input: String::new(),
+        cursor: 0,
+        choices: vec![],
+        selected: 0,
+        task: None,
+        scroll: 0,
+        started: Instant::now(),
+        intro: motion,
+        motion,
+        question: None,
+        expanded: false,
+        png: None,
+        tokens: 0,
+        branch,
+        panel: None,
+        loop_goal: None,
+        elapsed: Instant::now(),
+        queue: Default::default(),
+        tx,
+        hist: history.len(),
+        history,
+        streaming: false,
+        quit: false,
+        reload: false,
+        draft: String::new(),
+    };
+    let mut terminal = ratatui::init();
+    let result = (|| -> Result<()> {
+        execute!(io::stdout(), EnableBracketedPaste)?;
+        let mut dirty = true;
+        while !a.quit {
+            for _ in 0..512 {
+                if let Ok(e) = rx.try_recv() {
+                    a.event(e);
+                    dirty = true
+                } else {
+                    break;
+                }
+            }
+            if a.started.elapsed() > Duration::from_millis(1450) {
+                a.intro = false
+            }
+            if dirty || a.intro || a.task.is_some() {
+                terminal.draw(|f| view::render(f, &a))?;
+                dirty = false
+            }
+            let wait = if a.intro {
+                30
+            } else if a.task.is_some() {
+                45
+            } else {
+                150
+            };
+            if event::poll(Duration::from_millis(wait))? {
+                dirty = true;
+                match event::read()? {
+                    event::Event::Key(k) if k.kind != KeyEventKind::Release => {
+                        a.intro = false;
+                        if let Err(e) = a.key(k) {
+                            a.note(format!("{e:#}"))
+                        }
+                    }
+                    event::Event::Paste(text) => {
+                        a.intro = false;
+                        a.insert(&text.replace("\r\n", "\n").replace('\r', "\n"))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    })();
+    let _ = execute!(io::stdout(), DisableBracketedPaste);
+    ratatui::restore();
+    result?;
+    if a.reload {
+        let mut c = Command::new(std::env::current_exe()?);
+        if a.b.store.session(&a.b.session).is_ok() {
+            c.args(["--resume", &a.b.session]);
+        }
+        c.status()?;
+    }
+    Ok(())
+}
+impl App {
+    fn note(&mut self, s: String) {
+        self.log.push(("Ultron ·".into(), s));
+        self.streaming = false
+    }
+    fn event(&mut self, e: Event) {
+        match e {
+            Event::Text(delta) => {
+                if !self.streaming {
+                    self.log.push(("Ultron".into(), String::new()));
+                    self.streaming = true
+                }
+                self.log.last_mut().unwrap().1 += &delta;
+            }
+            Event::Result(n, out) => {
+                self.streaming = false;
+                self.log.push((format!("↳ {n}"), out))
+            }
+            Event::Tool(n, args) => {
+                self.streaming = false;
+                self.log.push((format!("› {n}"), args))
+            }
+            Event::Usage(i, o) => self.tokens += i + o,
+            Event::Notice(t) => self.note(t),
+            Event::Question {
+                prompt,
+                approval,
+                reply,
+            } => {
+                self.panel = None;
+                self.scroll = 0;
+                self.choices.clear();
+                if self.question.is_some() {
+                    self.queue.push_back((prompt, approval, reply))
+                } else {
+                    self.draft = std::mem::take(&mut self.input);
+                    self.cursor = 0;
+                    self.question = Some((prompt, approval, reply))
+                }
+            }
+            Event::Done(result) => {
+                self.task = None;
+                self.streaming = false;
+                match result {
+                    Ok(t) => {
+                        if t.starts_with("Connected ") {
+                            self.note(t)
+                        }
+                        if let Some(goal) = self.loop_goal.clone() {
+                            self.launch(goal)
+                        }
+                    }
+                    Err(e) => {
+                        self.loop_goal = None;
+                        self.note(format!("{e:#}"))
+                    }
+                }
+            }
+        }
+    }
+    fn answer(&mut self, s: String) {
+        if let Some((_, _, reply)) = self.question.take() {
+            let _ = reply.send(s);
+        }
+        self.question = self.queue.pop_front();
+        self.input = if self.question.is_none() {
+            std::mem::take(&mut self.draft)
+        } else {
+            String::new()
+        };
+        self.cursor = self.input.len();
+    }
+    fn launch(&mut self, text: String) {
+        self.scroll = 0;
+        self.elapsed = Instant::now();
+        self.streaming = false;
+        self.log.push(("You".into(), text.clone()));
+        self.task = Some(tokio::spawn(super::run(
+            self.b.clone(),
+            text,
+            self.png.take(),
+            self.tx.clone(),
+        )));
+    }
+    fn set(&mut self, s: String) {
+        self.input = s;
+        self.cursor = self.input.len();
+        self.choices.clear();
+        self.selected = 0;
+    }
+    fn insert(&mut self, s: &str) {
+        self.input.insert_str(self.cursor, s);
+        self.cursor += s.len();
+        self.complete()
+    }
+    fn complete(&mut self) {
+        self.selected = 0;
+        self.choices.clear();
+        if self.question.is_some() || !self.input.starts_with('/') || self.input.contains('\n') {
+            return;
+        }
+        let (cmd, q) = self.input.split_once(' ').unwrap_or((&self.input, ""));
+        if !self.input.contains(' ') {
+            self.choices = COMMANDS
+                .iter()
+                .filter(|(n, _)| n.starts_with(&cmd[1..]))
+                .map(|(n, d)| (format!("/{n}"), d.to_string()))
+                .collect();
+        } else {
+            let opts: Vec<(String, String)> = match cmd {
+                "/model" => self
+                    .b
+                    .models()
+                    .into_iter()
+                    .map(|m| (m, String::new()))
+                    .collect(),
+                "/workflow" | "/skill" => self
+                    .b
+                    .store
+                    .catalog(if cmd == "/skill" {
+                        "skills"
+                    } else {
+                        "workflows"
+                    })
+                    .into_iter()
+                    .map(|(k, v)| (k, v.meta["description"].as_str().unwrap_or("").into()))
+                    .collect(),
+                "/resume" | "/restore" => self.b.store.sessions().unwrap_or_default(),
+                "/theme" | "/effort" | "/import" => {
+                    let words = match cmd {
+                        "/theme" => "ember glacier moss",
+                        "/effort" => "low medium high xhigh default",
+                        _ => "codex claude copilot opencode",
+                    };
+                    words
+                        .split_whitespace()
+                        .map(|w| (w.into(), String::new()))
+                        .collect()
+                }
+                _ => vec![],
+            };
+            self.choices = opts
+                .into_iter()
+                .filter(|(k, v)| {
+                    format!("{k} {v}")
+                        .to_lowercase()
+                        .contains(&q.to_lowercase())
+                })
+                .map(|(k, v)| (format!("{cmd} {k}"), v))
+                .collect();
+        }
+    }
+    fn menu(&mut self, cmd: &str) {
+        self.set(format!("{cmd} "));
+        self.complete();
+        if self.choices.is_empty() {
+            self.set(String::new());
+            self.note(format!("No entries for {cmd}"))
+        }
+    }
+    fn panel(&mut self, title: &str, body: String) {
+        self.scroll = 0;
+        self.panel = Some((
+            title.into(),
+            if body.is_empty() {
+                "Nothing here yet.".into()
+            } else {
+                body
+            },
+        ))
+    }
+    fn command(&mut self, text: String) -> Result<()> {
+        let (cmd, arg) = text.split_once(' ').unwrap_or((&text, ""));
+        let arg = arg.trim();
+        let s = self.b.store.clone();
+        match cmd {
+ "/exit"|"/quit"=>self.quit=true,
+ "/reload"=>{self.quit=true;self.reload=true}
+ "/clear"=>{self.b.reset(None)?;self.log.clear();self.tokens=0;self.png=None}
+ "/help"=>{ let commands=COMMANDS.iter().map(|(k,v)|format!("/{k:<19} {v}")).collect::<Vec<_>>().join("\n");
+ self.panel("Keyboard",format!("{}\n\n{commands}",include_str!("keys.txt"))) }
+
+ "/model"|"/restore"|"/resume"|"/theme"|"/effort"|"/workflow"|"/skill"|"/import" if arg.is_empty()=>self.menu(cmd),
+ "/model"=>{self.b.model=arg.into();self.b.settings.model=arg.into();s.configure(&self.b.settings)?;self.note(format!("Using {arg}"))}
+ "/theme"=>{self.b.settings.theme=arg.into();s.configure(&self.b.settings)?;}
+ "/motion"=>{self.motion = !self.motion;self.b.settings.motion=self.motion;s.configure(&self.b.settings)?;self.note(format!("Motion {}",if self.motion{"on"}else{"off"}))}
+ "/effort"=>{if arg=="default"{self.b.settings.effort.remove(&self.b.model);}else{self.b.settings.effort.insert(self.b.model.clone(),arg.into());}s.configure(&self.b.settings)?;self.note(format!("Reasoning effort · {arg}"))}
+ "/history"=>self.panel("Conversations",s.sessions()?.into_iter().map(|(k,t)|format!("{k}  {t}")).collect::<Vec<_>>().join("\n")),
+ "/restore"|"/resume"=>{self.b.reset(Some(arg.into()))?;self.log=s.session(arg)?.transcript;self.tokens=0;}
+ "/import"=>{
+ if let Some((source,key))=arg.split_once(' '){let imported=s.import(source,key)?;self.b.reset(Some(imported.id))?;self.log=imported.transcript;}
+ else{self.choices=s.imports(arg)?.into_iter().map(|(k,t)|(format!("/import {arg} {k}"),t)).collect();if self.choices.is_empty(){self.note("No sessions for this workspace".into())}}
+ }
+ "/memories"=>self.panel("Memories",s.memories(arg)?),
+ "/remember" if !arg.is_empty()=>self.note(format!("Saved · {}",s.memory("remember",json!({"text":arg}))?)),
+ "/forget"=>self.note(s.memory("forget",json!({"id":arg}))?),
+ "/changes"=>self.panel("Changes   /undo · /undo turn",s.changes(&self.b.session)?.iter().rev().map(|c|c.diff()).collect()),
+ "/undo"=>self.note(s.undo(&self.b.session,arg=="turn")?),
+ "/agents"=>self.panel("Subagents",self.b.agents()),
+ "/mcp"=>self.panel("MCP servers",self.b.settings.mcp.keys().cloned().collect::<Vec<_>>().join("\n")),
+ "/config"=>self.panel("Settings",format!("{}\nSession {}\nModel {}\nTheme {}\nMax turns {}\nShell approval {}\nRun ultron config to edit.",s.home.display(),self.b.session,self.b.model,self.b.settings.theme,self.b.settings.max_turns,!self.b.yolo)),
+ "/logs"=>self.panel("Activity",self.log.iter().map(|(k,t)|format!("{k}\n{t}\n")).collect::<Vec<_>>().join("\n")),
+ "/workflow"|"/skill"=>{let e=s.catalog(if cmd=="/skill"{"skills"}else{"workflows"}).remove(arg).context("No such entry")?;
+ if cmd=="/skill"{self.set(format!("Use the following skill from {}\n{}\n\nTask: ",e.path.display(),e.text))}
+ else{self.launch(format!("Execute this workflow in order:\n{}",e.text))}}
+ "/loop" if arg=="off"=>self.loop_goal=None,
+ "/loop" if !arg.is_empty()=>{self.loop_goal=Some(arg.into());self.launch(arg.into())}
+ "/compact"=>self.launch(text),
+ _ if super::login(cmd).is_some()||!cmd.starts_with('/')=>self.launch(text),
+ _=>bail!("Unknown or incomplete command. Try /help")
+ }
+        Ok(())
+    }
+    fn paste(&mut self) -> Result<()> {
+        let mut clip = arboard::Clipboard::new()?;
+        if let Ok(img) = clip.get_image() {
+            use image::ImageEncoder;
+            let mut bytes = vec![];
+            image::codecs::png::PngEncoder::new(&mut bytes).write_image(
+                &img.bytes,
+                img.width as u32,
+                img.height as u32,
+                image::ExtendedColorType::Rgba8,
+            )?;
+            self.png = Some(bytes);
+        } else {
+            self.insert(&clip.get_text()?)
+        }
+        Ok(())
+    }
+    fn key(&mut self, k: KeyEvent) -> Result<()> {
+        let ctrl = k.modifiers.intersects(M::CONTROL | M::SUPER);
+        let alt = k.modifiers.contains(M::ALT);
+        if ctrl && k.code == K::Char('d') {
+            self.quit = true;
+            return Ok(());
+        }
+        if k.code == K::PageUp {
+            self.scroll = self.scroll.saturating_add(8);
+            return Ok(());
+        }
+        if k.code == K::PageDown {
+            self.scroll = self.scroll.saturating_sub(8);
+            return Ok(());
+        }
+        if self.panel.is_some() {
+            match k.code {
+                K::Down => self.scroll += 1,
+                K::Up => self.scroll = self.scroll.saturating_sub(1),
+                _ => {
+                    self.panel = None;
+                    self.scroll = 0
+                }
+            }
+            return Ok(());
+        }
+        if ctrl && k.code == K::Char('c')
+            || k.code == K::Esc
+                && self.question.is_none()
+                && self.choices.is_empty()
+                && !self.expanded
+        {
+            if let Some(task) = self.task.take() {
+                task.abort();
+                self.loop_goal = None;
+                self.question = None;
+                self.queue.clear();
+                self.note("Interrupted".into())
+            } else {
+                self.set(String::new());
+                self.png = None;
+            }
+            return Ok(());
+        }
+        match k.code {
+            K::Esc => {
+                if self.question.is_some() {
+                    self.answer(String::new())
+                } else {
+                    self.choices.clear();
+                    self.expanded = false
+                }
+            }
+            K::Char('v') if ctrl => self.paste()?,
+            K::Char('u') if ctrl => self.set(String::new()),
+            K::Char('a') if ctrl => self.cursor = 0,
+            K::Char('e') if ctrl => self.cursor = self.input.len(),
+            K::Char(c) if !ctrl => self.insert(&c.to_string()),
+            K::Left if self.cursor > 0 => {
+                self.cursor = self.input.floor_char_boundary(self.cursor - 1)
+            }
+            K::Right if self.cursor < self.input.len() => {
+                self.cursor = self.input.ceil_char_boundary(self.cursor + 1)
+            }
+            K::Home => self.cursor = 0,
+            K::End => self.cursor = self.input.len(),
+            K::Backspace if self.cursor > 0 => {
+                let prev = self.input.floor_char_boundary(self.cursor - 1);
+                self.input.drain(prev..self.cursor);
+                self.cursor = prev;
+                self.complete()
+            }
+            K::Delete if self.cursor < self.input.len() => {
+                self.input.remove(self.cursor);
+                self.complete()
+            }
+            K::Up | K::Down if !self.choices.is_empty() => {
+                let count = self.choices.len();
+                self.selected =
+                    (self.selected + if k.code == K::Up { count - 1 } else { 1 }) % count
+            }
+            K::Up | K::Down if self.question.is_none() => {
+                self.hist = if k.code == K::Up {
+                    self.hist.saturating_sub(1)
+                } else {
+                    (self.hist + 1).min(self.history.len())
+                };
+                self.set(self.history.get(self.hist).cloned().unwrap_or_default())
+            }
+            K::Tab if !self.choices.is_empty() => {
+                let choice = self.choices[self.selected].0.clone();
+                self.set(format!("{choice} "));
+                self.complete()
+            }
+            K::Tab => self.complete(),
+            K::Enter if alt || k.modifiers.contains(M::SHIFT) || self.expanded && !ctrl => {
+                self.insert("\n")
+            }
+            K::Enter => {
+                if self.question.is_some() {
+                    self.answer(self.input.clone());
+                    return Ok(());
+                }
+                if self.task.is_some() {
+                    return Ok(());
+                }
+                let mut text = self.input.trim().to_string();
+                if let Some((choice, _)) = self.choices.get(self.selected)
+                    && !self.choices.iter().any(|(c, _)| c == &text)
+                    && (!text.contains(' ')
+                        || self.input.ends_with(' ')
+                        || !self.input.starts_with("/model "))
+                {
+                    text = choice.clone()
+                }
+                if text.is_empty() {
+                    return Ok(());
+                }
+                self.set(String::new());
+                self.expanded = false;
+                self.history.push(text.clone());
+                self.hist = self.history.len();
+                self.command(text)?
+            }
+            K::F(5) => self.expanded = !self.expanded,
+            K::F(i @ 1..=6) => self.command(
+                ["", "/help", "/agents", "/logs", "/changes", "", "/memories"][i as usize].into(),
+            )?,
+            _ => {}
+        }
+        Ok(())
+    }
+}

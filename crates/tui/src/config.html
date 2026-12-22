@@ -1,0 +1,20 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>Ultron settings</title>
+<style>
+*{box-sizing:border-box}body{color:#e3e5ee;background:#101117;margin:8vh auto;max-width:720px;padding:0 22px;font:16px/1.6 system-ui}h1{letter-spacing:-.04em}h1 span{color:#ff665b}textarea,input,button{font:15px/1.65 monospace;padding:12px;border:1px solid #41444c;border-radius:8px;width:100%;background:#191b23;color:inherit;margin:6px 0 18px}button{width:auto;padding:9px 26px;background:#ff796e;font-weight:bold;color:#191317;cursor:pointer}output{margin-left:16px}code{color:#ff998e}p{color:#bdc1cd}
+</style>
+<h1><span>Ultron</span> settings</h1>
+<p>Connect accounts from the terminal with <code>/openai-login</code>, <code>/copilot-login</code> or <code>/antigravity-login</code>. Keep API keys in your environment.</p>
+<form><label>Default model<input required id="model" placeholder="provider:model"></label>
+<label>Runtime, themes and tools<textarea id="settings" spellcheck="false" rows="17"></textarea></label>
+<button>Save settings</button><output></output></form>
+<script type=module>
+const cfg=await (await fetch('settings')).json(),model=document.querySelector('input'),text=document.querySelector('textarea'),out=document.querySelector('output')
+model.value=cfg.model
+delete cfg.model
+text.value=JSON.stringify(cfg,null,2)
+document.querySelector('form').onsubmit=async e=>{
+ e.preventDefault()
+ try{const res=await fetch('settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...JSON.parse(text.value),model:model.value})})
+ out.textContent=await res.text()}catch(err){out.textContent=err.message}
+}
+</script></html>

@@ -187,7 +187,7 @@ impl Backend {
             .lock()
             .unwrap()
             .iter()
-            .map(|(id, r)| format!("{id}  {}\n{}", r.title, &*r.state.borrow()))
+            .map(|(id, r)| format!("{id}  {}\n{}", r.title, *r.state.borrow()))
             .collect::<Vec<_>>()
             .join("\n")
     }
