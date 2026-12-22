@@ -82,6 +82,8 @@ pub struct App {
     pub b: Backend,
     pub cache: view::ChatCache,
     pub editor: Option<Editor>,
+    pub updates: std::collections::BTreeMap<usize, ultron_core::FileUpdate>,
+    pub review_update: Option<ultron_core::FileUpdate>,
     pub logo: Option<image::GrayImage>,
     pub log: Vec<(String, String)>,
     pub input: String,
@@ -142,6 +144,8 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         logo: view::load_logo(&b.settings.logo).ok(),
         cache: Default::default(),
         editor: None,
+        updates: Default::default(),
+        review_update: None,
         b,
         log,
         input: String::new(),
@@ -410,6 +414,25 @@ impl App {
                     self.streaming = true
                 }
                 self.log.last_mut().unwrap().1 += &delta;
+            }
+            Event::FileChange(update) => {
+                self.streaming = false;
+                if self
+                    .log
+                    .last()
+                    .is_some_and(|(n, _)| n.strip_prefix("› ") == Some(update.tool.as_str()))
+                {
+                    self.log.pop();
+                }
+                let snippet = update
+                    .lines
+                    .iter()
+                    .map(|l| format!("{} {}", l.sign, l.text))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.updates.insert(self.log.len(), update);
+                self.log
+                    .push((self.updates[&self.log.len()].summary(), snippet));
             }
             Event::Result(n, out) => {
                 self.streaming = false;
@@ -735,19 +758,16 @@ impl App {
                 summary.push_str("Esc cancels\n\n");
             }
         }
+        self.review_update = Some(c.review());
         self.panel = Some((
             format!("Changes   {} / {}    {hint}", r.index + 1, r.changes.len()),
-            format!(
-                "{summary}{}   ·   turn {}\n\n{}",
-                c.path.display(),
-                c.turn,
-                c.diff()
-            ),
+            format!("{summary}Turn {}", c.turn),
         ));
         self.scroll = 0;
     }
     fn panel(&mut self, title: &str, body: String) {
         self.review = None;
+        self.review_update = None;
         self.scroll = 0;
         self.panel = Some((
             title.into(),
@@ -786,7 +806,7 @@ impl App {
                 self.title.clear();
                 self.scroll=0;
                 self.b.reset(None)?;
-                self.log.clear();
+                self.updates.clear(); self.log.clear();
                 self.tokens = 0;
                 self.png = None
             }
@@ -834,7 +854,7 @@ impl App {
                 self.b.reset(Some(arg.into()))?;
                 let session=s.session(&self.b.session)?;
                 self.title=session.name;
-                self.log=session.transcript;
+                self.updates.clear();self.log=session.transcript;
                 self.scroll=0;
                 self.tokens = 0;
             }
@@ -843,7 +863,7 @@ impl App {
                     let imported = s.import(source, key)?;
                     self.b.reset(Some(imported.id))?;
                     self.title=s.session(&self.b.session)?.name;
-                    self.log = imported.transcript;
+                    self.updates.clear();self.log = imported.transcript;
                 } else {
                     self.choices = s.imports(arg)?.into_iter().map(|(k, t)| (format!("/import {arg} {k}"), t)).collect();
                     if self.choices.is_empty() {
@@ -1039,6 +1059,7 @@ impl App {
                 K::Up => self.scroll = self.scroll.saturating_sub(1),
                 _ => {
                     self.review = None;
+                    self.review_update = None;
                     self.panel = None;
                     self.scroll = 0
                 }
@@ -1432,9 +1453,9 @@ mod tests {
         assert_eq!(row("list_directory"), first + 2);
         assert_eq!(row("Use cargo test"), first + 4);
         assert_eq!(row("Saved to workspace memory"), first + 5);
-        assert_eq!(row("Checking results"), first + 7);
-        assert_eq!(row("Verification complete."), first + 10);
-        for n in [1, 3, 6, 8] {
+        assert_eq!(row("Checking results"), first + 8);
+        assert_eq!(row("Verification complete."), first + 12);
+        for n in [1, 3, 6, 7, 9, 10] {
             assert!(rows[first + n].is_empty());
         }
         assert!(!rows.iter().any(|r| r.contains("hidden")));

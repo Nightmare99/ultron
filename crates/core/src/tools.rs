@@ -65,6 +65,12 @@ impl ToolDyn for Tool {
                 _=t.cancel.cancelled()=>return Ok("Cancelled".into()),
                 result=operation=>result,
             };
+            let reported = result.is_ok()
+                && self.remote.is_none()
+                && matches!(
+                    self.def.name.as_str(),
+                    "write_file" | "edit_file" | "append_file"
+                );
             let out = match result {
                 Ok(v) => clip(&v, 48000),
                 Err(e) => format!("Error: {e:#}"),
@@ -76,7 +82,7 @@ impl ToolDyn for Tool {
             if let Some(p) = &t.progress {
                 p.lock().unwrap().record(&self.def.name, &summary, &out);
             }
-            if visible {
+            if visible && !reported {
                 // Keep the raw memory ID in the model's tool result for later revisions.
                 let display = if remember && !out.starts_with("Error:") {
                     format!("Saved to {scope} memory · {out}")
@@ -90,7 +96,7 @@ impl ToolDyn for Tool {
     }
 }
 // A trailing ? marks optional parameters. Keep schemas next to tool descriptions.
-const SPECS: &[(&str, &str, &str)] = &[
+pub(super) const SPECS: &[(&str, &str, &str)] = &[
     (
         "read_project_instructions",
         "Read applicable AGENTS.md files",
@@ -441,14 +447,15 @@ async fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
                 before,
                 after: after.clone(),
             };
-            out = c.diff();
-            if a["preview"] == true {
-                return Ok(out);
+            let (raw, update) = c.report(n, a["preview"] == true);
+            out = raw;
+            if !update.preview {
+                fs::create_dir_all(path.parent().context("Missing parent")?)?;
+                fs::write(&path, &after)?;
+                reads.insert(path, after);
+                s.record(&t.app.session, c)?;
             }
-            fs::create_dir_all(path.parent().context("Missing parent")?)?;
-            fs::write(&path, &after)?;
-            reads.insert(path, after);
-            s.record(&t.app.session, c)?;
+            t.emit(Event::FileChange(update));
         }
     }
     Ok(out)
@@ -674,6 +681,9 @@ mod tests {
             );
             reply.send(answer.into()).unwrap();
         });
+        if result.is_ok() && matches!(tool, "write_file" | "edit_file" | "append_file") {
+            assert!(matches!(rx.try_recv(), Ok(Event::FileChange(_))));
+        }
         assert!(rx.try_recv().is_err());
         result
     }

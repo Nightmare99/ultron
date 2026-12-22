@@ -28,11 +28,16 @@ mod logging;
 mod outline;
 mod paths;
 pub use logging::Logging;
+mod changes;
 mod mcp;
 mod providers;
 mod sessions;
 mod storage;
 mod tools;
+pub use changes::{DiffLine, FileUpdate};
+pub fn builtin_tools() -> impl Iterator<Item = &'static str> {
+    tools::SPECS.iter().map(|s| s.0)
+}
 pub use storage::*;
 
 pub struct Choices {
@@ -45,6 +50,7 @@ pub enum Event {
     Text(String),
     FollowUp(String),
     Notice(String),
+    FileChange(FileUpdate),
     Tool(String, String),
     Result(String, String),
     Question {
@@ -100,7 +106,12 @@ impl Turn {
         (!seen.is_empty()).then(|| seen.join("\n\n"))
     }
     fn emit(&self, e: Event) {
-        if self.progress.is_some() && matches!(e, Event::Tool(..) | Event::Result(..)) {
+        if self.progress.is_some()
+            && matches!(
+                e,
+                Event::Tool(..) | Event::Result(..) | Event::FileChange(_)
+            )
+        {
             return;
         }
         match &e {
@@ -109,6 +120,7 @@ impl Turn {
                 .lock()
                 .unwrap()
                 .push(format!("Started {name} {}", clip(args, 120))),
+            Event::FileChange(change) => self.evidence.lock().unwrap().push(change.summary()),
             Event::Result(name, result) => self.evidence.lock().unwrap().push(format!(
                 "Returned {name} {}",
                 clip(result.lines().next().unwrap_or(""), 120)

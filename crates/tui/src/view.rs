@@ -340,10 +340,6 @@ fn format_entry(
                 width as usize,
                 &mut lines,
             );
-        } else if matches!(tool, "edit_file" | "write_file" | "append_file") {
-            for s in text.lines().take(14) {
-                lines.push(Line::from(fit(s, width)).fg(diff_color(s, p)))
-            }
         } else if matches!(tool, "todo_write" | "todo_update" | "todo_read")
             && let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(text)
         {
@@ -392,7 +388,7 @@ fn format_entry(
     }
     if notice || matches!(name, "Ultron" | "Ultron ·") {
         let width = if notice {
-            width.saturating_sub(2).max(1)
+            width.saturating_sub(4).max(1)
         } else {
             width
         };
@@ -414,13 +410,121 @@ fn format_entry(
         }
     }
     if notice {
+        lines.insert(0, Line::default());
+        lines.push(Line::default());
         for line in &mut lines {
             line.style.bg = Some(p.notification);
-            line.spans.insert(0, Span::raw(" "));
+            line.spans.insert(0, Span::raw("  "));
         }
     }
     lines.push(Line::default());
     lines
+}
+
+fn file_lines(
+    change: &ultron_core::FileUpdate,
+    width: u16,
+    accent: Color,
+    p: &Palette,
+    full: bool,
+) -> Vec<Line<'static>> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut rows = vec![];
+    let mut header = Line::from(vec![
+        Span::styled(format!("  {}  ", change.action), accent).bold(),
+    ]);
+    let plus = format!(" +{}", change.added);
+    let minus = format!("  -{}  ", change.removed);
+    let used = header.width() + plus.width() + minus.width();
+    let path = change.path.replace(['\n', '\r', '\t'], " ");
+    if full || used + 6 > width as usize {
+        header.push_span(Span::styled(plus, p.good));
+        header.push_span(Span::styled(minus, p.red));
+        rows.push(header.bg(p.panel));
+        wrap(
+            Line::from(format!("  {path}")).fg(p.fg).bold(),
+            width as usize,
+            &mut rows,
+        );
+    } else {
+        let size = width as usize - used;
+        let mut short = path.as_str();
+        if short.width() > size {
+            let mut used = 1;
+            for (i, g) in path.grapheme_indices(true).rev() {
+                if used + g.width() > size {
+                    break;
+                }
+                used += g.width();
+                short = &path[i..];
+            }
+            header.push_span(Span::styled("…", p.sub));
+        }
+        header.push_span(Span::styled(short.to_owned(), p.fg).bold());
+        header
+            .push_span(" ".repeat((size + header.spans[0].width()).saturating_sub(header.width())));
+        header.push_span(Span::styled(plus, p.good));
+        header.push_span(Span::styled(minus, p.red));
+        rows.push(header);
+    }
+    for row in &mut rows {
+        row.style.bg = Some(p.panel);
+    }
+    let digits = change
+        .lines
+        .iter()
+        .map(|l| l.number)
+        .max()
+        .unwrap_or_default()
+        .to_string()
+        .len()
+        .max(2);
+    let room = (width as usize).saturating_sub(digits + 6).max(2);
+    for line in &change.lines {
+        if line.new_hunk {
+            rows.push(Line::from("  ⋯").fg(p.sub));
+        }
+        let (ink, tint) = match line.sign {
+            '+' => (p.good, Color::Rgb(7, 28, 23)),
+            '-' => (p.red, Color::Rgb(35, 16, 20)),
+            _ => (p.sub, BG),
+        };
+        let text = line.text.replace('\t', "    ");
+        let mut pieces = Vec::new();
+        if full {
+            wrap(Line::from(text), room, &mut pieces);
+        } else if text.width() > room {
+            pieces.push(Line::from(format!("{}…", fit(&text, room as u16 - 1))));
+        } else {
+            pieces.push(Line::from(text));
+        }
+        for (i, mut piece) in pieces.into_iter().enumerate() {
+            let mut row = if i == 0 {
+                Line::from(vec![
+                    Span::styled(format!("  {:>digits$} ", line.number), p.sub),
+                    Span::styled(format!(" {} ", line.sign), ink).bold(),
+                ])
+            } else {
+                Line::from(" ".repeat(digits + 6))
+            };
+            row.spans.append(&mut piece.spans);
+            rows.push(row.fg(if line.sign == ' ' { p.sub } else { p.fg }).bg(tint));
+        }
+    }
+    if change.omitted > 0 {
+        let hint = if change.preview {
+            ""
+        } else {
+            "   F4 full diff"
+        };
+        wrap(
+            Line::from(format!("  … {} more lines{hint}", change.omitted)).fg(p.sub),
+            width as usize,
+            &mut rows,
+        );
+    }
+    rows.push(Line::default());
+    rows
 }
 
 #[derive(Default)]
@@ -442,11 +546,16 @@ fn chat(f: &mut Frame, a: &mut App, r: Rect, accent: Color, p: &Palette) {
                 .and_then(|(label, _)| label.strip_prefix("↳ "))
                 != Some(tool)
         });
+        let file = a.updates.get(&i);
         let key =
             std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default()
-                .hash_one((name, text, r.width, accent, p, standalone));
+                .hash_one((name, text, r.width, accent, p, standalone, file));
         if cache.entries.get(i).is_none_or(|(old, _)| *old != key) {
-            let mut lines = format_entry(name, text, r.width, accent, p);
+            let mut lines = if let Some(c) = file {
+                file_lines(c, r.width, accent, p, false)
+            } else {
+                format_entry(name, text, r.width, accent, p)
+            };
             if standalone {
                 lines.push(Line::default());
             }
@@ -787,11 +896,20 @@ pub fn render(f: &mut Frame, a: &mut App) {
         f.render_widget(Clear, area);
         f.render_widget(Block::default().bg(p.panel), area);
         draw(f, x + 2, 2, width - 4, title, accent);
-        let lines = rows(text, (width - 4) as usize);
+        let mut lines: Vec<_> = rows(text, (width - 4) as usize)
+            .into_iter()
+            .map(|s| {
+                let fg = diff_color(&s, &p);
+                Line::from(s).fg(fg)
+            })
+            .collect();
+        if let Some(c) = &a.review_update {
+            lines.extend(file_lines(c, width - 4, accent, &p, true));
+        }
         let start = a.scroll.min(lines.len().saturating_sub((h - 6) as usize));
         a.scroll = start;
         for (i, s) in lines.iter().skip(start).take((h - 6) as usize).enumerate() {
-            draw(f, x + 2, 4 + i as u16, width - 4, s, diff_color(s, &p))
+            f.render_widget(s, Rect::new(x + 2, 4 + i as u16, width - 4, 1));
         }
         draw(f, x + 2, h - 2, width - 4, "↑ ↓ scroll   Esc close", p.fg);
     } else {
@@ -826,14 +944,46 @@ mod tests {
         for (row, line) in lines.iter().enumerate() {
             line.render(Rect::new(0, row as u16, 16, 1), &mut buf);
         }
-        assert_eq!(buf[(1, 0)].symbol(), "T");
-        assert!(buf[(1, 0)].modifier.contains(Modifier::BOLD));
+        for y in [0, area.height - 2] {
+            assert!((0..area.width).all(|x| buf[(x, y)].symbol() == " "));
+        }
+        for y in 0..area.height - 1 {
+            assert!([0, 1, 14, 15].iter().all(|&x| buf[(x, y)].symbol() == " "));
+        }
+        assert_eq!(buf[(2, 1)].symbol(), "T");
+        assert!(buf[(2, 1)].modifier.contains(Modifier::BOLD));
         for y in 0..area.height - 1 {
             for x in 0..area.width {
                 assert_eq!(buf[(x, y)].bg, Color::Rgb(26, 33, 40));
             }
         }
         assert_eq!(buf[(0, area.height - 1)].bg, BG);
+    }
+    #[test]
+    fn notification_parses_code_links_and_emphasis() {
+        let lines = format_entry(
+            "Notification",
+            "*Done* in \x60src\x60 · [docs](https://example.org)",
+            60,
+            CYAN,
+            &Palette::new(&Default::default()),
+        );
+        let spans = &lines[1].spans;
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.content.contains("Done")
+                    && s.style.add_modifier.contains(Modifier::ITALIC))
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.content == "src" && s.style.fg == Some(CYAN))
+        );
+        assert!(
+            spans.iter().any(|s| s.content.contains("docs")
+                && s.style.add_modifier.contains(Modifier::UNDERLINED))
+        );
     }
     #[test]
     fn markdown_formats_inline_and_fenced_text_without_markup() {

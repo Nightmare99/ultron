@@ -199,6 +199,7 @@ async fn main() -> Result<()> {
                     let _ = send.send(answer);
                 }
             }
+            Event::FileChange(change) => eprintln!("    {}", change.summary()),
             Event::Tool(name, args) => eprintln!("  › {name} {args}"),
             Event::Result(name, out) if name == "remember" => eprintln!("    {out}"),
             Event::Question {
