@@ -141,9 +141,6 @@ impl Store {
             "openai:gpt-4.1",
             "anthropic:claude-sonnet-4-6",
             "ollama:qwen3-coder",
-            "chatgpt:gpt-5-codex",
-            "copilot:gpt-4.1",
-            "antigravity:claude-sonnet-4-6",
         ]
         .map(String::from)
         .to_vec();

@@ -211,6 +211,9 @@ impl Backend {
             .collect::<Vec<_>>()
             .join("\n")
     }
+    pub async fn refresh_models(&self, provider: &str) -> Result<Vec<String>> {
+        auth::refresh(&self.store, provider).await
+    }
     pub async fn login(&self, provider: &str, tx: Sender) -> Result<String> {
         auth::login(&self.store, provider, tx).await
     }

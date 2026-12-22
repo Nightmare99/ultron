@@ -15,6 +15,7 @@ use std::{
 use tokio::sync::oneshot;
 const COMMANDS: &[(&str, &str)] = &[
     ("model", "Choose a model"),
+    ("refresh", "Refresh account models"),
     ("openai-login", "Connect ChatGPT"),
     ("copilot-login", "Connect GitHub Copilot"),
     ("antigravity-login", "Connect Google · unofficial"),
@@ -222,7 +223,7 @@ impl App {
                 self.streaming = false;
                 match result {
                     Ok(t) => {
-                        if t.starts_with("Connected ") {
+                        if t.starts_with("Connected ") || t.starts_with("Refreshed ") {
                             self.note(t)
                         }
                         if let Some(goal) = self.loop_goal.clone() {
@@ -433,6 +434,7 @@ impl App {
                 self.loop_goal = Some(arg.into());
                 self.launch(arg.into())
             }
+            "/refresh"=>self.launch(format!("/refresh {}",if arg.is_empty(){"chatgpt"}else{arg})),
             "/compact" => self.launch(text),
             _ if super::login(cmd).is_some() || !cmd.starts_with('/') => self.launch(text),
             _ => bail!("Unknown or incomplete command. Try /help"),

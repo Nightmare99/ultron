@@ -6,18 +6,18 @@
 <title>Ultron settings</title>
 <style>
 *{box-sizing:border-box}
-body{color:#e3e5ee;background:#0e0f13;margin:6vh auto;max-width:760px;padding:0 22px;font:16px/1.55 system-ui}
+body{color:#e3e5ee;background:#000;margin:6vh auto;max-width:760px;padding:0 22px;font:16px/1.55 system-ui}
 h1{letter-spacing:-.04em;margin-bottom:2rem}
-h1 span,output{color:#ff8278}
+h1 span,output{color:#59e4ee}
 h2{font-size:18px;margin-top:2rem}
 textarea,input,button{font:14px/1.6 monospace;padding:11px 14px;border:1px solid #41444c;border-radius:8px;width:100%;background:#191b23;color:inherit;margin:6px 0 14px}
-button{width:auto;padding:8px 18px;background:#ff796e;font-weight:bold;color:#191317;cursor:pointer}
+button{width:auto;padding:8px 18px;background:#59e4ee;font-weight:bold;color:#191317;cursor:pointer}
 button:disabled{opacity:.5;cursor:default}
-button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid #ff998e}
+button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid #5de5f0}
 output{display:block;overflow-wrap:anywhere;white-space:pre-wrap}
 p,small{color:#adb2c3}
-section{display:flex;align-items:center;justify-content:space-between;border-top:1px solid #30323b;gap:1rem;padding:12px 0}
-section button{background:transparent;color:#ffe5e3;margin:0}
+section{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;border-top:1px solid #30323b;gap:1rem;padding:12px 0}
+section button{background:transparent;color:#d5fcff;margin:0}
 section button:hover{background:#27252d}
 small{display:block}
 summary{cursor:pointer;margin:8px 0}
@@ -54,18 +54,27 @@ async function refresh(){
   title.textContent=labels[provider]
   status.textContent=(connected?'Connected':'Disconnected')+(provider==='antigravity'?' · Unofficial integration':'')
   title.append(status)
-  btn.textContent=connected?'Disconnect':'Connect'
-  btn.disabled=data.busy
-  btn.onclick=async()=>{
-   if(connected&&!confirm('Disconnect '+labels[provider]+' from Ultron?'))return
-   const accepted=!connected&&provider==='antigravity'
-   if(accepted&&!confirm('Clanker reports account bans with this unofficial integration. Continue?'))return
-   btn.disabled=true
-   const res=await fetch('accounts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({provider,disconnect:connected,accepted})})
-   el('notice').textContent=await res.text()
-   await refresh()
+  row.append(title)
+  function button(label,action){
+   const control=document.createElement('button')
+   control.textContent=label
+   control.onclick=async()=>{
+    if(action==='disconnect'&&!confirm('Disconnect '+labels[provider]+' from Ultron?'))return
+    const accepted=action==='connect'&&provider==='antigravity'
+    if(accepted&&!confirm('Clanker reports account bans with this unofficial integration. Continue?'))return
+    control.disabled=true
+    const res=await fetch('accounts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({provider,[action]:true,accepted})})
+    el('notice').textContent=await res.text()
+    await refresh()
+   }
+   row.append(control)
   }
-  row.append(title,btn)
+  if(data.busy){if(data.message.includes(provider)||data.accounts[0].provider===provider)button('Cancel','cancel')}
+  else{
+   if(connected)button('Refresh models','refresh')
+   button(connected?'Reconnect':'Connect','connect')
+   if(connected)button('Disconnect','disconnect')
+  }
   return row
  }))
  if(data.busy)setTimeout(refresh,1000)

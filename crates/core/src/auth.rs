@@ -280,6 +280,111 @@ async fn cloud(v: &V, action: &str, body: V) -> Result<V> {
     }
     bail!("Antigravity {action} failed. Check account eligibility")
 }
+// Model eligibility is versioned by the Codex backend. Resolve the release
+// metadata only, never download or execute the npm package.
+async fn codex_version() -> String {
+    static VERSION: tokio::sync::Mutex<Option<(u64, String)>> = tokio::sync::Mutex::const_new(None);
+    let mut cached = VERSION.lock().await;
+    if let Some((until, version)) = &*cached
+        && *until > now()
+    {
+        return version.clone();
+    }
+    let result = send(
+        client()
+            .get("https://registry.npmjs.org/@openai/codex/latest")
+            .timeout(Duration::from_secs(4)),
+    )
+    .await;
+    let latest = result
+        .ok()
+        .and_then(|v| v["version"].as_str().map(String::from))
+        .filter(|s| s.split('.').count() == 3 && s.split('.').all(|n| n.parse::<u32>().is_ok()));
+    let ttl = if latest.is_some() { 3600 } else { 60 };
+    let version = latest.unwrap_or_else(|| "0.179.0".into());
+    *cached = Some((now() + ttl, version.clone()));
+    version
+}
+
+fn catalogue(provider: &str, data: &V) -> Result<V> {
+    let chat = provider == "chatgpt";
+    let rows = data[if chat { "models" } else { "data" }]
+        .as_array()
+        .context("Missing model list")?;
+    let mut models = json!({});
+    for m in rows {
+        let Some(name) = m[if chat { "slug" } else { "id" }]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if name.to_ascii_lowercase().contains("image") {
+            continue;
+        }
+        if chat {
+            if m["supported_in_api"] == false
+                || m["visibility"].as_str().is_some_and(|s| s != "list")
+            {
+                continue;
+            }
+        } else if m["model_picker_enabled"] == false
+            || m["capabilities"]["type"]
+                .as_str()
+                .is_some_and(|t| t != "chat")
+        {
+            continue;
+        }
+        let mut info = json!({});
+        for k in [
+            "supported_endpoints",
+            "use_responses_lite",
+            "default_reasoning_level",
+            "support_verbosity",
+            "default_verbosity",
+            "max_input_tokens",
+            "context_window",
+            "input_token_limit",
+            "supported_reasoning_levels",
+            "display_name",
+        ] {
+            if let Some(value) = m.get(k) {
+                info[k] = value.clone()
+            }
+        }
+        models[name] = info;
+    }
+    ensure!(
+        models.as_object().is_some_and(|m| !m.is_empty()),
+        "No supported {provider} models returned"
+    );
+    Ok(models)
+}
+
+pub async fn refresh(s: &Store, p: &str) -> Result<Vec<String>> {
+    ensure!(
+        matches!(p, "copilot" | "chatgpt" | "antigravity"),
+        "Unknown account"
+    );
+    let mut cache = credentials(s, p).await?;
+    let models = discover(p, &mut cache).await?;
+    let _guard = REFRESH.lock().await;
+    let path = s.home.join(format!("{p}.json"));
+    let mut current: V = read(&path)?;
+    ensure!(
+        current["access_token"] == cache["access_token"],
+        "Account changed during refresh. Please retry."
+    );
+    for k in ["models", "project", "endpoint"] {
+        if let Some(v) = cache.get(k) {
+            current[k] = v.clone()
+        }
+    }
+    write(&path, &current)?;
+    write(&s.home.join(format!("{p}-models.json")), &models)?;
+    Ok(models)
+}
+
 async fn discover(p: &str, v: &mut V) -> Result<Vec<String>> {
     let mut list = vec![];
     match p {
@@ -287,26 +392,18 @@ async fn discover(p: &str, v: &mut V) -> Result<Vec<String>> {
             let url = if p == "copilot" {
                 format!("{COPILOT}/models")
             } else {
-                format!("{CODEX}/models?client_version=0.144.1")
+                format!("{CODEX}/models?client_version={}", codex_version().await)
             };
             let data = send(account(client().get(url), p, v)?).await?;
-            let rows = if p == "copilot" {
-                &data["data"]
-            } else {
-                &data["models"]
-            };
-            for m in rows.as_array().context("Missing model list")? {
-                if m["model_picker_enabled"] == false
-                    || m["supported_in_api"] == false
-                    || m["visibility"].as_str().is_some_and(|s| s != "list")
-                {
-                    continue;
-                }
-                if let Some(name) = m["id"].as_str().or(m["slug"].as_str()) {
-                    list.push(format!("{p}:{name}"));
-                    v["models"][name] = m.clone()
-                }
-            }
+            let models = catalogue(p, &data)?;
+            list.extend(
+                models
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(|n| format!("{p}:{n}")),
+            );
+            v["models"] = models;
         }
         _ => {
             let platform = match std::env::consts::OS {
@@ -387,6 +484,18 @@ pub async fn login(s: &Store, p: &str, tx: Sender) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chatgpt_uses_slug_and_its_own_visibility_rules() {
+        let data = json!({"models":[
+            {"slug":"current","id":"opaque","model_picker_enabled":false,"visibility":"list","use_responses_lite":true,"instructions":"skip"},
+            {"slug":"older"},{"slug":"hidden","visibility":"hide"},{"slug":"image-1"},{"slug":"unsupported","supported_in_api":false}
+        ]});
+        assert_eq!(
+            catalogue("chatgpt", &data).unwrap(),
+            json!({"current":{"use_responses_lite":true},"older":{}})
+        );
+        assert!(catalogue("chatgpt", &json!({"models":[]})).is_err());
+    }
     #[test]
     fn oauth_redirect_is_bound_to_login() {
         let url = "GET /auth/callback?code=abc%2Bdef&state=123 HTTP/1.1";

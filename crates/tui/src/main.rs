@@ -13,7 +13,7 @@ mod view;
 #[command(
     version,
     about = "Ultron · a terminal coding agent",
-    after_help = "Commands: config, copilot-login, openai-login, antigravity-login, logout <provider>, models\nStart without a prompt for the terminal interface."
+    after_help = "Commands: config, copilot-login, openai-login, antigravity-login, logout <provider>, models, refresh [provider]\nStart without a prompt for the terminal interface."
 )]
 struct Args {
     #[arg(short, long)]
@@ -45,7 +45,11 @@ fn login(cmd: &str) -> Option<&'static str> {
     }
 }
 async fn run(b: Backend, cmd: String, png: Option<Vec<u8>>, tx: Sender) {
-    let result = if let Some(p) = login(&cmd) {
+    let result = if let Some(provider) = cmd.strip_prefix("/refresh ") {
+        b.refresh_models(provider.trim())
+            .await
+            .map(|names| format!("Refreshed {provider} · {} models", names.len()))
+    } else if let Some(p) = login(&cmd) {
         b.login(p, tx.clone()).await
     } else {
         b.turn(cmd, png, tx.clone()).await
@@ -102,6 +106,14 @@ async fn main() -> Result<()> {
     match cmd.as_str() {
         "" => return app::start(b, args.no_motion).await,
         "config" => return config::serve(b.store).await,
+        "refresh" => {
+            println!("{}", b.refresh_models("chatgpt").await?.join("\n"));
+            return Ok(());
+        }
+        _ if cmd.starts_with("refresh ") => {
+            println!("{}", b.refresh_models(cmd[8..].trim()).await?.join("\n"));
+            return Ok(());
+        }
         "models" => {
             println!("{}", b.models().join("\n"));
             return Ok(());
