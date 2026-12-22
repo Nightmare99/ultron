@@ -443,6 +443,7 @@ fn format_entry(
     let level = name.strip_prefix("Notification · ");
     let notice = name == "Notification" || level.is_some();
     let tone = match level {
+        Some("Info") => CYAN,
         Some("Success") => p.good,
         Some("Warning") => Color::Rgb(235, 188, 101),
         Some("Error") => p.red,
@@ -482,7 +483,7 @@ fn format_entry(
         lines.insert(0, Line::default());
         lines.push(Line::default());
         for line in &mut lines {
-            line.style.bg = Some(if level.is_some_and(|l| l != "Info") {
+            line.style.bg = Some(if level.is_some() {
                 blend(p.notification, tone, 0.065)
             } else {
                 p.notification
@@ -1144,7 +1145,20 @@ mod tests {
             assert!(!colors.contains(&bg));
             colors.push(bg);
         }
-        assert_eq!(colors[0], Color::Rgb(32, 32, 32));
+        assert_eq!(palette.notification, Color::Rgb(32, 32, 32));
+        assert_eq!(colors[0], blend(palette.notification, CYAN, 0.065));
+        let render = |accent| {
+            format_entry(
+                "Notification · Info",
+                "**Status** and `code`",
+                40,
+                accent,
+                &palette,
+            )
+        };
+        let violet = render(Color::Rgb(191, 160, 255));
+        assert_eq!(violet, render(CYAN));
+        assert_eq!(violet[1].spans[0].style.fg, Some(CYAN));
     }
     #[test]
     fn notification_tints_each_wrapped_row_and_keeps_separator_black() {
