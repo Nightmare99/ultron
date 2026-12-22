@@ -1,0 +1,589 @@
+use super::*;
+use rig::{
+    completion::ToolDefinition,
+    tool::{ToolDyn, ToolError},
+    wasm_compat::WasmBoxedFuture,
+};
+use tokio::sync::watch;
+pub(super) struct Tool {
+    pub def: ToolDefinition,
+    pub turn: Turn,
+    pub remote: Option<mcp::Remote>,
+}
+impl ToolDyn for Tool {
+    fn name(&self) -> String {
+        self.def.name.clone()
+    }
+    fn definition(&self, _: String) -> WasmBoxedFuture<'_, ToolDefinition> {
+        Box::pin(async { self.def.clone() })
+    }
+    fn call(&self, args: String) -> WasmBoxedFuture<'_, Result<String, ToolError>> {
+        Box::pin(async move {
+            let t = &self.turn;
+            let a: V = serde_json::from_str(&args).map_err(ToolError::JsonError)?;
+            let summary = [
+                "file_path",
+                "path",
+                "command",
+                "query",
+                "pattern",
+                "name",
+                "url",
+                "message",
+            ]
+            .iter()
+            .find_map(|k| a[k].as_str())
+            .unwrap_or("");
+            t.emit(Event::Tool(self.name(), clip(summary, 160)));
+            let result = async {
+                ensure!(!t.tx.is_closed(), "Cancelled");
+                if let Some(remote) = &self.remote {
+                    t.ask(format!("Call {}?\n{a}", self.name()), true).await?;
+                    remote.invoke(a).await
+                } else {
+                    dispatch(t, &self.def.name, a).await
+                }
+            }
+            .await;
+            let out = match result {
+                Ok(v) => clip(&v, 48000),
+                Err(e) => format!("Error: {e:#}"),
+            };
+            t.emit(Event::Result(self.name(), clip(&out, 4000)));
+            Ok(out)
+        })
+    }
+}
+// A trailing ? marks optional parameters. Keep schemas next to tool descriptions.
+const SPECS: &[(&str, &str, &str)] = &[
+    (
+        "read_project_instructions",
+        "Read applicable AGENTS.md files",
+        "working_directory?",
+    ),
+    (
+        "read_file",
+        "Read numbered UTF-8 lines (one based)",
+        "file_path start_line? end_line?",
+    ),
+    (
+        "outline_file",
+        "Find declarations and signatures",
+        "file_path",
+    ),
+    (
+        "write_file",
+        "Create or replace a file after reading it",
+        "file_path content",
+    ),
+    ("append_file", "Append to a file", "file_path content"),
+    (
+        "edit_file",
+        "Replace one unique exact substring",
+        "file_path old_string new_string preview?",
+    ),
+    ("list_directory", "List immediate children", "path?"),
+    (
+        "grep_search",
+        "Search with a regex, respecting gitignore",
+        "pattern path? glob?",
+    ),
+    (
+        "glob_search",
+        "List matching relative paths",
+        "pattern path?",
+    ),
+    (
+        "execute_shell",
+        "Run a shell command. Timeout in seconds",
+        "command input? pty? timeout?",
+    ),
+    (
+        "bash_background",
+        "Launch background job",
+        "command name? input? pty?",
+    ),
+    ("bash_status", "Check job status", "job_id"),
+    ("bash_output", "Read output tail", "job_id"),
+    ("bash_wait", "Wait for exit or timeout", "job_id timeout?"),
+    (
+        "bash_input",
+        "Write to stdin, include newline if needed",
+        "job_id input",
+    ),
+    ("bash_kill", "Terminate job", "job_id"),
+    (
+        "todo_write",
+        "Replace plan. Each item has content and status (pending, in_progress or completed)",
+        "todos",
+    ),
+    (
+        "todo_update",
+        "Update one zero-based item by index or match",
+        "index? match? content? status?",
+    ),
+    ("todo_read", "Read plan", ""),
+    ("notify", "Send progress to user", "message"),
+    ("ask_user", "Ask for input", "question"),
+    (
+        "remember",
+        "Save durable memory",
+        "text scope? kind? evidence? auto?",
+    ),
+    ("recall", "Search memories", "query?"),
+    ("list_memories", "List memories", ""),
+    ("forget", "Delete a memory", "id"),
+    ("revise_memory", "Correct memory", "id text"),
+    (
+        "web_search",
+        "Search the web. Optional recency in days and site domain",
+        "query site? recency?",
+    ),
+    ("web_read", "Read URL as Markdown", "url"),
+    ("load_skill", "Load SKILL.md", "name"),
+    ("load_agent", "Load agent definition", "name"),
+    (
+        "spawn_subagent",
+        "Delegate to a configured agent. isolation may be worktree",
+        "name task background? isolation?",
+    ),
+    ("subagent_status", "Inspect run", "id"),
+    ("subagent_wait", "Wait for run", "id"),
+    (
+        "subagent_message",
+        "Send follow-up instructions",
+        "id message",
+    ),
+    ("subagent_stop", "Cancel run", "id"),
+];
+pub fn list(t: &Turn) -> Vec<Box<dyn ToolDyn>> {
+    let mut tools: Vec<Box<dyn ToolDyn>> = vec![];
+    for &(name, description, spec) in SPECS {
+        if (t.child && name.contains("subagent"))
+            || t.app.settings.disabled_tools.iter().any(|n| n == name)
+        {
+            continue;
+        }
+        let mut props = json!({});
+        let mut required = vec![];
+        for arg in spec.split_whitespace() {
+            let k = arg.trim_end_matches('?');
+            if !arg.ends_with('?') {
+                required.push(k)
+            }
+            props[k] = match k {
+                "todos" => {
+                    json!({"type":"array","items":{"type":"object","properties":{"content":{"type":"string"},"status":{"type":"string"}},"required":["content","status"]}})
+                }
+                "timeout" | "index" | "recency" | "start_line" | "end_line" => {
+                    json!({"type":"integer"})
+                }
+                "auto" | "preview" | "pty" | "background" => json!({"type":"boolean"}),
+                _ => json!({"type":"string"}),
+            };
+        }
+        tools.push(Box::new(Tool {
+            turn: t.clone(),
+            remote: None,
+            def: ToolDefinition {
+                name: name.into(),
+                description: description.into(),
+                parameters: json!({"type":"object","properties":props,"required":required}),
+            },
+        }));
+    }
+    tools
+}
+fn arg<'a>(a: &'a V, k: &str) -> Result<&'a str> {
+    a[k].as_str().with_context(|| format!("Missing {k}"))
+}
+fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
+    let s = &t.app.store;
+    let path = s.path(
+        ["file_path", "path", "working_directory"]
+            .iter()
+            .find_map(|k| a[k].as_str())
+            .unwrap_or("."),
+    )?;
+    let mut out = String::new();
+    match n {
+        "read_project_instructions" => {
+            let mut paths: Vec<_> = path
+                .ancestors()
+                .take_while(|p| p.starts_with(&s.root))
+                .collect();
+            paths.reverse();
+            for dir in paths {
+                let p = s.path(dir.join("AGENTS.md"))?;
+                if p.is_file() {
+                    out += &format!("{}\n{}\n", p.display(), fs::read_to_string(&p)?)
+                }
+            }
+            if out.is_empty() {
+                out = "No AGENTS.md found".into()
+            }
+        }
+        "list_directory" => {
+            for item in fs::read_dir(path)?.flatten() {
+                out += &format!(
+                    "{}{}\n",
+                    item.file_name().to_string_lossy(),
+                    if item.path().is_dir() { "/" } else { "" }
+                )
+            }
+        }
+        "grep_search" | "glob_search" => {
+            let pattern = arg(a, "pattern")?;
+            let grep = n == "grep_search";
+            let re = if grep {
+                Some(regex::Regex::new(pattern)?)
+            } else {
+                None
+            };
+            let glob = globset::Glob::new(if grep {
+                a["glob"].as_str().unwrap_or("**")
+            } else {
+                pattern
+            })?
+            .compile_matcher();
+            for entry in ignore::WalkBuilder::new(&path)
+                .require_git(false)
+                .build()
+                .flatten()
+            {
+                let p = entry.path();
+                if !p.is_file() || s.path(p).is_err() {
+                    continue;
+                }
+                let rel = p.strip_prefix(&path).unwrap_or(p);
+                if !glob.is_match(rel) && !glob.is_match(entry.file_name()) {
+                    continue;
+                }
+                let display = p.strip_prefix(&s.root)?.display();
+                if let Some(re) = &re {
+                    if p.metadata()?.len() > 2_000_000 {
+                        continue;
+                    }
+                    if let Ok(text) = fs::read_to_string(p) {
+                        for (i, line) in text.lines().enumerate() {
+                            if re.is_match(line) {
+                                out += &format!("{display}:{}: {}\n", i + 1, clip(line, 500));
+                                if out.len() > 48000 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    out += &format!("{display}\n")
+                }
+                if out.len() > 48000 {
+                    break;
+                }
+            }
+        }
+        "read_file" | "outline_file" => {
+            ensure!(
+                path.is_file() && path.metadata()?.len() <= 8_000_000,
+                "Expected regular file under 8 MB"
+            );
+            let text = fs::read_to_string(&path)?;
+            let start = a["start_line"].as_u64().unwrap_or(1);
+            let end = a["end_line"].as_u64().unwrap_or(u64::MAX);
+            let symbols = regex::Regex::new(
+                r"^\s*(?:(?:pub(?:\(crate\))?|async|export|default|static|public|private|abstract)\s+)*(?:fn|impl|struct|trait|enum|def|class|function|interface|type|func|const|mod|#)\s+",
+            )?;
+            for (i, line) in text.lines().enumerate() {
+                if (start..=end).contains(&(i as u64 + 1))
+                    && (n == "read_file" || symbols.is_match(line))
+                {
+                    out += &format!("{:>4} │ {line}\n", i + 1);
+                    if out.len() > 48000 {
+                        break;
+                    }
+                }
+            }
+            if n == "read_file" {
+                t.app.shared.reads.lock().unwrap().insert(path, text);
+            }
+        }
+        _ => {
+            let before = if path.try_exists()? {
+                Some(fs::read_to_string(&path)?)
+            } else {
+                None
+            };
+            let old = before.as_deref().unwrap_or("");
+            let mut reads = t.app.shared.reads.lock().unwrap();
+            if before.is_some() {
+                ensure!(
+                    reads.get(&path) == before.as_ref(),
+                    "Read the current file before editing"
+                )
+            }
+            let after = match n {
+                "write_file" => arg(a, "content")?.into(),
+                "append_file" => format!("{old}{}", arg(a, "content")?),
+                "edit_file" => {
+                    let target = arg(a, "old_string")?;
+                    ensure!(
+                        !target.is_empty() && old.matches(target).count() == 1,
+                        "Expected a unique exact match"
+                    );
+                    old.replacen(target, arg(a, "new_string")?, 1)
+                }
+                _ => bail!("Unknown tool {n}"),
+            };
+            let c = Change {
+                turn: t.id.clone(),
+                path: path.strip_prefix(&s.root)?.into(),
+                before,
+                after: after.clone(),
+            };
+            out = c.diff();
+            if a["preview"] == true {
+                return Ok(out);
+            }
+            fs::create_dir_all(path.parent().context("Missing parent")?)?;
+            fs::write(&path, &after)?;
+            reads.insert(path, after);
+            s.record(&t.app.session, c)?;
+        }
+    }
+    Ok(out)
+}
+async fn dispatch(t: &Turn, n: &str, a: V) -> Result<String> {
+    let s = &t.app.store;
+    match n {
+        "notify" => {
+            t.emit(Event::Notice(arg(&a, "message")?.into()));
+            Ok("Sent".into())
+        }
+        "ask_user" => t.ask(arg(&a, "question")?.into(), false).await,
+        "remember" | "forget" | "revise_memory" => s.memory(n, a),
+        "recall" | "list_memories" => s.memories(a["query"].as_str().unwrap_or("")),
+        "load_skill" | "load_agent" => {
+            let kind = if n == "load_skill" {
+                "skills"
+            } else {
+                "agents"
+            };
+            let entry = s
+                .catalog(kind)
+                .remove(arg(&a, "name")?)
+                .context("Not found")?;
+            Ok(format!("{}\n{}", entry.path.display(), entry.text))
+        }
+        "web_read" | "web_search" => web(t, n, &a).await,
+        n if n.starts_with("bash_") || n == "execute_shell" => jobs::execute(t, n, &a).await,
+        n if n.contains("subagent") => delegate(t, n, &a).await,
+        n if n.starts_with("todo_") => {
+            let path = s.workspace.join(format!("{}-todos.json", t.app.session));
+            let mut list: Vec<V> = read(&path)?;
+            if n == "todo_write" {
+                list = serde_json::from_value(a["todos"].clone())?
+            }
+            if n == "todo_update" {
+                let i = a["index"]
+                    .as_u64()
+                    .map(|x| x as usize)
+                    .or_else(|| list.iter().position(|v| v["content"] == a["match"]))
+                    .context("No matching task")?;
+                let item = list.get_mut(i).context("No such task")?;
+                for k in ["content", "status"] {
+                    if a[k].is_string() {
+                        item[k] = a[k].clone()
+                    }
+                }
+            }
+            if n != "todo_read" {
+                write(&path, &list)?
+            }
+            Ok(serde_json::to_string_pretty(&list)?)
+        }
+        _ => files(t, n, &a),
+    }
+}
+async fn web(t: &Turn, n: &str, a: &V) -> Result<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(25))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("Mozilla/5.0 Ultron/0.1")
+        .build()?;
+    let search = n == "web_search";
+    let req = if search {
+        let mut q = arg(a, "query")?.to_string();
+        if let Some(site) = a["site"].as_str() {
+            q += &format!(" site:{site}")
+        }
+        let df = match a["recency"].as_u64() {
+            Some(0..=1) => "d",
+            Some(2..=7) => "w",
+            Some(8..=31) => "m",
+            Some(_) => "y",
+            None => "",
+        };
+        client
+            .get("https://html.duckduckgo.com/html/")
+            .query(&[("q", q.as_str()), ("df", df)])
+    } else {
+        let url = reqwest::Url::parse(arg(a, "url")?)?;
+        ensure!(matches!(url.scheme(), "http" | "https"), "Expected HTTP(S)");
+        t.ask(format!("Fetch {url}?"), true).await?;
+        client.get(url)
+    };
+    let mut res = req.send().await?.error_for_status()?;
+    if res.status().is_redirection() {
+        return Ok(format!("Redirect to {:?}", res.headers().get("location")));
+    }
+    let mut buf = vec![];
+    while let Some(chunk) = res.chunk().await? {
+        buf.extend_from_slice(&chunk);
+        if buf.len() > 3_000_000 {
+            break;
+        }
+    }
+    let html = String::from_utf8_lossy(&buf);
+    if !search {
+        return Ok(htmd::convert(&html)?);
+    }
+    let doc = scraper::Html::parse_document(&html);
+    let mut out = String::new();
+    for node in doc
+        .select(&scraper::Selector::parse(".result__a").unwrap())
+        .take(10)
+    {
+        let href = node.value().attr("href").unwrap_or("");
+        let url = reqwest::Url::parse(&format!("https:{href}"))
+            .ok()
+            .and_then(|u| {
+                u.query_pairs()
+                    .find(|(k, _)| k == "uddg")
+                    .map(|(_, v)| v.into_owned())
+            })
+            .unwrap_or_else(|| href.into());
+        out += &format!("{}  {url}\n", node.text().collect::<String>());
+    }
+    ensure!(
+        !out.is_empty(),
+        "No results or search service blocked the request"
+    );
+    Ok(out)
+}
+
+pub struct Run {
+    pub title: String,
+    pub state: watch::Receiver<String>,
+    steer: mpsc::UnboundedSender<String>,
+    abort: tokio::task::AbortHandle,
+}
+async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
+    let runs = &t.app.shared.runs;
+    let key = if n == "spawn_subagent" {
+        let name = arg(a, "name")?;
+        let entry = t
+            .app
+            .store
+            .catalog("agents")
+            .remove(name)
+            .context("Unknown agent")?;
+        let mut child = t.clone();
+        child.child = true;
+        child.app.session = id();
+        child.id = id();
+        let key = child.app.session.clone();
+        let mut task = arg(a, "task")?.to_string();
+        let title = format!("{name} · {task}");
+        if let Some(model) = entry.meta["model"].as_str() {
+            child.app.model = model.into()
+        }
+        let allow = entry
+            .meta
+            .get("tools")
+            .map(|v| serde_json::from_value::<Vec<String>>(v.clone()))
+            .transpose()?;
+        if a["isolation"] == "worktree" {
+            let dir = t.app.store.home.join("trees").join(&key);
+            let result = tokio::process::Command::new("git")
+                .current_dir(&t.app.store.root)
+                .args(["worktree", "add", "--detach"])
+                .arg(&dir)
+                .arg("HEAD")
+                .output()
+                .await?;
+            ensure!(result.status.success(), "Git worktree creation failed");
+            child.app.store = Store::new(dir, t.app.store.home.clone())?;
+        }
+        child.app.shared = Default::default();
+        let (send, state) = watch::channel("running".to_string());
+        let (steer, mut inbox) = mpsc::unbounded_channel();
+        let prompt = format!(
+            "{}\nSpecialist instructions\n{}",
+            child.prompt(),
+            entry.text
+        );
+        let handle = tokio::spawn(async move {
+            let mut history = vec![];
+            loop {
+                let result = child
+                    .run(
+                        &mut history,
+                        Message::user(task),
+                        prompt.clone(),
+                        allow.clone(),
+                    )
+                    .await;
+                if let Ok(next) = inbox.try_recv() {
+                    task = next;
+                    continue;
+                }
+                let summary = result.unwrap_or_else(|e| format!("Failed: {e:#}"));
+                let changes = child
+                    .app
+                    .store
+                    .changes(&child.app.session)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|c| c.path.display().to_string())
+                    .collect::<Vec<_>>();
+                let _ = send.send(format!(
+                    "{summary}\nWorkspace {} · changes {changes:?}",
+                    child.app.store.root.display()
+                ));
+                break;
+            }
+        });
+        runs.lock().unwrap().insert(
+            key.clone(),
+            Run {
+                title,
+                state,
+                steer,
+                abort: handle.abort_handle(),
+            },
+        );
+        if a["background"] == true {
+            return Ok(format!("id: {key}"));
+        }
+        key
+    } else {
+        arg(a, "id")?.into()
+    };
+    let mut state = {
+        let map = runs.lock().unwrap();
+        let run = map.get(&key).context("Unknown agent")?;
+        if n == "subagent_stop" {
+            run.abort.abort();
+            return Ok("Stopped".into());
+        }
+        if n == "subagent_message" {
+            run.steer.send(arg(a, "message")?.into())?;
+            return Ok("Queued".into());
+        }
+        run.state.clone()
+    };
+    if n != "subagent_status" && *state.borrow() == "running" {
+        state.changed().await.context("Agent stopped")?;
+    }
+    Ok(state.borrow().clone())
+}

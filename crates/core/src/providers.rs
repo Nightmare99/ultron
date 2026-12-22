@@ -1,0 +1,537 @@
+//! Rig drives the multi-turn/tool loop. Each completion consumes the provider
+//! SSE stream here so UI events and final Rig messages share one decoder.
+use super::*;
+use eventsource_stream::Eventsource;
+use futures::StreamExt;
+use rig::{
+    completion::{CompletionError, CompletionModel, CompletionRequest, CompletionResponse, Usage},
+    message::{DocumentSourceKind, ToolResultContent},
+    streaming::StreamingCompletionResponse,
+};
+use std::env::var;
+
+#[derive(Clone)]
+pub(super) struct Model {
+    turn: Turn,
+    provider: String,
+    name: String,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Wire {
+    Chat,
+    Responses,
+    Claude,
+    Google,
+}
+use Wire::*;
+
+impl CompletionModel for Model {
+    type Client = Self;
+    type Response = ();
+    type StreamingResponse = ();
+    fn make(client: &Self, model: impl Into<String>) -> Self {
+        Self {
+            name: model.into(),
+            ..client.clone()
+        }
+    }
+    async fn completion(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse<()>, CompletionError> {
+        self.complete(request)
+            .await
+            .map_err(|e| CompletionError::ProviderError(format!("{e:#}")))
+    }
+    async fn stream(
+        &self,
+        _: CompletionRequest,
+    ) -> Result<StreamingCompletionResponse<()>, CompletionError> {
+        Err(CompletionError::ProviderError(
+            "Streaming is delivered through the Ultron event channel".into(),
+        ))
+    }
+}
+impl Model {
+    pub fn new(turn: Turn) -> Result<Self> {
+        let a = &turn.app;
+        let target = a.settings.models.get(&a.model).unwrap_or(&a.model);
+        let (provider, name) = target.split_once(':').unwrap_or(("openai", target));
+        ensure!(!name.is_empty(), "Specify provider:model");
+        Ok(Self {
+            provider: provider.into(),
+            name: name.into(),
+            turn,
+        })
+    }
+    async fn complete(&self, r: CompletionRequest) -> Result<CompletionResponse<()>> {
+        let app = &self.turn.app;
+        let p = self.provider.as_str();
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(600))
+            .build()?;
+        let cache = if matches!(p, "copilot" | "antigravity" | "chatgpt") {
+            auth::credentials(&app.store, p).await?
+        } else {
+            V::Null
+        };
+        let info = &cache["models"][&self.name];
+        let wire = match p {
+            "chatgpt" | "responses" => Responses,
+            "copilot"
+                if info["supported_endpoints"].as_array().is_some_and(|a| {
+                    a.iter().any(|s| s == "/responses")
+                        && !a.iter().any(|s| s == "/chat/completions")
+                }) =>
+            {
+                Responses
+            }
+            "anthropic" => Claude,
+            "antigravity" => Google,
+            _ => Chat,
+        };
+        let suffix = if wire == Responses {
+            "responses"
+        } else {
+            "chat/completions"
+        };
+        let base = |key: &str, fallback: &str| {
+            var(key)
+                .unwrap_or_else(|_| fallback.into())
+                .trim_end_matches('/')
+                .to_string()
+        };
+        let env = |key: &str| {
+            var(key).with_context(|| format!("Set {key} or use /model to choose another provider"))
+        };
+        let req = match p {
+            "openai" | "responses" => client
+                .post(format!(
+                    "{}/{suffix}",
+                    base("OPENAI_BASE_URL", "https://api.openai.com/v1")
+                ))
+                .bearer_auth(env("OPENAI_API_KEY")?),
+            "azure" => client
+                .post(format!(
+                    "{}/openai/deployments/{}/{suffix}",
+                    env("AZURE_OPENAI_ENDPOINT")?.trim_end_matches('/'),
+                    self.name
+                ))
+                .query(&[(
+                    "api-version",
+                    base("AZURE_OPENAI_API_VERSION", "2024-10-21"),
+                )])
+                .header("api-key", env("AZURE_OPENAI_API_KEY")?),
+            "ollama" => client.post(format!(
+                "{}/v1/{suffix}",
+                base("OLLAMA_HOST", "http://localhost:11434")
+            )),
+            "anthropic" => client
+                .post(format!(
+                    "{}/v1/messages",
+                    base("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+                ))
+                .header("x-api-key", env("ANTHROPIC_API_KEY")?)
+                .header("anthropic-version", "2023-06-01"),
+            "copilot" => auth::account(
+                client.post(format!("{}/{suffix}", auth::COPILOT)),
+                p,
+                &cache,
+            )?,
+            "chatgpt" => {
+                auth::account(client.post(format!("{}/{suffix}", auth::CODEX)), p, &cache)?
+            }
+            "antigravity" => auth::account(
+                client.post(format!(
+                    "{}:streamGenerateContent?alt=sse",
+                    cache["endpoint"].as_str().unwrap_or(auth::CLOUD)
+                )),
+                p,
+                &cache,
+            )?
+            .header("X-Machine-Session-Id", &app.session),
+            _ => bail!("Unknown provider {p}"),
+        };
+        let mut body = encode(
+            wire,
+            &self.name,
+            r,
+            &cache,
+            &app.session,
+            app.settings.effort.get(&app.model),
+        )?;
+        let mut req = req.header("Accept", "text/event-stream");
+        if info["use_responses_lite"] == true {
+            req = req.header("x-openai-internal-codex-responses-lite", "true");
+            let mut items = vec![];
+            if let Some(tools) = body.as_object_mut().unwrap().remove("tools") {
+                items.push(json!({"type":"additional_tools","role":"developer","tools":tools}));
+            }
+            items.push(json!({"role":"developer","content":[{"type":"input_text","text":body["instructions"]}]}));
+            items.append(body["input"].as_array_mut().unwrap());
+            body["input"] = json!(items);
+            body["instructions"] = json!("");
+            body["parallel_tool_calls"] = json!(false);
+            body["reasoning"]["context"] = json!("all_turns");
+        }
+        let res = req.json(&body).send().await?.error_for_status()?;
+        let mut stream = res.bytes_stream().eventsource();
+        let mut response = Decoder::default();
+        while let Some(event) = stream.next().await {
+            let data = event?.data;
+            if data.trim() == "[DONE]" {
+                response.finished = true;
+                break;
+            }
+            if data.trim().is_empty() {
+                continue;
+            }
+            let v: V = serde_json::from_str(&data)?;
+            let delta = response.feed(wire, &v)?;
+            if !self.turn.child && !delta.is_empty() {
+                self.turn.emit(Event::Text(delta));
+            }
+        }
+        ensure!(response.finished, "Stream interrupted before completion");
+        self.turn
+            .emit(Event::Usage(response.input, response.output));
+        response.finish()
+    }
+}
+
+fn encode(
+    w: Wire,
+    name: &str,
+    r: CompletionRequest,
+    cache: &V,
+    session: &str,
+    effort: Option<&String>,
+) -> Result<V> {
+    let mut system = r.preamble.unwrap_or_default();
+    let mut messages = vec![];
+    let mut names = BTreeMap::new();
+    for m in r.chat_history.iter() {
+        let mut blocks = vec![];
+        let mut calls = vec![];
+        let mut text = String::new();
+        let role = match m {
+            Message::System { content } => {
+                if !system.contains(content) {
+                    system += content
+                }
+                continue;
+            }
+            Message::User { content } => {
+                for part in content.iter() {
+                    match part {
+                        UserContent::Text(t) => blocks.push(match w {
+                            Google => json!({"text":t.text}),
+                            Responses => json!({"type":"input_text","text":t.text}),
+                            _ => json!({"type":"text","text":t.text}),
+                        }),
+                        UserContent::Image(i) => {
+                            if let DocumentSourceKind::Base64(data) = &i.data {
+                                let uri = format!("data:image/png;base64,{data}");
+                                blocks.push(match w{Google=>json!({"inlineData":{"mimeType":"image/png","data":data}}),Claude=>json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}}),Chat=>json!({"type":"image_url","image_url":{"url":uri}}),Responses=>json!({"type":"input_image","image_url":uri})})
+                            }
+                        }
+                        UserContent::ToolResult(t) => {
+                            let result = t
+                                .content
+                                .iter()
+                                .filter_map(|x| {
+                                    if let ToolResultContent::Text(t) = x {
+                                        Some(t.text.as_str())
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect::<String>();
+                            match w{
+ Chat=>messages.push(json!({"role":"tool","tool_call_id":t.id,"content":result})),
+ Responses=>messages.push(json!({"type":"function_call_output","call_id":t.id,"output":result})),
+ Google=>blocks.push(json!({"functionResponse":{"name":names.get(&t.id),"response":{"output":result}}})),
+ Claude=>blocks.push(json!({"type":"tool_result","tool_use_id":t.id,"content":result})),
+ }
+                        }
+                        _ => {}
+                    }
+                }
+                "user"
+            }
+            Message::Assistant { content, .. } => {
+                for part in content.iter() {
+                    match part {
+                        AssistantContent::Text(t) => match w {
+                            Chat => text += &t.text,
+                            Responses => {
+                                messages.push(json!({"role":"assistant","content":t.text}))
+                            }
+                            Claude => blocks.push(json!({"type":"text","text":t.text})),
+                            Google => blocks.push(json!({"text":t.text})),
+                        },
+                        AssistantContent::ToolCall(t) => {
+                            let f = &t.function;
+                            names.insert(t.id.clone(), f.name.clone());
+                            match w{
+ Chat=>calls.push(json!({"type":"function","id":t.id,"function":{"name":f.name,"arguments":f.arguments.to_string()}})),
+ Responses=>messages.push(json!({"type":"function_call","call_id":t.id,"name":f.name,"arguments":f.arguments.to_string()})),
+ Claude=>blocks.push(json!({"type":"tool_use","id":t.id,"name":f.name,"input":f.arguments})),
+ Google=>{let mut item=json!({"functionCall":{"name":f.name,"args":f.arguments}});if let Some(sig)=&t.signature{item["thoughtSignature"]=json!(sig)}blocks.push(item)}
+ }
+                        }
+                        _ => {}
+                    }
+                }
+                if w == Chat {
+                    let mut item = json!({"role":"assistant","content":text});
+                    if !calls.is_empty() {
+                        item["tool_calls"] = json!(calls)
+                    }
+                    messages.push(item);
+                }
+                if w == Google { "model" } else { "assistant" }
+            }
+        };
+        if !blocks.is_empty() {
+            messages.push(if w == Google {
+                json!({"role":role,"parts":blocks})
+            } else if w == Chat && blocks.len() == 1 && blocks[0]["type"] == "text" {
+                json!({"role":role,"content":blocks[0]["text"]})
+            } else {
+                json!({"role":role,"content":blocks})
+            })
+        }
+    }
+    let tools:Vec<_>=r.tools.iter().map(|t|{
+ let f=json!({"name":t.name,"description":t.description,"parameters":t.parameters});
+ match w{Claude=>json!({"name":t.name,"description":t.description,"input_schema":t.parameters}),Google=>f,Chat=>json!({"type":"function","function":f}),Responses=>json!({"type":"function","name":t.name,"description":t.description,"parameters":t.parameters})}
+ }).collect();
+    let mut b = match w {
+        Chat => {
+            messages.insert(0, json!({"role":"system","content":system}));
+            json!({"model":name,"messages":messages,"stream":true,"stream_options":{"include_usage":true}})
+        }
+        Responses => {
+            json!({"model":name,"instructions":system,"input":messages,"stream":true,"store":false,"include":["reasoning.encrypted_content"]})
+        }
+        Claude => {
+            json!({"model":name,"system":system,"messages":messages,"stream":true,"max_tokens":16384})
+        }
+        Google => {
+            json!({"model":name,"project":cache["project"],"userAgent":"antigravity","requestType":"agent","requestId":format!("agent-{}",uuid::Uuid::new_v4()),"request":{"sessionId":session,"systemInstruction":{"role":"user","parts":[{"text":system}]},"contents":messages}})
+        }
+    };
+    if !tools.is_empty() {
+        if w == Google {
+            b["request"]["tools"] = json!([{"functionDeclarations":tools}])
+        } else {
+            b["tools"] = json!(tools)
+        }
+    }
+    if let Some(e) = effort {
+        let budget = match e.as_str() {
+            "low" => 1024,
+            "medium" => 4096,
+            _ => 8192,
+        };
+        match w {
+            Google => {
+                b["request"]["generationConfig"]["thinkingConfig"] =
+                    json!({"thinkingBudget":budget})
+            }
+            Chat => b["reasoning_effort"] = json!(e),
+            Responses => b["reasoning"] = json!({"effort":e}),
+            Claude => b["thinking"] = json!({"type":"enabled","budget_tokens":budget}),
+        }
+    }
+    Ok(b)
+}
+
+#[derive(Default)]
+struct Call {
+    key: String,
+    name: String,
+    args: String,
+    sig: Option<String>,
+}
+#[derive(Default)]
+struct Decoder {
+    text: String,
+    calls: BTreeMap<u64, Call>,
+    input: u64,
+    output: u64,
+    finished: bool,
+}
+impl Decoder {
+    fn feed(&mut self, w: Wire, v: &V) -> Result<String> {
+        let kind = v["type"].as_str().unwrap_or("");
+        ensure!(
+            v["error"].is_null()
+                && !matches!(kind, "error" | "response.failed" | "response.incomplete"),
+            "Provider reported {} {}",
+            kind,
+            v["error"]["code"].as_str().unwrap_or("stream error")
+        );
+        let mut delta = String::new();
+        let index = v["index"].as_u64().unwrap_or(0);
+        let usage = match w {
+            Chat => {
+                let choice = &v["choices"][0];
+                let d = &choice["delta"];
+                delta += d["content"].as_str().unwrap_or("");
+                if let Some(arr) = d["tool_calls"].as_array() {
+                    for t in arr {
+                        let c = self
+                            .calls
+                            .entry(t["index"].as_u64().unwrap_or(0))
+                            .or_default();
+                        if let Some(key) = t["id"].as_str() {
+                            c.key = key.into()
+                        }
+                        c.name += t["function"]["name"].as_str().unwrap_or("");
+                        c.args += t["function"]["arguments"].as_str().unwrap_or("");
+                    }
+                }
+                if let Some(reason) = choice["finish_reason"].as_str() {
+                    ensure!(
+                        matches!(reason, "stop" | "tool_calls"),
+                        "Incomplete response ({reason})"
+                    );
+                    self.finished = true
+                }
+                &v["usage"]
+            }
+            Responses => {
+                if kind == "response.output_text.delta" {
+                    delta += v["delta"].as_str().unwrap_or("")
+                }
+                if kind == "response.output_item.done" && v["item"]["type"] == "function_call" {
+                    let t = &v["item"];
+                    self.calls.insert(
+                        v["output_index"].as_u64().unwrap_or(0),
+                        Call {
+                            key: t["call_id"].as_str().unwrap_or("").into(),
+                            name: t["name"].as_str().unwrap_or("").into(),
+                            args: t["arguments"].as_str().unwrap_or("").into(),
+                            sig: None,
+                        },
+                    );
+                }
+                if kind == "response.completed" {
+                    self.finished = true
+                }
+                &v["response"]["usage"]
+            }
+            Claude => {
+                match kind {
+                    "content_block_start" if v["content_block"]["type"] == "tool_use" => {
+                        let t = &v["content_block"];
+                        self.calls.insert(
+                            index,
+                            Call {
+                                key: t["id"].as_str().unwrap_or("").into(),
+                                name: t["name"].as_str().unwrap_or("").into(),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    "content_block_delta" => {
+                        let d = &v["delta"];
+                        delta += d["text"].as_str().unwrap_or("");
+                        if let Some(args) = d["partial_json"].as_str() {
+                            self.calls.entry(index).or_default().args += args
+                        }
+                    }
+                    "message_stop" => self.finished = true,
+                    "message_delta" => ensure!(
+                        v["delta"]["stop_reason"] != "max_tokens",
+                        "Output truncated"
+                    ),
+                    _ => {}
+                }
+                if kind == "message_start" {
+                    &v["message"]["usage"]
+                } else {
+                    &v["usage"]
+                }
+            }
+            Google => {
+                let r = v.get("response").unwrap_or(v);
+                let c = &r["candidates"][0];
+                if let Some(parts) = c["content"]["parts"].as_array() {
+                    for part in parts {
+                        if part["thought"] == true {
+                            continue;
+                        }
+                        delta += part["text"].as_str().unwrap_or("");
+                        let f = &part["functionCall"];
+                        if let Some(name) = f["name"].as_str() {
+                            self.calls.insert(
+                                self.calls.len() as u64,
+                                Call {
+                                    key: id(),
+                                    name: name.into(),
+                                    args: f["args"].to_string(),
+                                    sig: part["thoughtSignature"].as_str().map(String::from),
+                                },
+                            );
+                        }
+                    }
+                }
+                if let Some(reason) = c["finishReason"].as_str() {
+                    ensure!(reason == "STOP", "Incomplete response ({reason})");
+                    self.finished = true
+                }
+                &r["usageMetadata"]
+            }
+        };
+        for k in ["prompt_tokens", "input_tokens", "promptTokenCount"] {
+            if let Some(n) = usage[k].as_u64() {
+                self.input = n
+            }
+        }
+        for k in ["completion_tokens", "output_tokens", "candidatesTokenCount"] {
+            if let Some(n) = usage[k].as_u64() {
+                self.output = n
+            }
+        }
+        self.text += &delta;
+        Ok(delta)
+    }
+    fn finish(self) -> Result<CompletionResponse<()>> {
+        let mut parts = vec![];
+        if !self.text.is_empty() {
+            parts.push(AssistantContent::text(self.text))
+        }
+        for c in self.calls.into_values() {
+            ensure!(!c.name.is_empty(), "Missing tool name");
+            let args = if c.args.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(&c.args)?
+            };
+            let mut part = AssistantContent::tool_call(
+                if c.key.is_empty() { id() } else { c.key },
+                c.name,
+                args,
+            );
+            if let AssistantContent::ToolCall(t) = &mut part {
+                t.signature = c.sig
+            }
+            parts.push(part);
+        }
+        Ok(CompletionResponse {
+            choice: OneOrMany::many(parts).context("Empty model response")?,
+            message_id: None,
+            usage: Usage {
+                input_tokens: self.input,
+                output_tokens: self.output,
+                total_tokens: self.input + self.output,
+                cached_input_tokens: 0,
+            },
+            raw_response: (),
+        })
+    }
+}

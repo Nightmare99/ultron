@@ -1,0 +1,356 @@
+use super::*;
+use sha2::{Digest, Sha256};
+use std::io::Write;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub model: String,
+    pub models: BTreeMap<String, String>,
+    pub effort: BTreeMap<String, String>,
+    pub max_turns: usize,
+    pub compact_bytes: usize,
+    pub theme: String,
+    pub motion: bool,
+    pub mcp: BTreeMap<String, V>,
+    pub disabled_tools: Vec<String>,
+    pub banner: Option<String>,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        let model = std::env::var("ULTRON_MODEL").unwrap_or_else(|_| {
+            if std::env::var_os("ANTHROPIC_API_KEY").is_some() {
+                "anthropic:claude-sonnet-4-6"
+            } else {
+                "openai:gpt-4.1"
+            }
+            .into()
+        });
+        Self {
+            model,
+            models: Default::default(),
+            effort: Default::default(),
+            max_turns: 80,
+            compact_bytes: 320000,
+            theme: "ember".into(),
+            motion: true,
+            mcp: Default::default(),
+            disabled_tools: vec![],
+            banner: None,
+        }
+    }
+}
+#[derive(Clone)]
+pub struct Store {
+    pub home: PathBuf,
+    pub root: PathBuf,
+    pub workspace: PathBuf,
+}
+#[derive(Default, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    pub model: String,
+    pub updated: u64,
+    pub transcript: Vec<(String, String)>,
+    pub(super) history: Vec<Message>,
+}
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Change {
+    pub turn: String,
+    pub path: PathBuf,
+    pub before: Option<String>,
+    pub after: String,
+}
+impl Change {
+    pub fn diff(&self) -> String {
+        similar::TextDiff::from_lines(self.before.as_deref().unwrap_or(""), &self.after)
+            .unified_diff()
+            .header(
+                &self.path.display().to_string(),
+                &self.path.display().to_string(),
+            )
+            .to_string()
+    }
+}
+pub struct Entry {
+    pub path: PathBuf,
+    pub meta: V,
+    pub text: String,
+}
+pub(super) fn write(path: &Path, value: &impl Serialize) -> Result<()> {
+    let dir = path.parent().context("missing directory")?;
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer_pretty(&mut tmp, value)?;
+    tmp.flush()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+pub(super) fn read<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    if !path.try_exists()? {
+        return Ok(T::default());
+    }
+    Ok(serde_json::from_slice(&fs::read(path)?)
+        .with_context(|| format!("Invalid {}", path.display()))?)
+}
+fn valid(s: &str) -> Result<()> {
+    ensure!(
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "Invalid identifier"
+    );
+    Ok(())
+}
+
+impl Store {
+    pub fn current() -> Result<Self> {
+        Self::new(
+            std::env::current_dir()?,
+            std::env::var_os("ULTRON_HOME")
+                .map(PathBuf::from)
+                .unwrap_or(
+                    dirs::home_dir()
+                        .context("No home directory")?
+                        .join(".ultron"),
+                ),
+        )
+    }
+    pub fn new(root: PathBuf, home: PathBuf) -> Result<Self> {
+        let root = root.canonicalize()?;
+        let hash = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
+        let workspace = home.join("workspaces").join(&hash[..20]);
+        fs::create_dir_all(workspace.join("sessions"))?;
+        Ok(Self {
+            root,
+            home,
+            workspace,
+        })
+    }
+    pub fn settings(&self) -> Result<Settings> {
+        read(&self.home.join("config.json"))
+    }
+    pub fn configure(&self, s: &Settings) -> Result<()> {
+        write(&self.home.join("config.json"), s)
+    }
+    pub fn models(&self) -> Vec<String> {
+        let mut names = [
+            "openai:gpt-4.1",
+            "anthropic:claude-sonnet-4-6",
+            "ollama:qwen3-coder",
+            "chatgpt:gpt-5-codex",
+            "copilot:gpt-4.1",
+            "antigravity:claude-sonnet-4-6",
+        ]
+        .map(String::from)
+        .to_vec();
+        for p in ["chatgpt", "copilot", "antigravity"] {
+            names.extend(
+                read::<Vec<String>>(&self.home.join(format!("{p}-models.json")))
+                    .unwrap_or_default(),
+            )
+        }
+        names
+    }
+    pub fn logout(&self, p: &str) -> Result<()> {
+        ensure!(
+            matches!(p, "chatgpt" | "copilot" | "antigravity"),
+            "Unknown account"
+        );
+        for suffix in [".json", "-models.json"] {
+            let path = self.home.join(format!("{p}{suffix}"));
+            if path.exists() {
+                fs::remove_file(path)?
+            }
+        }
+        Ok(())
+    }
+    fn session_path(&self, key: &str) -> Result<PathBuf> {
+        valid(key)?;
+        Ok(self.workspace.join(format!("sessions/{key}.json")))
+    }
+    pub fn session(&self, key: &str) -> Result<Session> {
+        let p = self.session_path(key)?;
+        ensure!(p.exists(), "No session {key} in this workspace");
+        read(&p)
+    }
+    pub fn load_or_new(&self, key: &str) -> Result<Session> {
+        let mut s: Session = read(&self.session_path(key)?)?;
+        s.id = key.into();
+        Ok(s)
+    }
+    pub fn save(&self, s: &Session) -> Result<()> {
+        let mut v = serde_json::to_value(s)?;
+        v["updated"] = json!(now());
+        write(&self.session_path(&s.id)?, &v)
+    }
+    pub fn sessions(&self) -> Result<Vec<(String, String)>> {
+        let mut list = vec![];
+        for file in fs::read_dir(self.workspace.join("sessions"))?.flatten() {
+            if let Some(name) = file.path().file_stem().and_then(|n| n.to_str())
+                && let Ok(s) = self.session(name)
+            {
+                list.push((
+                    s.updated,
+                    s.id,
+                    s.transcript
+                        .first()
+                        .map(|(_, t)| clip(&t.replace('\n', " "), 84))
+                        .unwrap_or_default(),
+                ));
+            }
+        }
+        list.sort_by_key(|s| std::cmp::Reverse(s.0));
+        Ok(list.into_iter().map(|(_, id, t)| (id, t)).collect())
+    }
+    pub fn catalog(&self, kind: &str) -> BTreeMap<String, Entry> {
+        let mut entries = BTreeMap::new();
+        let home = dirs::home_dir().unwrap_or_default();
+        for base in [
+            self.root.join(".ultron"),
+            self.home.clone(),
+            self.root.join(".clanker"),
+            home.join(".clanker"),
+            self.root.join(".agents"),
+            home.join(".agents"),
+        ] {
+            let Ok(files) = fs::read_dir(base.join(kind)) else {
+                continue;
+            };
+            for item in files.flatten() {
+                let mut path = item.path();
+                let mut name = path
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                if kind == "skills" {
+                    path.push("SKILL.md")
+                }
+                if !path.extension().is_some_and(|x| x == "md") {
+                    continue;
+                }
+                let Ok(text) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let meta: V = text
+                    .strip_prefix("---")
+                    .and_then(|s| s.split_once("\n---"))
+                    .and_then(|(yaml, _)| serde_yaml::from_str(yaml).ok())
+                    .unwrap_or_default();
+                if let Some(n) = meta["name"].as_str() {
+                    name = n.into()
+                }
+                entries.entry(name).or_insert(Entry { path, meta, text });
+            }
+        }
+        entries
+    }
+    fn memory_files(&self) -> [PathBuf; 2] {
+        [
+            self.workspace.join("memory.json"),
+            self.home.join("memory.json"),
+        ]
+    }
+    pub fn memories(&self, query: &str) -> Result<String> {
+        let mut out = String::new();
+        for file in self.memory_files() {
+            for item in read::<Vec<V>>(&file)? {
+                let line = format!(
+                    "{}  {}  {}\n",
+                    item["id"].as_str().unwrap_or(""),
+                    item["scope"].as_str().unwrap_or("workspace"),
+                    item["text"].as_str().unwrap_or("")
+                );
+                if line.to_lowercase().contains(&query.to_lowercase()) {
+                    out += &line
+                }
+            }
+        }
+        Ok(out)
+    }
+    pub fn memory(&self, op: &str, mut data: V) -> Result<String> {
+        for (i, file) in self.memory_files().iter().enumerate() {
+            let mut items: Vec<V> = read(file)?;
+            if op == "remember" {
+                if (data["scope"] == "global") != (i == 1) {
+                    continue;
+                }
+                let key = id();
+                data["id"] = json!(key);
+                ensure!(data["text"].is_string(), "Missing text");
+                items.push(data);
+                write(file, &items)?;
+                return Ok(key);
+            }
+            if let Some(pos) = items.iter().position(|x| x["id"] == data["id"]) {
+                if op == "forget" {
+                    items.remove(pos);
+                } else {
+                    ensure!(data["text"].is_string(), "Missing text");
+                    items[pos]["text"] = data["text"].clone();
+                }
+                write(file, &items)?;
+                return Ok("Memory updated".into());
+            }
+        }
+        bail!("Unknown memory")
+    }
+    pub fn changes(&self, key: &str) -> Result<Vec<Change>> {
+        valid(key)?;
+        read(&self.workspace.join(format!("{key}-changes.json")))
+    }
+    pub(super) fn record(&self, key: &str, c: Change) -> Result<()> {
+        let mut changes = self.changes(key)?;
+        changes.push(c);
+        write(
+            &self.workspace.join(format!("{key}-changes.json")),
+            &changes,
+        )
+    }
+    pub fn undo(&self, key: &str, turn: bool) -> Result<String> {
+        let mut list = self.changes(key)?;
+        let last = list.last().context("Nothing to undo")?.turn.clone();
+        let mut count = 0;
+        while let Some(c) = list.last() {
+            if count > 0 && (!turn || c.turn != last) {
+                break;
+            }
+            let path = self.path(&c.path)?;
+            ensure!(
+                fs::read_to_string(&path)? == c.after,
+                "File changed since edit. Refusing to overwrite {}",
+                path.display()
+            );
+            if let Some(old) = &c.before {
+                fs::write(&path, old)?
+            } else {
+                fs::remove_file(path)?
+            }
+            list.pop();
+            count += 1;
+            write(&self.workspace.join(format!("{key}-changes.json")), &list)?;
+        }
+        Ok(format!("Undid {count} edit(s)"))
+    }
+    pub(super) fn path(&self, rel: impl AsRef<Path>) -> Result<PathBuf> {
+        let p = self.root.join(rel);
+        ensure!(
+            p.starts_with(&self.root)
+                && !p
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir)),
+            "Outside workspace"
+        );
+        let mut prefix = self.root.clone();
+        for c in p.strip_prefix(&self.root)?.components() {
+            prefix.push(c);
+            ensure!(
+                !prefix.is_symlink() && c.as_os_str() != ".git",
+                "Protected path"
+            )
+        }
+        ensure!(!p.starts_with(&self.home), "Private Ultron state");
+        Ok(p)
+    }
+}
