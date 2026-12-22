@@ -15,8 +15,17 @@ fn normalized(name: &str) -> String {
     name.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+// A concurrently spawned process can briefly inherit a file descriptor.
+// Unlock explicitly instead of relying on the last descriptor closing.
+pub(super) struct Lease(File);
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl Store {
-    pub(super) fn turn_lock(&self, key: &str) -> Result<File> {
+    pub(super) fn turn_lock(&self, key: &str) -> Result<Lease> {
         valid(key)?;
         let dir = self.home.join("locks");
         fs::create_dir_all(&dir)?;
@@ -28,9 +37,9 @@ impl Store {
             .open(dir.join(key))?;
         file.try_lock()
             .context("This conversation is busy in another window")?;
-        Ok(file)
+        Ok(Lease(file))
     }
-    fn profile_lock(&self) -> Result<File> {
+    fn profile_lock(&self) -> Result<Lease> {
         let file = File::options()
             .read(true)
             .write(true)
@@ -38,7 +47,7 @@ impl Store {
             .truncate(false)
             .open(self.home.join(".history.lock"))?;
         file.lock()?;
-        Ok(file)
+        Ok(Lease(file))
     }
     fn session_path(&self, key: &str) -> Result<PathBuf> {
         valid(key)?;
