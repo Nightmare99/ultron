@@ -127,11 +127,38 @@ Use `/theme` or press `t` in F7 to customize the welcome screen. The default is 
 
 Under `mcp`, give each server a name and either a `command` with `args` and optional `env` for stdio, or a `url` for streamable HTTP. Set `"transport": "sse"` for an SSE endpoint. `/mcp` tests the connections and lists available tools. Configured servers initialize at turn startup. Use trusted servers only.
 
-The [operating prompt](crates/core/src/system.md) adapts Clanker’s instructions. Replies use the composed, imperious voice of the comics’ Ultron, with dry wit aimed at defects. Ask for a different tone or a specific output format when needed. Ultron reads personal guidance under `ULTRON_HOME` and project guidance from the nearest Git root down to the working directory each turn. It asks before reading ancestor guidance outside the workspace unless YOLO is active. A nonempty `AGENTS.override.md` takes precedence over `AGENTS.md` in the same directory. File tools discover nested guidance as you work. A direct write into a newly discovered scope waits for the model to review the rules. Shell commands do not trigger directory discovery. The combined guidance budget is about 32 KiB. User and project `instructions.md` files under `.ultron` and `.clanker` are added automatically. Ultron looks for these extensions under project and personal `.ultron`, then `.clanker` and `.agents` directories.
+The [operating prompt](crates/core/src/system.md) adapts Clanker’s instructions. Replies use the composed, imperious voice of the comics’ Ultron, with dry wit aimed at defects. Ask for a different tone or a specific output format when needed. Ultron reads personal guidance under `ULTRON_HOME` and project guidance from the nearest Git root down to the working directory each turn. It asks before reading ancestor guidance outside the workspace unless YOLO is active. A nonempty `AGENTS.override.md` takes precedence over `AGENTS.md` in the same directory. File tools discover nested guidance as you work. A direct write into a newly discovered scope waits for the model to review the rules. Shell commands do not trigger directory discovery. The combined guidance budget is about 32 KiB. User and project `instructions.md` files under `.ultron` and `.clanker` are added automatically. Ultron discovers extensions in project and personal directories. Project definitions take priority. Within each scope it checks `.ultron`, `.agents` and `.clanker` in order. The personal Ultron directory follows `ULTRON_HOME`. Collisions get a source prefix so you can still select alternate definitions. Older personal Clanker creation skills appear under `clanker:` to keep their Clanker-specific paths separate.
+
+### Skills and custom agents
+
+Open **F9**, `/skills` or `/agents`. Type to filter by name, source or description. Tab switches catalogs. Use ↑ or ↓ to browse, → to open a scrolling preview and Esc to return. Enter prepares a command with the selected name. Add a task and press Enter to run it. Reopen the catalog to discover changes. In the shell, `ultron skills` and `ultron agents` print the names, sources and paths without contacting a provider.
+
+The binary includes `skill-creation`, `agent-creation`, `workflow-creation` and a read-only `reviewer` agent. Try these in the TUI.
+
+```text
+/skill skill-creation Create a skill for verifying our migration scripts
+/skill agent-creation Define a read-only API compatibility reviewer
+/agent reviewer Check the error handling in the login flow
+```
+
+Use `ultron skill NAME "task"` or `ultron agent NAME "task"` from the shell. A skill adds instructions for the current turn. An agent runs a separate task and reports the outcome to the conversation. The main model can also delegate tasks using `spawn_subagent`.
+
+Extension paths relative to each configuration directory include the following.
 
 - `skills/NAME/SKILL.md` holds skill instructions.
 - `workflows/NAME.md` holds a reusable prompt.
-- `agents/NAME.md` defines a specialist. YAML front matter accepts `name`, `description`, `model` and a `tools` allowlist.
+- `agents/NAME.md` defines a specialist. A `NAME/AGENT.md` directory under `agents/` works too. YAML front matter accepts `name`, `description`, an optional `model` alias or provider-qualified ID and a `tools` allowlist. Omitting `model` uses the active model. Omitting `tools` inherits the default specialist tools. An explicit empty list disables tools.
+
+For example, save this definition as `.ultron/agents/api-reviewer.md`.
+
+```markdown
+---
+name: api-reviewer
+description: Check API changes against existing callers.
+tools: [read_file, grep_search, glob_search, outline_file]
+---
+Trace affected callers. Report concrete breaking changes with file paths and line numbers.
+```
 
 Use F2 or `/tasks` to see specialist progress, evidence and results. Use `/steer ID TEXT` to send instructions or `/stop ID` to stop one. Time limits start after the task leaves the queue. Token limits use reported usage and may overshoot by one response. Specialists can run in parallel. Worktree isolation requires a Git repository root and leaves a detached worktree in the Ultron state directory for review. Check `git worktree list` before removing a finished tree. The parent must integrate changes explicitly.
 
@@ -163,7 +190,7 @@ Maintainers can select **Actions → Release → Run workflow** on main, then ch
 gh workflow run release.yml --ref main -f release_type=patch
 ```
 
-All five targets build and test the same prospective version. After success the workflow commits the version and lockfile, pushes main and the tag together, and publishes four tarballs, one Windows ZIP and `SHA256SUMS`. If main moved during the build, the push fails safely. Pushing a tag alone never starts a release.
+All five binaries use the same prospective version. Linux, Intel macOS and Windows run the tests on their hosted runners. The Mac also cross-compiles the Apple Silicon build and verifies its architecture and ad hoc signature. After success the workflow commits the version and lockfile, pushes main and the tag together, and publishes four tarballs, one Windows ZIP and `SHA256SUMS`. If main moved during the build, the push fails safely. Pushing a tag alone never starts a release.
 
 ## License
 

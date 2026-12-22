@@ -27,8 +27,6 @@ jobs:
             platform: linux-amd64
           - os: ubuntu-24.04-arm
             platform: linux-arm64
-          - os: macos-15
-            platform: darwin-arm64
           - os: macos-15-intel
             platform: darwin-amd64
           - os: windows-latest
@@ -66,6 +64,27 @@ jobs:
             target/release/ultron
             target/release/ultron.exe
             target/release/LICENSE
+          if-no-files-found: error
+          retention-days: 7
+
+      # One Mac builds both architectures, independent of ARM runner capacity.
+      - name: Cross-build Apple Silicon
+        if: matrix.platform == 'darwin-amd64'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin
+          dir=target/aarch64-apple-darwin/release
+          lipo "$dir/ultron" -verify_arch arm64
+          codesign --force --sign - "$dir/ultron"
+          codesign --verify "$dir/ultron"
+          cp LICENSE "$dir/"
+      - uses: actions/upload-artifact@v7
+        if: matrix.platform == 'darwin-amd64'
+        with:
+          name: ultron-darwin-arm64
+          path: |
+            target/aarch64-apple-darwin/release/ultron
+            target/aarch64-apple-darwin/release/LICENSE
           if-no-files-found: error
           retention-days: 7
 
