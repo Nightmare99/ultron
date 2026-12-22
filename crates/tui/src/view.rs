@@ -330,6 +330,24 @@ fn blend(base: Color, ink: Color, amount: f32) -> Color {
     Color::Rgb(ch(r, x), ch(g, y), ch(b, z))
 }
 
+pub(super) fn result_text(tool: &str, raw: &str) -> String {
+    let mut text = raw.replace('\t', "    ");
+    text.retain(|ch| !ch.is_control() || ch == '\n');
+    if text.trim().is_empty() || tool.starts_with("todo_") && text.trim() == "[]" {
+        return match tool {
+            "grep_search" | "glob_search" => "No matches",
+            "list_directory" => "Empty directory",
+            "read_file" => "No text in the selected range",
+            "outline_file" => "No declarations found",
+            "todo_read" | "todo_write" | "todo_update" => "No tasks",
+            "subagent_status" => "No specialist tasks",
+            _ => "Completed without output",
+        }
+        .into();
+    }
+    text
+}
+
 fn format_entry(
     name: &str,
     text: &str,
@@ -342,6 +360,8 @@ fn format_entry(
     if let Some(tool) = result
         && !text.starts_with("Error")
     {
+        let clean = result_text(tool, text);
+        let text = clean.as_str();
         if matches!(tool, "recall" | "list_memories") {
             let mut results = text.lines();
             for result in results.by_ref().take(5) {
@@ -386,8 +406,23 @@ fn format_entry(
                     &mut lines,
                 );
             }
+        } else {
+            let mut truncated = false;
+            let mut rows = text.lines().filter(|row| !row.trim().is_empty());
+            for row in rows.by_ref().take(4) {
+                let preview = fit(row, width.saturating_sub(4).saturating_mul(2));
+                let clipped = preview.len() < row.len();
+                truncated |= clipped;
+                wrap(
+                    Line::from(format!("  {preview}{}", if clipped { "…" } else { "" })).fg(p.sub),
+                    width as usize,
+                    &mut lines,
+                );
+            }
+            if truncated || rows.next().is_some() {
+                lines.push(Line::from("  … F3 activity").fg(accent));
+            }
         }
-        // Even when output is hidden, the result closes its tool's activity block.
         lines.push(Line::default());
         return lines;
     }
@@ -1065,6 +1100,29 @@ mod tests {
                 compact_line(phase, None, width, CYAN)
             );
         }
+    }
+    #[test]
+    fn every_visible_tool_has_a_result_or_an_empty_state() {
+        let palette = Palette::new(&Default::default());
+        for tool in ultron_core::builtin_tools().chain(["mcp_sample"]) {
+            if matches!(
+                tool,
+                "notify" | "ask_user" | "write_file" | "edit_file" | "append_file"
+            ) {
+                continue;
+            }
+            for sample in ["ready", "", "  ", "Error: failed"] {
+                let rows = format_entry(&format!("↳ {tool}"), sample, 80, CYAN, &palette);
+                let shown = rows.iter().map(ToString::to_string).collect::<String>();
+                assert!(!shown.trim().is_empty(), "{tool}");
+                if !sample.trim().is_empty() {
+                    assert!(shown.contains(sample), "{tool} {shown}");
+                }
+            }
+        }
+        assert_eq!(result_text("grep_search", ""), "No matches");
+        assert_eq!(result_text("todo_read", "[]"), "No tasks");
+        assert!(!result_text("execute_shell", "ok\x1b[31m").contains('\x1b'));
     }
     #[test]
     fn severity_has_distinct_tints_and_neutral_defaults() {

@@ -997,6 +997,38 @@ mod tests {
         assert!(result.is_err());
         assert!(!t.app.store.root.join("demo").exists());
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn status_and_kill_report_actual_process_state() {
+        let (_dir, mut turn) = fixture();
+        turn.app.yolo = true;
+        let (tx, mut rx) = channel();
+        turn.tx = tx;
+        let task = dispatch(
+            &turn,
+            "bash_background",
+            json!({"command":"sleep 60","name":"demo"}),
+        )
+        .await
+        .unwrap();
+        let key = task.strip_prefix("job_id: ").unwrap();
+        for (tool, expected) in [
+            ("bash_status", "running"),
+            ("bash_kill", "stopped"),
+            ("bash_status", "stopped"),
+        ] {
+            let out = list(&turn)
+                .into_iter()
+                .find(|t| t.name() == tool)
+                .unwrap()
+                .call(json!({"job_id":key}).to_string())
+                .await
+                .unwrap();
+            assert!(out.contains("demo") && out.contains(expected));
+            assert!(matches!(rx.try_recv(),Ok(Event::Tool(n,id)) if n==tool && id==key));
+            assert!(matches!(rx.try_recv(),Ok(Event::Result(n,body)) if n==tool && body==out));
+        }
+    }
     #[tokio::test]
     async fn background_job_captures_output() {
         let (_dir, mut t) = fixture();

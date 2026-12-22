@@ -1666,14 +1666,11 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(84, 28)).unwrap();
         a.event(Event::Tool("read_file".into(), "Cargo.toml".into()));
         term.draw(|f| view::render(f, &mut a)).unwrap();
-        a.event(Event::Result(
-            "read_file".into(),
-            "hidden file content".into(),
-        ));
+        a.event(Event::Result("read_file".into(), "file preview".into()));
         a.event(Event::Tool("list_directory".into(), "src".into()));
         a.event(Event::Result(
             "list_directory".into(),
-            "hidden directory".into(),
+            "directory preview".into(),
         ));
         a.command("/remember Use cargo test for this project".into())
             .unwrap();
@@ -1696,15 +1693,16 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {needle} in {rows:?}"))
         };
         let first = row("read_file");
-        assert_eq!(row("list_directory"), first + 2);
-        assert_eq!(row("Use cargo test"), first + 4);
-        assert_eq!(row("Saved to workspace memory"), first + 5);
-        assert_eq!(row("Checking results"), first + 8);
-        assert_eq!(row("Verification complete."), first + 12);
-        for n in [1, 3, 6, 7, 9, 10] {
+        assert_eq!(row("file preview"), first + 1);
+        assert_eq!(row("list_directory"), first + 3);
+        assert_eq!(row("directory preview"), first + 4);
+        assert_eq!(row("Use cargo test"), first + 6);
+        assert_eq!(row("Saved to workspace memory"), first + 7);
+        assert_eq!(row("Checking results"), first + 10);
+        assert_eq!(row("Verification complete."), first + 14);
+        for n in [2, 5, 8, 9, 11, 12] {
             assert!(rows[first + n].is_empty());
         }
-        assert!(!rows.iter().any(|r| r.contains("hidden")));
     }
     #[test]
     fn black_background_edge_to_edge_and_wheel_stays_inside() {

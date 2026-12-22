@@ -63,6 +63,7 @@ pub(super) struct Job {
     readers: Vec<std::thread::JoinHandle<()>>,
     _master: Option<Box<dyn portable_pty::MasterPty + Send>>,
     status: Option<u32>,
+    stop_requested: bool,
     label: String,
 }
 impl Drop for Job {
@@ -75,6 +76,7 @@ impl Drop for Job {
 }
 impl Job {
     fn terminate(&mut self) {
+        self.stop_requested = true;
         #[cfg(unix)]
         if let Some(pid) = self
             .child
@@ -148,6 +150,7 @@ impl Job {
                 output,
                 _master: Some(pair.master),
                 status: None,
+                stop_requested: false,
                 label,
             })
         } else {
@@ -183,6 +186,7 @@ impl Job {
                 readers,
                 _master: None,
                 status: None,
+                stop_requested: false,
                 label,
             })
         }
@@ -200,11 +204,20 @@ impl Job {
         Ok(self.status.is_some() && self.readers.iter().all(|r| r.is_finished()))
     }
     fn status_line(&self) -> String {
-        let state = self
-            .status
-            .map(|s| format!("exit {s}"))
-            .unwrap_or_else(|| "running".into());
+        let state = match (self.status, self.stop_requested) {
+            (Some(code), true) => format!("stopped · exit {code}"),
+            (None, true) => "stopping".into(),
+            (Some(code), false) => format!("exit {code}"),
+            (None, false) => "running".into(),
+        };
         format!("{} · {state}", clip(&self.label, 512))
+    }
+    fn status_report(&self, id: &str) -> String {
+        format!(
+            "{id} · {} · {} bytes",
+            self.status_line(),
+            self.output.lock().unwrap().total
+        )
     }
     fn report(&self) -> String {
         format!(
@@ -242,7 +255,7 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
         let mut lines = vec![];
         for (id, job) in jobs.lock().unwrap().iter_mut() {
             job.poll()?;
-            lines.push(format!("{id} · {}", job.status_line()));
+            lines.push(job.status_report(id));
         }
         return Ok(if lines.is_empty() {
             "No background jobs".into()
@@ -353,11 +366,20 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
         {
             let mut map = jobs.lock().unwrap();
             let job = map.get_mut(key).context("Unknown job")?;
+            job.poll()?;
+            if name == "bash_status" {
+                return Ok(job.status_report(key));
+            }
             if name == "bash_input" {
+                ensure!(job.status.is_none(), "Job already finished");
                 job.input(&input)?;
+                return Ok(format!(
+                    "Sent {} bytes · {}",
+                    input.len(),
+                    job.status_report(key)
+                ));
             }
             if name == "bash_output" {
-                job.poll()?;
                 let mut output = job.output.lock().unwrap();
                 let (next, body) = output.read(a["since_byte"].as_u64(), a["tail"].as_u64())?;
                 return Ok(format!(
@@ -366,10 +388,14 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
                     output.total
                 ));
             }
-            if name == "bash_kill" && job.status.is_none() {
-                job.terminate();
-            }
-            if job.poll()? || name != "bash_wait" || start.elapsed() >= limit {
+            if name == "bash_kill" {
+                if job.status.is_some() || start.elapsed() >= Duration::from_secs(2) {
+                    return Ok(job.status_report(key));
+                }
+                if !job.stop_requested {
+                    job.terminate();
+                }
+            } else if job.poll()? || name != "bash_wait" || start.elapsed() >= limit {
                 return Ok(job.report());
             }
         }
