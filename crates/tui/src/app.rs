@@ -40,7 +40,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("theme", "Change colors"),
     ("motion", "Toggle animation"),
     ("history", "List conversations"),
-    ("logs", "Show session activity"),
+    ("logs", "View diagnostic logs"),
     ("mcp", "Configured MCP servers"),
     ("config", "Show settings"),
     ("reload", "Restart in this session"),
@@ -504,7 +504,8 @@ impl App {
             "/agents" => self.panel("Subagents", self.b.agents()),
             "/mcp" => self.panel("MCP servers", self.b.settings.mcp.keys().cloned().collect::<Vec<_>>().join("\n")),
             "/config" => self.panel("Settings", format!("{}\nSession {}\nModel {}\nTheme {}\nMax turns {}\nShell approval {}\nRun ultron config to edit.", s.home.display(), self.b.session, self.b.model, self.b.settings.theme, self.b.settings.max_turns, !self.b.yolo)),
-            "/logs" => self.panel("Activity", self.log.iter().map(|(k, t)| format!("{k}\n{t}\n")).collect::<Vec<_>>().join("\n")),
+            "/logs"=>self.panel("Logs",self.b.logs()?),
+            "/transcript" => self.panel("Activity", self.log.iter().map(|(k, t)| format!("{k}\n{t}\n")).collect::<Vec<_>>().join("\n")),
             "/workflow" | "/skill" => {
                 let e = s.catalog(if cmd == "/skill" { "skills" } else { "workflows" }).remove(arg).context("No such entry")?;
                 if cmd == "/skill" { self.set(format!("Use the following skill from {}\n{}\n\nTask: ", e.path.display(), e.text)) } else { self.launch(format!("Execute this workflow in order:\n{}", e.text)) }
@@ -713,7 +714,16 @@ impl App {
             }
             K::F(5) => self.expanded = !self.expanded,
             K::F(i @ 1..=6) => self.command(
-                ["", "/help", "/agents", "/logs", "/changes", "", "/memories"][i as usize].into(),
+                [
+                    "",
+                    "/help",
+                    "/agents",
+                    "/transcript",
+                    "/changes",
+                    "",
+                    "/memories",
+                ][i as usize]
+                    .into(),
             )?,
             _ => {}
         }

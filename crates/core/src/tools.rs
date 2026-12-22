@@ -34,6 +34,7 @@ impl ToolDyn for Tool {
             .iter()
             .find_map(|k| a[k].as_str())
             .unwrap_or("");
+            t.app.log("INFO", &format!("tool {}", self.def.name));
             let visible = !matches!(self.def.name.as_str(), "notify" | "ask_user");
             if visible {
                 t.emit(Event::Tool(self.name(), clip(summary, 160)));
@@ -56,6 +57,10 @@ impl ToolDyn for Tool {
                 Ok(v) => clip(&v, 48000),
                 Err(e) => format!("Error: {e:#}"),
             };
+            if out.starts_with("Error:") {
+                t.app
+                    .log("ERROR", &format!("tool {} failed", self.def.name));
+            }
             if visible {
                 t.emit(Event::Result(self.name(), clip(&out, 4000)));
             }
@@ -72,13 +77,13 @@ const SPECS: &[(&str, &str, &str)] = &[
     ),
     (
         "read_file",
-        "Read numbered UTF-8 lines (one based)",
-        "file_path start_line? end_line?",
+        "Read numbered lines (one-based start/end or zero-based offset + limit). PDF pages example 1-4,7",
+        "file_path start_line? end_line? offset? limit? pages?",
     ),
     (
         "outline_file",
         "Find declarations and signatures",
-        "file_path",
+        "file_path max_depth?",
     ),
     (
         "write_file",
@@ -95,7 +100,7 @@ const SPECS: &[(&str, &str, &str)] = &[
     (
         "grep_search",
         "Search with a regex, respecting gitignore",
-        "pattern path? glob?",
+        "pattern path? glob? file_pattern? ignore_case? context?",
     ),
     (
         "glob_search",
@@ -129,7 +134,7 @@ const SPECS: &[(&str, &str, &str)] = &[
     (
         "todo_update",
         "Update one zero-based item by index or match",
-        "index? match? content? status?",
+        "index? match? content? status? active_form?",
     ),
     ("todo_read", "Read plan", ""),
     ("notify", "Send progress to user", "message"),
@@ -145,10 +150,10 @@ const SPECS: &[(&str, &str, &str)] = &[
     ("revise_memory", "Correct memory", "id text"),
     (
         "web_search",
-        "Search the web. Optional recency in days and site domain",
-        "query site? recency?",
+        "Search public pages. Recency d/w/m/y, domain in site, fetch_top 0–3",
+        "query site? recency? max_results? fetch_top?",
     ),
-    ("web_read", "Read URL as Markdown", "url"),
+    ("web_read", "Read URL as Markdown", "url max_length?"),
     ("load_skill", "Load SKILL.md", "name"),
     ("load_agent", "Load agent definition", "name"),
     (
@@ -182,12 +187,15 @@ pub fn list(t: &Turn) -> Vec<Box<dyn ToolDyn>> {
             }
             props[k] = match k {
                 "todos" => {
-                    json!({"type":"array","items":{"type":"object","properties":{"content":{"type":"string"},"status":{"type":"string"}},"required":["content","status"]}})
+                    json!({"type":"array","items":{"type":"object","properties":{"content":{"type":"string"},"active_form":{"type":"string"},"status":{"type":"string"}},"required":["content","status"]}})
                 }
-                "timeout" | "index" | "recency" | "start_line" | "end_line" => {
+                "offset" | "limit" | "max_depth" | "context" | "timeout" | "index"
+                | "max_results" | "fetch_top" | "max_length" | "start_line" | "end_line" => {
                     json!({"type":"integer"})
                 }
-                "auto" | "preview" | "pty" | "background" => json!({"type":"boolean"}),
+                "ignore_case" | "auto" | "preview" | "pty" | "background" => {
+                    json!({"type":"boolean"})
+                }
                 _ => json!({"type":"string"}),
             };
         }
@@ -245,12 +253,19 @@ fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
             let pattern = arg(a, "pattern")?;
             let grep = n == "grep_search";
             let re = if grep {
-                Some(regex::Regex::new(pattern)?)
+                Some(
+                    regex::RegexBuilder::new(pattern)
+                        .case_insensitive(a["ignore_case"] == true)
+                        .build()?,
+                )
             } else {
                 None
             };
             let glob = globset::Glob::new(if grep {
-                a["glob"].as_str().unwrap_or("**")
+                a["file_pattern"]
+                    .as_str()
+                    .or(a["glob"].as_str())
+                    .unwrap_or("**")
             } else {
                 pattern
             })?
@@ -274,9 +289,20 @@ fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
                         continue;
                     }
                     if let Ok(text) = fs::read_to_string(p) {
-                        for (i, line) in text.lines().enumerate() {
+                        let lines = text.lines().collect::<Vec<_>>();
+                        let ctx = a["context"].as_u64().unwrap_or(0).min(20) as usize;
+                        let mut sent = 0;
+                        for (i, line) in lines.iter().enumerate() {
                             if re.is_match(line) {
-                                out += &format!("{display}:{}: {}\n", i + 1, clip(line, 500));
+                                for (j, l) in lines
+                                    .iter()
+                                    .enumerate()
+                                    .take(i + 1 + ctx)
+                                    .skip(i.saturating_sub(ctx).max(sent))
+                                {
+                                    out += &format!("{display}:{}: {}\n", j + 1, clip(l, 500));
+                                    sent = j + 1;
+                                }
                                 if out.len() > 48000 {
                                     break;
                                 }
@@ -296,16 +322,27 @@ fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
                 path.is_file() && path.metadata()?.len() <= 8_000_000,
                 "Expected regular file under 8 MB"
             );
+            if path.extension().is_some_and(|x| x == "pdf") {
+                return outline::pdf(&path, a["pages"].as_str());
+            }
             let text = fs::read_to_string(&path)?;
-            let start = a["start_line"].as_u64().unwrap_or(1);
-            let end = a["end_line"].as_u64().unwrap_or(u64::MAX);
-            let symbols = regex::Regex::new(
-                r"^\s*(?:(?:pub(?:\(crate\))?|async|export|default|static|public|private|abstract)\s+)*(?:fn|impl|struct|trait|enum|def|class|function|interface|type|func|const|mod|#)\s+",
-            )?;
+            if n == "outline_file" {
+                return outline::outline(
+                    &path,
+                    &text,
+                    a["max_depth"].as_u64().unwrap_or(2).min(30),
+                );
+            }
+            let start = a["start_line"]
+                .as_u64()
+                .unwrap_or_else(|| a["offset"].as_u64().unwrap_or(0).saturating_add(1));
+            let end = a["end_line"].as_u64().unwrap_or_else(|| {
+                start
+                    .saturating_add(a["limit"].as_u64().unwrap_or(u64::MAX))
+                    .saturating_sub(1)
+            });
             for (i, line) in text.lines().enumerate() {
-                if (start..=end).contains(&(i as u64 + 1))
-                    && (n == "read_file" || symbols.is_match(line))
-                {
+                if (start..=end).contains(&(i as u64 + 1)) {
                     out += &format!("{:>4} │ {line}\n", i + 1);
                     if out.len() > 48000 {
                         break;
@@ -383,7 +420,7 @@ async fn dispatch(t: &Turn, n: &str, a: V) -> Result<String> {
                 .context("Not found")?;
             Ok(format!("{}\n{}", entry.path.display(), entry.text))
         }
-        "web_read" | "web_search" => web(t, n, &a).await,
+        "web_read" | "web_search" => web::run(n, &a).await,
         n if n.starts_with("bash_") || n == "execute_shell" => jobs::execute(t, n, &a).await,
         n if n.contains("subagent") => delegate(t, n, &a).await,
         n if n.starts_with("todo_") => {
@@ -398,14 +435,32 @@ async fn dispatch(t: &Turn, n: &str, a: V) -> Result<String> {
                     .map(|x| x as usize)
                     .or_else(|| list.iter().position(|v| v["content"] == a["match"]))
                     .context("No matching task")?;
+                if a["status"] == "in_progress" {
+                    for old in &mut list {
+                        if old["status"] == "in_progress" {
+                            old["status"] = json!("pending")
+                        }
+                    }
+                }
                 let item = list.get_mut(i).context("No such task")?;
-                for k in ["content", "status"] {
+                for k in ["content", "status", "active_form"] {
                     if a[k].is_string() {
                         item[k] = a[k].clone()
                     }
                 }
             }
             if n != "todo_read" {
+                ensure!(
+                    list.iter().filter(|v| v["status"] == "in_progress").count() <= 1,
+                    "Only one task can be in progress"
+                );
+                ensure!(
+                    list.iter().all(|v| matches!(
+                        v["status"].as_str(),
+                        Some("pending" | "in_progress" | "completed")
+                    )),
+                    "Invalid task status"
+                );
                 write(&path, &list)?
             }
             Ok(serde_json::to_string_pretty(&list)?)
@@ -413,73 +468,6 @@ async fn dispatch(t: &Turn, n: &str, a: V) -> Result<String> {
         _ => files(t, n, &a),
     }
 }
-async fn web(t: &Turn, n: &str, a: &V) -> Result<String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("Mozilla/5.0 Ultron/0.1")
-        .build()?;
-    let search = n == "web_search";
-    let req = if search {
-        let mut q = arg(a, "query")?.to_string();
-        if let Some(site) = a["site"].as_str() {
-            q += &format!(" site:{site}")
-        }
-        let df = match a["recency"].as_u64() {
-            Some(0..=1) => "d",
-            Some(2..=7) => "w",
-            Some(8..=31) => "m",
-            Some(_) => "y",
-            None => "",
-        };
-        client
-            .get("https://html.duckduckgo.com/html/")
-            .query(&[("q", q.as_str()), ("df", df)])
-    } else {
-        let url = reqwest::Url::parse(arg(a, "url")?)?;
-        ensure!(matches!(url.scheme(), "http" | "https"), "Expected HTTP(S)");
-        t.ask(format!("Fetch {url}?"), true).await?;
-        client.get(url)
-    };
-    let mut res = req.send().await?.error_for_status()?;
-    if res.status().is_redirection() {
-        return Ok(format!("Redirect to {:?}", res.headers().get("location")));
-    }
-    let mut buf = vec![];
-    while let Some(chunk) = res.chunk().await? {
-        buf.extend_from_slice(&chunk);
-        if buf.len() > 3_000_000 {
-            break;
-        }
-    }
-    let html = String::from_utf8_lossy(&buf);
-    if !search {
-        return Ok(htmd::convert(&html)?);
-    }
-    let doc = scraper::Html::parse_document(&html);
-    let mut out = String::new();
-    for node in doc
-        .select(&scraper::Selector::parse(".result__a").unwrap())
-        .take(10)
-    {
-        let href = node.value().attr("href").unwrap_or("");
-        let url = reqwest::Url::parse(&format!("https:{href}"))
-            .ok()
-            .and_then(|u| {
-                u.query_pairs()
-                    .find(|(k, _)| k == "uddg")
-                    .map(|(_, v)| v.into_owned())
-            })
-            .unwrap_or_else(|| href.into());
-        out += &format!("{}  {url}\n", node.text().collect::<String>());
-    }
-    ensure!(
-        !out.is_empty(),
-        "No results or search service blocked the request"
-    );
-    Ok(out)
-}
-
 pub struct Run {
     pub title: String,
     pub state: watch::Receiver<String>,

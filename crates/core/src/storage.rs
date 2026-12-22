@@ -16,6 +16,7 @@ pub struct ModelOptions {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub logging: Logging,
     pub model: String,
     pub models: BTreeMap<String, String>,
     pub effort: BTreeMap<String, String>,
@@ -43,6 +44,7 @@ impl Default for Settings {
             .into()
         });
         Self {
+            logging: Default::default(),
             model,
             models: Default::default(),
             effort: Default::default(),

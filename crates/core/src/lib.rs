@@ -20,6 +20,9 @@ use tokio::sync::{mpsc, oneshot};
 mod auth;
 mod imports;
 mod jobs;
+mod logging;
+mod outline;
+pub use logging::Logging;
 mod mcp;
 mod providers;
 mod storage;
@@ -229,6 +232,7 @@ impl Backend {
         auth::login(&self.store, provider, tx).await
     }
     pub async fn turn(&self, input: String, image: Option<Vec<u8>>, tx: Sender) -> Result<String> {
+        self.log("INFO", "turn started");
         let t = Turn {
             app: self.clone(),
             tx,
@@ -295,6 +299,7 @@ impl Backend {
         session.transcript.push(("Ultron".into(), reply.clone()));
         session.model = self.model.clone();
         self.store.save(&session)?;
+        self.log("INFO", "turn completed");
         Ok(reply)
     }
 }
@@ -314,3 +319,4 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+mod web;

@@ -337,24 +337,25 @@ fn format_entry(
                 lines.push(Line::from(fit(s, width)).fg(diff_color(s, p)))
             }
         } else if matches!(tool, "todo_write" | "todo_update" | "todo_read")
-            && let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(text) {
-                for item in items {
-                    let (symbol, tone) = match item["status"].as_str() {
-                        Some("completed") => ("✓", p.good),
-                        Some("in_progress") => ("◉", accent),
-                        _ => ("○", p.sub),
-                    };
-                    wrap(
-                        Line::from(format!(
-                            "  {symbol}  {}",
-                            item["content"].as_str().unwrap_or("")
-                        ))
-                        .fg(tone),
-                        width as usize,
-                        &mut lines,
-                    );
-                }
+            && let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(text)
+        {
+            for item in items {
+                let (symbol, tone) = match item["status"].as_str() {
+                    Some("completed") => ("✓", p.good),
+                    Some("in_progress") => ("◉", accent),
+                    _ => ("○", p.sub),
+                };
+                wrap(
+                    Line::from(format!(
+                        "  {symbol}  {}",
+                        item["content"].as_str().unwrap_or("")
+                    ))
+                    .fg(tone),
+                    width as usize,
+                    &mut lines,
+                );
             }
+        }
         return lines;
     }
     if name.starts_with('›') {
