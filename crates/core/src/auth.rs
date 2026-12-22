@@ -148,7 +148,7 @@ async fn device(tx: &Sender) -> Result<V> {
     let mut interval = v["interval"].as_u64().unwrap_or(5);
     loop {
         sleep(Duration::from_secs(interval)).await;
-        let r=send(client().post("https://github.com/login/oauth/access_token").json(&json!({"client_id":GH,"device_code":v["device_code"],"grant_type":"urn:ietf:params:oauth:grant-type:device_code"}))).await?;
+        let r = send(client().post("https://github.com/login/oauth/access_token").json(&json!({"client_id":GH,"device_code":v["device_code"],"grant_type":"urn:ietf:params:oauth:grant-type:device_code"}))).await?;
         match r["error"].as_str() {
             Some("authorization_pending") => continue,
             Some("slow_down") => interval += 5,
@@ -230,7 +230,12 @@ async fn browser(p: &str, tx: &Sender) -> Result<V> {
     ]);
     if google {
         let client_id = std::env::var("ANTIGRAVITY_CLIENT_ID").unwrap_or_else(|_| GOOGLE.into());
-        url.query_pairs_mut().extend_pairs([("client_id",client_id.as_str()),("access_type","offline"),("prompt","consent"),("scope","https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs")]);
+        url.query_pairs_mut().extend_pairs([
+            ("client_id", client_id.as_str()),
+            ("access_type", "offline"),
+            ("prompt", "consent"),
+            ("scope", "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs"),
+        ]);
     } else {
         url.query_pairs_mut().extend_pairs([
             ("client_id", OPENAI),
@@ -260,9 +265,9 @@ async fn browser(p: &str, tx: &Sender) -> Result<V> {
         let Ok(code) = callback(&line, path, &state) else {
             continue;
         };
-        let _=stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nReturn to Ultron to finish signing in.").await;
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nReturn to Ultron to finish signing in.").await;
         drop(stream);
-        return exchange(p,json!({}),json!({"code":code,"redirect_uri":redirect,"code_verifier":verifier,"grant_type":"authorization_code"})).await;
+        return exchange(p, json!({}), json!({"code":code,"redirect_uri":redirect,"code_verifier":verifier,"grant_type":"authorization_code"})).await;
     }
 }
 async fn cloud(v: &V, action: &str, body: V) -> Result<V> {

@@ -96,7 +96,7 @@ impl Server {
             let lines = BufReader::new(child.stdout.take().unwrap()).lines();
             Self::Pipe(Box::new(child), lines)
         };
-        server.rpc("initialize",json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ultron","version":env!("CARGO_PKG_VERSION")}})).await?;
+        server.rpc("initialize", json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ultron","version":env!("CARGO_PKG_VERSION")}})).await?;
         server.rpc("notifications/initialized", json!({})).await?;
         let list = server.rpc("tools/list", json!({})).await?;
         Ok((server, list))

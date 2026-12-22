@@ -349,7 +349,18 @@ impl Store {
                 "Protected path"
             )
         }
-        ensure!(!p.starts_with(&self.home), "Private Ultron state");
+        ensure!(
+            !p.starts_with(&self.home) || self.root.starts_with(self.home.join("trees")),
+            "Private Ultron state"
+        );
+        if let Some(file) = p.file_name().and_then(|s| s.to_str()) {
+            ensure!(
+                !matches!(file, ".env" | "id_rsa" | "id_ed25519" | ".netrc" | ".npmrc")
+                    && !file.ends_with(".pem")
+                    && (!file.starts_with(".env.") || file == ".env.example"),
+                "Protected secret file"
+            );
+        }
         Ok(p)
     }
 }

@@ -4045,6 +4045,7 @@ dependencies = [
  "image",
  "ratatui",
  "serde_json",
+ "tempfile",
  "textwrap",
  "tokio",
  "ultron-core",
@@ -4078,6 +4079,7 @@ dependencies = [
  "similar",
  "tempfile",
  "tokio",
+ "tokio-util",
  "uuid",
  "webbrowser",
 ]

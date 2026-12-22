@@ -35,7 +35,7 @@ impl ToolDyn for Tool {
             .find_map(|k| a[k].as_str())
             .unwrap_or("");
             t.emit(Event::Tool(self.name(), clip(summary, 160)));
-            let result = async {
+            let operation = async {
                 ensure!(!t.tx.is_closed(), "Cancelled");
                 if let Some(remote) = &self.remote {
                     t.ask(format!("Call {}?\n{a}", self.name()), true).await?;
@@ -43,8 +43,12 @@ impl ToolDyn for Tool {
                 } else {
                     dispatch(t, &self.def.name, a).await
                 }
-            }
-            .await;
+            };
+            let result = tokio::select! {
+                biased;
+                _=t.cancel.cancelled()=>return Ok("Cancelled".into()),
+                result=operation=>result,
+            };
             let out = match result {
                 Ok(v) => clip(&v, 48000),
                 Err(e) => format!("Error: {e:#}"),
@@ -475,7 +479,7 @@ pub struct Run {
     pub title: String,
     pub state: watch::Receiver<String>,
     steer: mpsc::UnboundedSender<String>,
-    abort: tokio::task::AbortHandle,
+    pub abort: tokio::task::AbortHandle,
 }
 async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
     let runs = &t.app.shared.runs;
@@ -489,6 +493,7 @@ async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
             .context("Unknown agent")?;
         let mut child = t.clone();
         child.child = true;
+        child.cancel = Default::default();
         child.app.session = id();
         child.id = id();
         let key = child.app.session.clone();
@@ -523,6 +528,7 @@ async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
             entry.text
         );
         let handle = tokio::spawn(async move {
+            let _cancel_on_drop = child.cancel.clone().drop_guard();
             let mut history = vec![];
             loop {
                 let result = child

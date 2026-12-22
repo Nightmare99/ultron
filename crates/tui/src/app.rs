@@ -238,6 +238,7 @@ impl App {
         if let Some((_, _, reply)) = self.question.take() {
             let _ = reply.send(s);
         }
+        self.scroll = 0;
         self.question = self.queue.pop_front();
         self.input = if self.question.is_none() {
             std::mem::take(&mut self.draft)
@@ -350,41 +351,88 @@ impl App {
         let arg = arg.trim();
         let s = self.b.store.clone();
         match cmd {
- "/exit"|"/quit"=>self.quit=true,
- "/reload"=>{self.quit=true;self.reload=true}
- "/clear"=>{self.b.reset(None)?;self.log.clear();self.tokens=0;self.png=None}
- "/help"=>{ let commands=COMMANDS.iter().map(|(k,v)|format!("/{k:<19} {v}")).collect::<Vec<_>>().join("\n");
- self.panel("Keyboard",format!("{}\n\n{commands}",include_str!("keys.txt"))) }
+            "/exit" | "/quit" => self.quit = true,
+            "/reload" => {
+                self.quit = true;
+                self.reload = true
+            }
+            "/clear" => {
+                self.b.reset(None)?;
+                self.log.clear();
+                self.tokens = 0;
+                self.png = None
+            }
+            "/help" => {
+                let commands = COMMANDS.iter().map(|(k, v)| format!("/{k:<19} {v}")).collect::<Vec<_>>().join("\n");
+                self.panel("Keyboard", format!("{}\n\n{commands}", include_str!("keys.txt")))
+            }
 
- "/model"|"/restore"|"/resume"|"/theme"|"/effort"|"/workflow"|"/skill"|"/import" if arg.is_empty()=>self.menu(cmd),
- "/model"=>{self.b.model=arg.into();self.b.settings.model=arg.into();s.configure(&self.b.settings)?;self.note(format!("Using {arg}"))}
- "/theme"=>{self.b.settings.theme=arg.into();s.configure(&self.b.settings)?;}
- "/motion"=>{self.motion = !self.motion;self.b.settings.motion=self.motion;s.configure(&self.b.settings)?;self.note(format!("Motion {}",if self.motion{"on"}else{"off"}))}
- "/effort"=>{if arg=="default"{self.b.settings.effort.remove(&self.b.model);}else{self.b.settings.effort.insert(self.b.model.clone(),arg.into());}s.configure(&self.b.settings)?;self.note(format!("Reasoning effort · {arg}"))}
- "/history"=>self.panel("Conversations",s.sessions()?.into_iter().map(|(k,t)|format!("{k}  {t}")).collect::<Vec<_>>().join("\n")),
- "/restore"|"/resume"=>{self.b.reset(Some(arg.into()))?;self.log=s.session(arg)?.transcript;self.tokens=0;}
- "/import"=>{
- if let Some((source,key))=arg.split_once(' '){let imported=s.import(source,key)?;self.b.reset(Some(imported.id))?;self.log=imported.transcript;}
- else{self.choices=s.imports(arg)?.into_iter().map(|(k,t)|(format!("/import {arg} {k}"),t)).collect();if self.choices.is_empty(){self.note("No sessions for this workspace".into())}}
- }
- "/memories"=>self.panel("Memories",s.memories(arg)?),
- "/remember" if !arg.is_empty()=>self.note(format!("Saved · {}",s.memory("remember",json!({"text":arg}))?)),
- "/forget"=>self.note(s.memory("forget",json!({"id":arg}))?),
- "/changes"=>self.panel("Changes   /undo · /undo turn",s.changes(&self.b.session)?.iter().rev().map(|c|c.diff()).collect()),
- "/undo"=>self.note(s.undo(&self.b.session,arg=="turn")?),
- "/agents"=>self.panel("Subagents",self.b.agents()),
- "/mcp"=>self.panel("MCP servers",self.b.settings.mcp.keys().cloned().collect::<Vec<_>>().join("\n")),
- "/config"=>self.panel("Settings",format!("{}\nSession {}\nModel {}\nTheme {}\nMax turns {}\nShell approval {}\nRun ultron config to edit.",s.home.display(),self.b.session,self.b.model,self.b.settings.theme,self.b.settings.max_turns,!self.b.yolo)),
- "/logs"=>self.panel("Activity",self.log.iter().map(|(k,t)|format!("{k}\n{t}\n")).collect::<Vec<_>>().join("\n")),
- "/workflow"|"/skill"=>{let e=s.catalog(if cmd=="/skill"{"skills"}else{"workflows"}).remove(arg).context("No such entry")?;
- if cmd=="/skill"{self.set(format!("Use the following skill from {}\n{}\n\nTask: ",e.path.display(),e.text))}
- else{self.launch(format!("Execute this workflow in order:\n{}",e.text))}}
- "/loop" if arg=="off"=>self.loop_goal=None,
- "/loop" if !arg.is_empty()=>{self.loop_goal=Some(arg.into());self.launch(arg.into())}
- "/compact"=>self.launch(text),
- _ if super::login(cmd).is_some()||!cmd.starts_with('/')=>self.launch(text),
- _=>bail!("Unknown or incomplete command. Try /help")
- }
+            "/model" | "/restore" | "/resume" | "/theme" | "/effort" | "/workflow" | "/skill" | "/import" if arg.is_empty() => self.menu(cmd),
+            "/model" => {
+                self.b.model = arg.into();
+                self.b.settings.model = arg.into();
+                s.configure(&self.b.settings)?;
+                self.note(format!("Using {arg}"))
+            }
+            "/theme" => {
+                self.b.settings.theme = arg.into();
+                s.configure(&self.b.settings)?;
+            }
+            "/motion" => {
+                self.motion = !self.motion;
+                self.b.settings.motion = self.motion;
+                s.configure(&self.b.settings)?;
+                self.note(format!("Motion {}", if self.motion { "on" } else { "off" }))
+            }
+            "/effort" => {
+                if arg == "default" {
+                    self.b.settings.effort.remove(&self.b.model);
+                } else {
+                    self.b.settings.effort.insert(self.b.model.clone(), arg.into());
+                }
+                s.configure(&self.b.settings)?;
+                self.note(format!("Reasoning effort · {arg}"))
+            }
+            "/history" => self.panel("Conversations", s.sessions()?.into_iter().map(|(k, t)| format!("{k}  {t}")).collect::<Vec<_>>().join("\n")),
+            "/restore" | "/resume" => {
+                self.b.reset(Some(arg.into()))?;
+                self.log = s.session(arg)?.transcript;
+                self.tokens = 0;
+            }
+            "/import" => {
+                if let Some((source, key)) = arg.split_once(' ') {
+                    let imported = s.import(source, key)?;
+                    self.b.reset(Some(imported.id))?;
+                    self.log = imported.transcript;
+                } else {
+                    self.choices = s.imports(arg)?.into_iter().map(|(k, t)| (format!("/import {arg} {k}"), t)).collect();
+                    if self.choices.is_empty() {
+                        self.note("No sessions for this workspace".into())
+                    }
+                }
+            }
+            "/memories" => self.panel("Memories", s.memories(arg)?),
+            "/remember" if !arg.is_empty() => self.note(format!("Saved · {}", s.memory("remember", json!({"text":arg}))?)),
+            "/forget" => self.note(s.memory("forget", json!({"id":arg}))?),
+            "/changes" => self.panel("Changes   /undo · /undo turn", s.changes(&self.b.session)?.iter().rev().map(|c| c.diff()).collect()),
+            "/undo" => self.note(s.undo(&self.b.session, arg == "turn")?),
+            "/agents" => self.panel("Subagents", self.b.agents()),
+            "/mcp" => self.panel("MCP servers", self.b.settings.mcp.keys().cloned().collect::<Vec<_>>().join("\n")),
+            "/config" => self.panel("Settings", format!("{}\nSession {}\nModel {}\nTheme {}\nMax turns {}\nShell approval {}\nRun ultron config to edit.", s.home.display(), self.b.session, self.b.model, self.b.settings.theme, self.b.settings.max_turns, !self.b.yolo)),
+            "/logs" => self.panel("Activity", self.log.iter().map(|(k, t)| format!("{k}\n{t}\n")).collect::<Vec<_>>().join("\n")),
+            "/workflow" | "/skill" => {
+                let e = s.catalog(if cmd == "/skill" { "skills" } else { "workflows" }).remove(arg).context("No such entry")?;
+                if cmd == "/skill" { self.set(format!("Use the following skill from {}\n{}\n\nTask: ", e.path.display(), e.text)) } else { self.launch(format!("Execute this workflow in order:\n{}", e.text)) }
+            }
+            "/loop" if arg == "off" => self.loop_goal = None,
+            "/loop" if !arg.is_empty() => {
+                self.loop_goal = Some(arg.into());
+                self.launch(arg.into())
+            }
+            "/compact" => self.launch(text),
+            _ if super::login(cmd).is_some() || !cmd.starts_with('/') => self.launch(text),
+            _ => bail!("Unknown or incomplete command. Try /help"),
+        }
         Ok(())
     }
     fn paste(&mut self) -> Result<()> {
@@ -411,11 +459,13 @@ impl App {
             self.quit = true;
             return Ok(());
         }
-        if k.code == K::PageUp {
+        if k.code == K::PageUp && self.panel.is_none() && self.question.is_none()
+            || k.code == K::PageDown && (self.panel.is_some() || self.question.is_some())
+        {
             self.scroll = self.scroll.saturating_add(8);
             return Ok(());
         }
-        if k.code == K::PageDown {
+        if matches!(k.code, K::PageDown | K::PageUp) {
             self.scroll = self.scroll.saturating_sub(8);
             return Ok(());
         }
@@ -438,6 +488,7 @@ impl App {
         {
             if let Some(task) = self.task.take() {
                 task.abort();
+                self.b.stop_agents();
                 self.loop_goal = None;
                 self.question = None;
                 self.queue.clear();

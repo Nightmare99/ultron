@@ -233,7 +233,12 @@ fn encode(
                         UserContent::Image(i) => {
                             if let DocumentSourceKind::Base64(data) = &i.data {
                                 let uri = format!("data:image/png;base64,{data}");
-                                blocks.push(match w{Google=>json!({"inlineData":{"mimeType":"image/png","data":data}}),Claude=>json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}}),Chat=>json!({"type":"image_url","image_url":{"url":uri}}),Responses=>json!({"type":"input_image","image_url":uri})})
+                                blocks.push(match w {
+                                    Google => json!({"inlineData":{"mimeType":"image/png","data":data}}),
+                                    Claude => json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}}),
+                                    Chat => json!({"type":"image_url","image_url":{"url":uri}}),
+                                    Responses => json!({"type":"input_image","image_url":uri}),
+                                })
                             }
                         }
                         UserContent::ToolResult(t) => {
@@ -248,12 +253,12 @@ fn encode(
                                     }
                                 })
                                 .collect::<String>();
-                            match w{
- Chat=>messages.push(json!({"role":"tool","tool_call_id":t.id,"content":result})),
- Responses=>messages.push(json!({"type":"function_call_output","call_id":t.id,"output":result})),
- Google=>blocks.push(json!({"functionResponse":{"name":names.get(&t.id),"response":{"output":result}}})),
- Claude=>blocks.push(json!({"type":"tool_result","tool_use_id":t.id,"content":result})),
- }
+                            match w {
+                                Chat => messages.push(json!({"role":"tool","tool_call_id":t.id,"content":result})),
+                                Responses => messages.push(json!({"type":"function_call_output","call_id":t.id,"output":result})),
+                                Google => blocks.push(json!({"functionResponse":{"name":names.get(&t.id),"response":{"output":result}}})),
+                                Claude => blocks.push(json!({"type":"tool_result","tool_use_id":t.id,"content":result})),
+                            }
                         }
                         _ => {}
                     }
@@ -274,12 +279,18 @@ fn encode(
                         AssistantContent::ToolCall(t) => {
                             let f = &t.function;
                             names.insert(t.id.clone(), f.name.clone());
-                            match w{
- Chat=>calls.push(json!({"type":"function","id":t.id,"function":{"name":f.name,"arguments":f.arguments.to_string()}})),
- Responses=>messages.push(json!({"type":"function_call","call_id":t.id,"name":f.name,"arguments":f.arguments.to_string()})),
- Claude=>blocks.push(json!({"type":"tool_use","id":t.id,"name":f.name,"input":f.arguments})),
- Google=>{let mut item=json!({"functionCall":{"name":f.name,"args":f.arguments}});if let Some(sig)=&t.signature{item["thoughtSignature"]=json!(sig)}blocks.push(item)}
- }
+                            match w {
+                                Chat => calls.push(json!({"type":"function","id":t.id,"function":{"name":f.name,"arguments":f.arguments.to_string()}})),
+                                Responses => messages.push(json!({"type":"function_call","call_id":t.id,"name":f.name,"arguments":f.arguments.to_string()})),
+                                Claude => blocks.push(json!({"type":"tool_use","id":t.id,"name":f.name,"input":f.arguments})),
+                                Google => {
+                                    let mut item = json!({"functionCall":{"name":f.name,"args":f.arguments}});
+                                    if let Some(sig) = &t.signature {
+                                        item["thoughtSignature"] = json!(sig)
+                                    }
+                                    blocks.push(item)
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -304,10 +315,19 @@ fn encode(
             })
         }
     }
-    let tools:Vec<_>=r.tools.iter().map(|t|{
- let f=json!({"name":t.name,"description":t.description,"parameters":t.parameters});
- match w{Claude=>json!({"name":t.name,"description":t.description,"input_schema":t.parameters}),Google=>f,Chat=>json!({"type":"function","function":f}),Responses=>json!({"type":"function","name":t.name,"description":t.description,"parameters":t.parameters})}
- }).collect();
+    let tools: Vec<_> = r
+        .tools
+        .iter()
+        .map(|t| {
+            let f = json!({"name":t.name,"description":t.description,"parameters":t.parameters});
+            match w {
+                Claude => json!({"name":t.name,"description":t.description,"input_schema":t.parameters}),
+                Google => f,
+                Chat => json!({"type":"function","function":f}),
+                Responses => json!({"type":"function","name":t.name,"description":t.description,"parameters":t.parameters}),
+            }
+        })
+        .collect();
     let mut b = match w {
         Chat => {
             messages.insert(0, json!({"role":"system","content":system}));

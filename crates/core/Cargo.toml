@@ -27,3 +27,4 @@ webbrowser="1"
 serde_yaml="0.9"
 portable-pty="0.9"
 rusqlite={version="0.38",features=["bundled"]}
+tokio-util="0.7"

@@ -58,7 +58,7 @@ impl Store {
     pub fn imports(&self, source: &str) -> Result<Vec<(String, String)>> {
         if source == "opencode" {
             let db = db()?;
-            let mut stmt=db.prepare("SELECT id,title FROM session WHERE parent_id IS NULL AND directory=? ORDER BY time_updated DESC")?;
+            let mut stmt = db.prepare("SELECT id,title FROM session WHERE parent_id IS NULL AND directory=? ORDER BY time_updated DESC")?;
             return Ok(stmt
                 .query_map([self.root.to_string_lossy()], |r| {
                     Ok((r.get(0)?, r.get(1)?))
@@ -128,7 +128,7 @@ impl Store {
         };
         if source == "opencode" {
             let db = db()?;
-            let mut stmt=db.prepare("SELECT m.data,p.data FROM message m JOIN part p ON p.message_id=m.id JOIN session s ON s.id=m.session_id WHERE m.session_id=? AND s.directory=? ORDER BY m.time_created,m.id,p.time_created,p.id")?;
+            let mut stmt = db.prepare("SELECT m.data,p.data FROM message m JOIN part p ON p.message_id=m.id JOIN session s ON s.id=m.session_id WHERE m.session_id=? AND s.directory=? ORDER BY m.time_created,m.id,p.time_created,p.id")?;
             let mut rows = stmt.query([key, &self.root.to_string_lossy()])?;
             while let Some(r) = rows.next()? {
                 let m: V = serde_json::from_str(&r.get::<_, String>(0)?)?;

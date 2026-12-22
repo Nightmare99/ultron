@@ -19,3 +19,6 @@ axum = "0.8"
 webbrowser = "1"
 uuid = {version="1", features=["v4"]}
 textwrap = "0.16"
+
+[dev-dependencies]
+tempfile.workspace=true
