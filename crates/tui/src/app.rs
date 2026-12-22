@@ -271,6 +271,9 @@ pub async fn start(b: Backend, no_motion: bool) -> Result<()> {
         }
         Ok(())
     })();
+    if let Some(task) = a.task.take() {
+        task.abort();
+    }
     a.b.stop_agents();
     drop(capture);
     ratatui::restore();
@@ -996,7 +999,10 @@ impl App {
                 self.accepting = false;
                 self.loop_goal = None;
                 self.panel = None;
-                self.question = None;
+                if self.question.take().is_some() {
+                    let draft = std::mem::take(&mut self.draft);
+                    self.set(draft);
+                }
                 self.queue.clear();
                 self.note("Interrupted".into())
             } else {

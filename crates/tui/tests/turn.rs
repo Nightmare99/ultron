@@ -65,7 +65,13 @@ fn streaming_round_trip_edit_restore_undo() {
                 .unwrap()
                 .contains("You are ULTRON")
         );
-        assert!(req["tools"].as_array().unwrap().len() > 25);
+        let tools = req["tools"].as_array().unwrap();
+        for name in include_str!("clanker-tools.txt").lines() {
+            assert!(
+                tools.iter().any(|t| t["function"]["name"] == name),
+                "Missing {name}"
+            );
+        }
         if step > 0 {
             assert_eq!(
                 req["messages"].as_array().unwrap().last().unwrap()["role"],
@@ -100,9 +106,39 @@ fn streaming_round_trip_edit_restore_undo() {
         fs::read_to_string(root.join("sample.txt")).unwrap(),
         "after"
     );
-    let s = Store::new(root.clone(), home).unwrap();
+    let s = Store::new(root.clone(), home.clone()).unwrap();
     let key = s.sessions().unwrap().remove(0).0;
     assert_eq!(s.session(&key).unwrap().transcript.len(), 2);
+    let other = tmp.path().join("another-repo");
+    fs::create_dir(&other).unwrap();
+    let run = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_ultron"))
+            .args(args)
+            .current_dir(&other)
+            .env("ULTRON_HOME", &home)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    };
+    run(&["--resume", &key, "--rename", "A named conversation"]);
+    let saved = run(&["--history"]);
+    assert!(saved.contains("A named conversation"));
+    let other_store = Store::new(other.clone(), home.clone()).unwrap();
+    let mut b = ultron_core::Backend::open(other_store).unwrap();
+    b.reset(Some("A NAMED CONVERSATION".into())).unwrap();
+    assert_eq!(b.session, key);
+    let restored = b.store.session("A named conversation").unwrap();
+    assert_eq!(restored.transcript[1].1, "Done.");
+    assert_eq!(b.store.command_history().unwrap(), vec!["change file"]);
+    assert!(b.store.undo(&key, true).is_err());
+    assert!(fs::read_dir(&other).unwrap().next().is_none());
+    assert!(home.join("sessions").join(format!("{key}.json")).is_file());
+    assert!(!root.join(".ultron").exists());
     s.undo(&key, true).unwrap();
     assert_eq!(
         fs::read_to_string(root.join("sample.txt")).unwrap(),

@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
 pub(super) struct Job {
+    pub owner: String,
     child: Box<dyn Child + Sync>,
     stdin: Option<Box<dyn Write + Send>>,
     output: Arc<Mutex<Vec<u8>>>,
@@ -83,6 +84,7 @@ impl Job {
             let stdin = Some(pair.master.take_writer()?);
             let readers = vec![capture(pair.master.try_clone_reader()?)];
             Ok(Self {
+                owner: String::new(),
                 child,
                 stdin,
                 readers,
@@ -117,6 +119,7 @@ impl Job {
                 .take()
                 .map(|v| Box::new(v) as Box<dyn Write + Send>);
             Ok(Self {
+                owner: String::new(),
                 child: Box::new(child),
                 stdin,
                 output,
@@ -225,6 +228,7 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
         }
         if name == "bash_background" {
             let key = id();
+            job.owner = turn.id.clone();
             jobs.lock().unwrap().insert(key.clone(), job);
             if a["timeout"].is_u64() {
                 let shared = Arc::downgrade(&turn.app.shared);

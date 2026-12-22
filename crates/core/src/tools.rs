@@ -523,6 +523,7 @@ mod tests {
                 id: id(),
                 progress: None,
                 followups: Default::default(),
+                evidence: Default::default(),
                 cancel: Default::default(),
             },
         )
@@ -671,5 +672,23 @@ mod tests {
         assert!(t.app.shell_approved());
         t.app.reset(None).unwrap();
         assert!(!t.app.shell_approved());
+    }
+    #[test]
+    fn interrupted_turn_retains_the_prompt_and_tool_evidence() {
+        let (_dir, t) = fixture();
+        let lease = t.app.store.turn_lock(&t.app.session).unwrap();
+        assert!(t.app.store.turn_lock(&t.app.session).is_err());
+        let guard = sessions::TurnGuard {
+            turn: &t,
+            input: "Review the parser",
+            saved: false,
+        };
+        t.emit(Event::Tool("read_file".into(), "parser.rs".into()));
+        drop(guard);
+        drop(lease);
+        let session = t.app.store.session("Review the parser").unwrap();
+        assert_eq!(session.history.len(), 2);
+        assert!(session.transcript.last().unwrap().1.contains("parser.rs"));
+        assert!(t.app.store.turn_lock(&t.app.session).is_ok());
     }
 }

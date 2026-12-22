@@ -16,6 +16,20 @@ fn normalized(name: &str) -> String {
 }
 
 impl Store {
+    pub(super) fn turn_lock(&self, key: &str) -> Result<File> {
+        valid(key)?;
+        let dir = self.home.join("locks");
+        fs::create_dir_all(&dir)?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(key))?;
+        file.try_lock()
+            .context("This conversation is busy in another window")?;
+        Ok(file)
+    }
     fn profile_lock(&self) -> Result<File> {
         let file = File::options()
             .read(true)
@@ -204,6 +218,58 @@ impl Store {
             write(&self.home.join("history.json"), &list)?;
         }
         Ok(())
+    }
+}
+
+/// A cancelled Rig future can leave unpaired tool calls. Preserve the last
+/// complete history plus a plain text interruption record for the next turn.
+pub(super) struct TurnGuard<'a> {
+    pub turn: &'a Turn,
+    pub input: &'a str,
+    pub saved: bool,
+}
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        if self.saved {
+            return;
+        }
+        let t = self.turn;
+        t.cancel.cancel();
+        let b = &t.app;
+        if let Ok(mut jobs) = b.shared.jobs.lock() {
+            jobs.retain(|_, j| j.owner != t.id);
+        }
+        let Ok(mut session) = b.store.load_or_new(&b.session) else {
+            return;
+        };
+        let mut interrupted =
+            "Turn interrupted or failed. Check the workspace before continuing.".to_string();
+        if let Ok(notes) = t.evidence.lock() {
+            for line in notes.iter().rev().take(32).rev() {
+                interrupted.push('\n');
+                interrupted.push_str(line);
+            }
+        }
+        session.history.push(Message::user(self.input));
+        session
+            .transcript
+            .push(("You".into(), self.input.to_owned()));
+        if let Ok(messages) = t.followups.lock() {
+            for msg in messages.iter() {
+                session.history.push(Message::user(msg.clone()));
+                session.transcript.push(("You".into(), msg.clone()));
+            }
+        }
+        session
+            .history
+            .push(Message::assistant(interrupted.clone()));
+        session.transcript.push(("Ultron".into(), interrupted));
+        session.model = b.model.clone();
+        if b.store.save(&session).is_err() {
+            b.log("ERROR", "could not save interrupted turn");
+        } else {
+            b.log("WARNING", "saved interrupted turn");
+        }
     }
 }
 

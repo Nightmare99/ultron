@@ -85,6 +85,7 @@ struct Turn {
     id: String,
     progress: Option<Arc<Mutex<agents::Progress>>>,
     followups: Arc<Mutex<Vec<String>>>,
+    evidence: Arc<Mutex<Vec<String>>>,
     cancel: tokio_util::sync::CancellationToken,
 }
 impl Turn {
@@ -100,6 +101,18 @@ impl Turn {
     fn emit(&self, e: Event) {
         if self.progress.is_some() && matches!(e, Event::Tool(..) | Event::Result(..)) {
             return;
+        }
+        match &e {
+            Event::Tool(name, args) => self
+                .evidence
+                .lock()
+                .unwrap()
+                .push(format!("Started {name} {}", clip(args, 120))),
+            Event::Result(name, result) => self.evidence.lock().unwrap().push(format!(
+                "Returned {name} {}",
+                clip(result.lines().next().unwrap_or(""), 120)
+            )),
+            _ => {}
         }
         let _ = self.tx.send(e);
     }
@@ -305,9 +318,11 @@ impl Backend {
             id: id(),
             progress: None,
             followups: Default::default(),
+            evidence: Default::default(),
             cancel: Default::default(),
         };
         let _cancel_on_drop = t.cancel.clone().drop_guard();
+        let _lease = self.store.turn_lock(&self.session)?;
         let mut session = self.store.load_or_new(&self.session)?;
         let compact = input == "/compact";
         let mut history = session.history.clone();
@@ -343,6 +358,11 @@ impl Backend {
                 return Ok(summary);
             }
         }
+        let mut guard = sessions::TurnGuard {
+            turn: &t,
+            input: &input,
+            saved: false,
+        };
         let mut content = vec![UserContent::text(input.clone())];
         if let Some(bytes) = image {
             content.push(UserContent::image_base64(
@@ -361,7 +381,7 @@ impl Backend {
                 None,
             )
             .await?;
-        session.transcript.push(("You".into(), input));
+        session.transcript.push(("You".into(), input.clone()));
         for msg in t.followups.lock().unwrap().iter() {
             history.insert(history.len().saturating_sub(1), Message::user(msg.clone()));
             session.transcript.push(("You".into(), msg.clone()));
@@ -370,6 +390,7 @@ impl Backend {
         session.transcript.push(("Ultron".into(), reply.clone()));
         session.model = self.model.clone();
         self.store.save(&session)?;
+        guard.saved = true;
         self.log("INFO", "turn completed");
         Ok(reply)
     }
