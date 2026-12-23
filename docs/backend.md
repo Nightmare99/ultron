@@ -31,6 +31,8 @@ async fn submit(agent: Backend, prompt: String) -> anyhow::Result<String> {
 
 Use `Store::new(project, profile)` with absolute paths to avoid changing the process working directory. Use `Backend::open(store)` to start and `reset(Some(session_id))` to resume. Pass encoded PNG bytes as the optional second argument of `turn`. `Backend::login` uses the same channel for browser and device-code progress.
 
+Handle `Event::Thinking(delta)` as ephemeral display text. Combine adjacent chunks and start a new block when switching to or from `Event::Text`. Never append it to the answer, saved transcript or prompt. Providers can omit these events entirely. Compaction requests and subagent previews do not send them to the main conversation.
+
 Use `Event::Usage(input, output)` for the total tokens consumed on each provider call. `Event::CacheUsage { read, written }` gives the cache breakdown when available. Both values are already counted in input. Cache metadata belongs only in outgoing native Messages requests. Preserve tool order and the stable system prefix when adding context.
 
 Render `Event::Result` for successful, empty and failed calls. Long results can use an inline preview and an activity view. Questions and notifications have dedicated events. Successful file operations emit `Event::FileChange` with counts, numbered lines and preview state. Use `Change::review()` to display a stored edit in full. The model receives the unified diff.

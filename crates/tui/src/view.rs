@@ -356,6 +356,43 @@ fn format_entry(
     p: &Palette,
 ) -> Vec<Line<'static>> {
     let mut lines = vec![];
+    if name == "Thinking" {
+        let rail = blend(p.sub, accent, 0.26);
+        let inner = width.saturating_sub(3).max(1);
+        // Bound the live preview even when a provider streams a long trace.
+        let start = text.ceil_char_boundary(text.len().saturating_sub(4096));
+        let clean = text[start..].trim().replace('\t', "    ");
+        let options = tui_markdown::Options::new(Markdown(rail)).table_width(inner);
+        for row in clean.lines() {
+            if row.trim().is_empty() {
+                lines.push(Line::default());
+                continue;
+            }
+            for line in tui_markdown::from_str_with_options(row, &options).lines {
+                wrap(line, inner as usize, &mut lines);
+            }
+        }
+        let hidden = lines.len().saturating_sub(5);
+        let mut header = Line::from(vec![
+            Span::styled("╭  ", rail),
+            Span::styled("Thinking", p.sub).bold(),
+        ]);
+        if hidden > 0 || start > 0 {
+            lines.drain(..hidden);
+            header.push_span(Span::styled("   ·   F3 full text", p.sub));
+        }
+        for line in &mut lines {
+            for span in &mut line.spans {
+                span.style.fg = Some(p.sub);
+                span.style.bg = None;
+            }
+            line.spans
+                .insert(0, Span::styled("│  ", blend(p.panel, rail, 0.55)));
+        }
+        lines.insert(0, header);
+        lines.push(Line::default());
+        return lines;
+    }
     let result = name.strip_prefix("↳ ");
     if let Some(tool) = result
         && !text.starts_with("Error")
@@ -1059,6 +1096,12 @@ pub fn render(f: &mut Frame, a: &mut App) {
             "{mark}  {}  {}s    ^C interrupt",
             if a.loop_goal.is_some() {
                 "Loop"
+            } else if a
+                .log
+                .last()
+                .is_some_and(|(role, _)| matches!(role.as_str(), "Thinking" | "You"))
+            {
+                "Thinking"
             } else {
                 "Working"
             },

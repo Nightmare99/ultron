@@ -1,5 +1,6 @@
 //! Rig drives the multi-turn/tool loop. Each completion consumes the provider
 //! SSE stream here so UI events and final Rig messages share one decoder.
+mod thinking;
 use super::*;
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
@@ -28,6 +29,24 @@ enum Wire {
     Google,
 }
 use Wire::*;
+
+fn protocol(provider: &str, endpoint: &str, info: &V) -> Wire {
+    match provider {
+        "chatgpt" | "responses" => Responses,
+        "copilot" if endpoint == "responses" => Responses,
+        "copilot" if endpoint == "chat" => Chat,
+        "copilot"
+            if info["supported_endpoints"].as_array().is_some_and(|a| {
+                a.iter().any(|s| s == "/responses") && !a.iter().any(|s| s == "/chat/completions")
+            }) =>
+        {
+            Responses
+        }
+        "anthropic" => Claude,
+        "antigravity" => Google,
+        _ => Chat,
+    }
+}
 
 impl CompletionModel for Model {
     type Client = Self;
@@ -127,22 +146,7 @@ impl Model {
                 "Unsupported effort {selected}. Choose /effort default or edit the model."
             );
         }
-        let wire = match p {
-            "chatgpt" | "responses" => Responses,
-            "copilot" if options.endpoint == "responses" => Responses,
-            "copilot" if options.endpoint == "chat" => Chat,
-            "copilot"
-                if info["supported_endpoints"].as_array().is_some_and(|a| {
-                    a.iter().any(|s| s == "/responses")
-                        && !a.iter().any(|s| s == "/chat/completions")
-                }) =>
-            {
-                Responses
-            }
-            "anthropic" => Claude,
-            "antigravity" => Google,
-            _ => Chat,
-        };
+        let wire = protocol(p, &options.endpoint, info);
         let suffix = if wire == Responses {
             "responses"
         } else {
@@ -268,7 +272,50 @@ impl Model {
             body["parallel_tool_calls"] = json!(false);
             body["reasoning"]["context"] = json!("all_turns");
         }
-        let res = req.json(&body).send().await?;
+        // Save only the small optional settings for a pre-stream retry.
+        // Duplicating the entire history here could include several images.
+        let fallback = if !summary && self.turn.progress.is_none() {
+            let previous = match wire {
+                Responses => body["reasoning"].clone(),
+                Google => body["request"]["generationConfig"].clone(),
+                _ => V::Null,
+            };
+            if thinking::request(wire, &self.name, info, &mut body) {
+                req.try_clone().map(|req| (req, previous))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut res = req.json(&body).send().await?;
+        if matches!(res.status().as_u16(), 400 | 403 | 422)
+            && let Some((fallback, previous)) = fallback
+        {
+            let status = res.status();
+            let msg = res.text().await.unwrap_or_default().to_ascii_lowercase();
+            if compaction::overflow(&msg) {
+                bail!("Provider context length exceeded ({status})")
+            }
+            ensure!(
+                ["summary", "summaries", "thinking", "thoughts"]
+                    .iter()
+                    .any(|word| msg.contains(word)),
+                "Provider rejected request ({status})"
+            );
+            let (parent, key) = match wire {
+                Responses => (&mut body, "reasoning"),
+                Google => (&mut body["request"], "generationConfig"),
+                Claude => (&mut body, "thinking"),
+                Chat => unreachable!(),
+            };
+            if previous.is_null() {
+                parent.as_object_mut().unwrap().remove(key);
+            } else {
+                parent[key] = previous;
+            }
+            res = fallback.json(&body).send().await?;
+        }
         if matches!(res.status().as_u16(), 400 | 413 | 422) {
             let status = res.status();
             let error = res.text().await.unwrap_or_default();
@@ -297,6 +344,10 @@ impl Model {
                 bail!("Provider context length exceeded")
             }
             let delta = response.feed(wire, &v)?;
+            let thinking = std::mem::take(&mut response.thinking.visible);
+            if !summary && self.turn.progress.is_none() && !thinking.is_empty() {
+                self.turn.emit(Event::Thinking(thinking));
+            }
             if !summary && !delta.is_empty() {
                 if let Some(p) = &self.turn.progress {
                     let mut p = p.lock().unwrap();
@@ -311,6 +362,18 @@ impl Model {
             }
         }
         ensure!(response.finished, "Stream interrupted before completion");
+        let tail = response.thinking.finish();
+        response.text += &tail;
+        if !summary && self.turn.progress.is_none() {
+            if !response.thinking.visible.is_empty() {
+                self.turn.emit(Event::Thinking(std::mem::take(
+                    &mut response.thinking.visible,
+                )));
+            }
+            if !tail.is_empty() {
+                self.turn.emit(Event::Text(tail));
+            }
+        }
         self.turn
             .emit(Event::Usage(response.input, response.output));
         if !summary && self.turn.progress.is_none() && response.input > 0 {
@@ -583,6 +646,7 @@ struct Replay {
 }
 #[derive(Default)]
 struct Decoder {
+    thinking: thinking::Thinking,
     replay: Replay,
     text: String,
     calls: BTreeMap<u64, Call>,
@@ -607,8 +671,12 @@ impl Decoder {
         let index = v["index"].as_u64().unwrap_or(0);
         let usage = match w {
             Chat => {
-                let choice = &v["choices"][0];
-                let d = &choice["delta"];
+                let chunk = v
+                    .get("chunk")
+                    .filter(|c| c["choices"].is_array())
+                    .unwrap_or(v);
+                let choice = &chunk["choices"][0];
+                let d = choice.get("delta").unwrap_or(&choice["message"]);
                 for field in ["reasoning_text", "reasoning_opaque", "reasoning_content"] {
                     if let Some(part) = d[field].as_str() {
                         self.replay
@@ -618,7 +686,7 @@ impl Decoder {
                             .push_str(part);
                     }
                 }
-                delta += d["content"].as_str().unwrap_or("");
+                delta = self.thinking.chat(d);
                 if let Some(arr) = d["tool_calls"].as_array() {
                     for t in arr {
                         let c = self
@@ -639,9 +707,10 @@ impl Decoder {
                     );
                     self.finished = true
                 }
-                &v["usage"]
+                &chunk["usage"]
             }
             Responses => {
+                self.thinking.responses(v);
                 if kind == "response.output_text.delta" {
                     delta += v["delta"].as_str().unwrap_or("")
                 }
@@ -676,6 +745,10 @@ impl Decoder {
                             Some("thinking" | "redacted_thinking")
                         ) =>
                     {
+                        if v["content_block"]["type"] == "thinking" {
+                            self.thinking.visible +=
+                                v["content_block"]["thinking"].as_str().unwrap_or("");
+                        }
                         self.replay.blocks.push(v["content_block"].clone());
                     }
                     "content_block_start" if v["content_block"]["type"] == "tool_use" => {
@@ -691,13 +764,18 @@ impl Decoder {
                     }
                     "content_block_delta" => {
                         let d = &v["delta"];
-                        if let Some(block) = self.replay.blocks.last_mut() {
+                        if let Some(block) = self.replay.blocks.last_mut()
+                            && block["type"] == "thinking"
+                        {
+                            self.thinking.visible += d["thinking"].as_str().unwrap_or("");
                             for k in ["thinking", "signature"] {
                                 if let Some(chunk) = d[k].as_str() {
-                                    let mut value =
-                                        block[k].take().as_str().unwrap_or("").to_owned();
-                                    value.push_str(chunk);
-                                    block[k] = V::String(value);
+                                    if !block[k].is_string() {
+                                        block[k] = V::String(String::new());
+                                    }
+                                    if let V::String(value) = &mut block[k] {
+                                        value.push_str(chunk);
+                                    }
                                 }
                             }
                         }
@@ -725,6 +803,7 @@ impl Decoder {
                 if let Some(parts) = c["content"]["parts"].as_array() {
                     for part in parts {
                         if part["thought"] == true {
+                            self.thinking.visible += part["text"].as_str().unwrap_or("");
                             self.replay.blocks.push(part.clone());
                             continue;
                         }

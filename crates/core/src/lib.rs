@@ -73,6 +73,8 @@ pub enum Event {
     Context(ContextUsage),
     Notification(Level, String),
     Text(String),
+    /// Provider-supplied display text. Never part of the answer or persisted history.
+    Thinking(String),
     FollowUp(String),
     Notice(String),
     FileChange(FileUpdate),

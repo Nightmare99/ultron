@@ -194,12 +194,30 @@ async fn main() -> Result<()> {
     } else {
         tokio::spawn(run(b, cmd, None, tx))
     };
+    let mut showing_thinking = false;
     loop {
         let event = tokio::select! {
         e=rx.recv()=>e.context("Agent closed")?,
         _=tokio::signal::ctrl_c()=>{task.abort();bail!("Interrupted")}
         };
+        if showing_thinking && !matches!(event, Event::Thinking(_)) {
+            eprintln!();
+            showing_thinking = false;
+        }
         match event {
+            Event::Thinking(text) => {
+                use std::io::IsTerminal;
+                if io::stderr().is_terminal() {
+                    if !showing_thinking {
+                        eprint!("  Thinking  ");
+                        showing_thinking = true;
+                    }
+                    eprint!(
+                        "{}",
+                        text.replace(|c: char| c.is_control() && c != '\n' && c != '\t', "")
+                    );
+                }
+            }
             Event::Text(text) => {
                 print!("{text}");
                 io::stdout().flush()?

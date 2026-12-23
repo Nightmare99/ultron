@@ -441,6 +441,20 @@ impl App {
         self.log.push(("Ultron ·".into(), s));
         self.streaming = false
     }
+    fn stream(&mut self, label: &str, delta: String) {
+        if delta.is_empty() {
+            return;
+        }
+        if self.streaming
+            && let Some((last, text)) = self.log.last_mut()
+            && last == label
+        {
+            text.push_str(&delta);
+        } else {
+            self.log.push((label.into(), delta));
+        }
+        self.streaming = true;
+    }
     fn event(&mut self, e: Event) {
         match e {
             Event::FollowUp(text) => {
@@ -448,13 +462,8 @@ impl App {
                 self.streaming = false;
                 self.log.push(("You".into(), text));
             }
-            Event::Text(delta) => {
-                if !self.streaming {
-                    self.log.push(("Ultron".into(), String::new()));
-                    self.streaming = true
-                }
-                self.log.last_mut().unwrap().1 += &delta;
-            }
+            Event::Thinking(delta) => self.stream("Thinking", delta),
+            Event::Text(delta) => self.stream("Ultron", delta),
             Event::FileChange(update) => {
                 self.streaming = false;
                 if self
@@ -1349,6 +1358,7 @@ impl App {
         {
             if let Some(task) = self.task.take() {
                 task.abort();
+                self.streaming = false;
                 self.compacting = None;
                 self.b.stop_agents();
                 self.pending.clear();
@@ -1848,6 +1858,39 @@ mod tests {
         }
         assert_eq!(rx.try_recv().unwrap(), "a, b");
         assert!(a.history.is_empty());
+    }
+    #[test]
+    fn thinking_stream_is_separate_and_long_previews_keep_the_latest_lines() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (_dir, mut a) = fixture();
+        a.event(Event::Thinking(
+            "First\nSecond\nThird\nFourth\nFifth\n".into(),
+        ));
+        a.event(Event::Thinking("**Final** note".into()));
+        a.event(Event::Text("The ".into()));
+        a.event(Event::Text("answer".into()));
+        assert_eq!(a.log.len(), 2);
+        assert_eq!(a.log[0].0, "Thinking");
+        assert_eq!(a.log[1], ("Ultron".into(), "The answer".into()));
+        for width in [36, 84] {
+            let mut term = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            term.draw(|f| view::render(f, &mut a)).unwrap();
+            let b = term.backend().buffer();
+            let rows: Vec<String> = (0..24)
+                .map(|y| (0..width).map(|x| b[(x, y)].symbol()).collect())
+                .collect();
+            let text = rows.join("\n");
+            assert!(
+                text.contains("Thinking") && text.contains("F3 full text"),
+                "{text}"
+            );
+            assert!(text.contains("Final note") && !text.contains("First"));
+            assert!(text.contains("The answer") && !text.contains("**"));
+            let y = rows.iter().position(|r| r.contains("Final note")).unwrap() as u16;
+            assert_eq!(b[(3, y)].fg, view::SUB);
+        }
+        a.command("/transcript".into()).unwrap();
+        assert!(a.panel.unwrap().1.contains("First"));
     }
     #[test]
     fn tool_activity_has_one_gap_and_a_visible_memory_receipt() {

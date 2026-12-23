@@ -398,6 +398,7 @@ fn catalogue(provider: &str, data: &V) -> Result<V> {
             "context_window",
             "input_token_limit",
             "supported_reasoning_levels",
+            "supports_reasoning_summaries",
             "display_name",
         ] {
             if let Some(value) = m.get(k) {

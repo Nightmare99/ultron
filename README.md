@@ -71,6 +71,12 @@ Open **F8**, `/settings`, `/config` or `ultron config` for terminal settings. Us
 
 **Account integrations are experimental.** They follow Clanker's client protocols. Provider-side access rules, supported models, headers and streaming formats can change. The Google integration is unofficial. Clanker's login notice reports account bans. Supply `ANTIGRAVITY_CLIENT_SECRET` for the installed OAuth client and set `ANTIGRAVITY_CLIENT_ID` if you use a different registration. When a checkout of Clanker sits beside Ultron at build time, the local build reuses Clanker’s public installed-app registration. Standalone builds require the environment variable. Ultron keeps personal logins separate. Login discovers models and stores the account locally. Remove a cached login with `ultron logout chatgpt`, `ultron logout copilot` or `ultron logout antigravity`. Disconnecting clears local data only.
 
+### Thinking in the terminal
+
+When a provider sends readable thinking or a reasoning summary, Ultron streams it in a muted **Thinking** section. The latest five lines stay visible. Press **F3** to read the full text during the current session. Providers that expose only encrypted state or token counts show a working indicator. The display depends on the model, endpoint, account permissions and effort setting.
+
+Ultron separates thinking from the answer, including on Copilot Claude tool calls. Signed reasoning data stays in the active provider exchange. Thinking previews are temporary and excluded from saved transcripts and forks. Single-prompt mode keeps stdout for the answer and shows thinking only on an interactive stderr.
+
 ### Configuring models without leaving the terminal
 
 Open **F7** or `/model`. Press `/` to filter, Enter to select, `a` to add, `e` to edit or `d` to remove local settings. Press `r` on an account model to refresh its catalog. You can also run `/refresh chatgpt`, `/refresh copilot` or `/refresh antigravity`. The CLI equivalent is `ultron refresh chatgpt`.
