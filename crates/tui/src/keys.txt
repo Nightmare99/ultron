@@ -11,7 +11,7 @@ F2 tasks   F3 history   F4 changes
 F5 composer   F6 memories
 F7 models   F8 settings   /theme appearance
 F9 skills   Tab switch to agents
-$name or /name   use a skill with optional task text
+$          complete a skill name, then add optional text
 Ctrl R     search earlier inputs
 Alt ↑ ↓    recall while a menu is open
 Drag       copy terminal text

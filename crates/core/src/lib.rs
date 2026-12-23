@@ -431,7 +431,7 @@ impl Backend {
         } else if let Some(command) = input.strip_prefix("/skill ") {
             Some(self.store.invocation("skills", command)?)
         } else if let Some(command) = input
-            .strip_prefix(['$', '/'])
+            .strip_prefix('$')
             .filter(|v| !v.starts_with(char::is_whitespace))
         {
             self.store.invocation("skills", command).ok()

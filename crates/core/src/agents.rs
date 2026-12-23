@@ -513,7 +513,7 @@ mod integration {
         });
         let (tx, _rx) = channel();
         let answer = app
-            .turn("/skill fixture-skill Check it".into(), None, tx.clone())
+            .turn("$fixture-skill Check it".into(), None, tx.clone())
             .await
             .unwrap();
         assert_eq!(answer, "Final report.");

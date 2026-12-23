@@ -83,7 +83,7 @@ For remote access, `ultron openai-login --manual --no-browser` accepts the compl
 | Review and undo | `/changes`, `/undo` or `/undo turn`. Ultron checks the current file against recorded output before restoring it. In F4, use ← and → to select an edit. Press u twice to undo it or t twice to undo the turn. The inline preview shows numbered lines and counts for the entire file. F4 opens the complete diff for recorded file-tool edits. |
 | Manage context | `/compact`, `/history`, `/restore`, `/clear` or `/import`. Import reads local Codex, Claude Code, Copilot CLI or OpenCode conversations for the workspace. It imports prose and omits tool payloads. |
 | Work with memory | `/remember TEXT`, `/remember global TEXT`, `/memories QUERY`, `/revise ID TEXT`, `/forget ID`. A successful save shows the memory title, scope and ID. Search titles and contents with F6 or `/memories QUERY`. All keywords must match, in any order. The agent can save comma-separated tags, filter by tag, and limit recall and list results. Revisions preserve prior values locally until the memory is deleted. Removing a memory leaves earlier conversation records intact. Memories default to the workspace. |
-| Adjust behavior | `/effort`, `/theme`, `/motion`, `/config`, `/mcp`, `/workflow`, `/skill`. Effort support depends on the selected model. |
+| Adjust behavior | `/effort`, `/theme`, `/motion`, `/config`, `/mcp`, `/workflow`, `/skills`. Effort support depends on the selected model. |
 | Send follow-ups | Submit text during a running turn. Ultron queues it until the next model call or starts another turn when the current reply finishes. |
 | Answer a question | ↑ and ↓ select, Space toggles multiple selections, Enter confirms and Esc cancels when allowed. Shell approval defaults to No. |
 | View output | Markdown replies support headings, emphasis, lists, tables and highlighted code. Notifications render Markdown once in a padded gray panel with emoji removed. A colored edge and subtle tint distinguish info, success, warning and error levels. Info always uses cyan, even when you change the app accent. Customize the base gray under `/theme` → Notification bg. Each visible tool has a result preview, including empty searches and stopped jobs. F3 opens the longer activity log. `/logs` shows recent diagnostic entries. |
@@ -141,12 +141,12 @@ The [operating prompt](crates/core/src/system.md) adapts Clanker’s instruction
 
 Open **F9**, `/skills` or `/agents`. Type to filter by name, source or description. Tab switches catalogs. Use ↑ or ↓ to browse, → to open a scrolling preview and Esc to return. Enter prepares a command with the selected name. Add a task and press Enter to run it. Reopen the catalog to discover changes. In the shell, `ultron skills` and `ultron agents` print the names, sources and paths without contacting a provider.
 
-Start a prompt with `$name` or `/name` to invoke a skill directly. Tab completes its name. Press Enter to use the skill on its own, or append a task. The slash menu gives built-in commands priority. Use `$name` or `/skill name` if a skill shares a command name. Quote dollar-prefixed prompts in a shell, for example `ultron '$skill-creation Build a code review checklist'`.
+Type `$` at the beginning of a prompt to list available skills. Keep typing to filter, use ↑ or ↓ to choose a skill, and press Tab to complete its name. Add optional task text and press Enter to run it. The slash menu lists commands. Quote dollar-prefixed prompts in a shell, for example `ultron '$skill-creation Build a code review checklist'`.
 
 The binary includes `skill-creation`, `agent-creation`, `workflow-creation` and a read-only `reviewer` agent. Try these in the TUI.
 
 ```text
-/skill-creation Create a skill for verifying our migration scripts
+$skill-creation Create a skill for verifying our migration scripts
 $agent-creation Define a read-only API compatibility reviewer
 /agent reviewer Check the error handling in the login flow
 ```

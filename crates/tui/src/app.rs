@@ -31,7 +31,6 @@ const COMMANDS: &[(&str, &str)] = &[
     ("undo", "Undo the last file edit"),
     ("compact", "Summarize conversation context"),
     ("skills", "Browse skills"),
-    ("skill", "Use a skill"),
     ("agent", "Run a specialist"),
     ("workflow", "Run a saved prompt"),
     ("agents", "Browse available agents"),
@@ -675,14 +674,14 @@ impl App {
         }
         let (cmd, q) = self.input.split_once(' ').unwrap_or((&self.input, ""));
         if !self.input.contains(' ') {
-            let sigil = &cmd[..1];
             let prefix = cmd[1..].to_lowercase();
-            if sigil == "/" {
+            if cmd.starts_with('/') {
                 self.choices = COMMANDS
                     .iter()
                     .filter(|(n, _)| n.starts_with(&prefix))
                     .map(|(n, d)| (format!("/{n}"), d.to_string()))
                     .collect();
+                return;
             }
             let skills = self.skill_names.get_or_insert_with(|| {
                 self.b
@@ -695,13 +694,9 @@ impl App {
             self.choices.extend(
                 skills
                     .iter()
-                    .filter(|(name, _)| {
-                        name.to_lowercase().starts_with(&prefix)
-                            && (sigil == "$"
-                                || !COMMANDS.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)))
-                    })
+                    .filter(|(name, _)| name.to_lowercase().starts_with(&prefix))
                     .map(|(name, description)| {
-                        (format!("{sigil}{name}"), format!("Skill · {description}"))
+                        (format!("${name}"), format!("Skill · {description}"))
                     }),
             );
         } else {
@@ -712,14 +707,13 @@ impl App {
                     .into_iter()
                     .map(|m| (m, String::new()))
                     .collect(),
-                "/workflow" | "/skill" | "/agent" => {
+                "/workflow" | "/agent" => {
                     if cmd != "/workflow" && q.contains(' ') {
                         return;
                     }
                     self.b
                         .store
                         .catalog(match cmd {
-                            "/skill" => "skills",
                             "/agent" => "agents",
                             _ => "workflows",
                         })
@@ -1079,18 +1073,16 @@ impl App {
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
-            "/skill" | "/agent" => {
-                let agents = cmd == "/agent";
-                let kind = if agents { "agents" } else { "skills" };
-                if agents && self.png.is_some() {
+            "/agent" => {
+                if self.png.is_some() {
                     bail!("Agent tasks accept text only. Remove the attachment first.")
                 }
                 if arg.is_empty() {
-                    self.library = Some(library::Library::new(&self.b, agents, ""));
-                } else if agents && s.entry(kind, arg).is_ok() {
+                    self.library = Some(library::Library::new(&self.b, true, ""));
+                } else if s.entry("agents", arg).is_ok() {
                     self.set(format!("{cmd} {arg} "));
                 } else {
-                    s.invocation(kind, arg)?;
+                    s.invocation("agents", arg)?;
                     self.launch(text);
                 }
             }
@@ -1112,7 +1104,6 @@ impl App {
             )),
             "/compact" => self.launch(text),
             _ if super::login(cmd).is_some() || !cmd.starts_with('/') => self.launch(text),
-            _ if s.invocation("skills", &text[1..]).is_ok() => self.launch(text),
             _ => bail!("Unknown or incomplete command. Try /help"),
         }
         Ok(())
@@ -1220,7 +1211,7 @@ impl App {
                 library::Action::Use(prefix) => {
                     self.library = None;
                     if self.task.is_none() {
-                        let draft = if self.input.starts_with('/') {
+                        let draft = if self.input.starts_with(['/', '$']) {
                             String::new()
                         } else {
                             self.input.clone()
@@ -1464,7 +1455,7 @@ impl App {
                 }
                 let mut text = self.input.trim().to_string();
                 if let Some((choice, _)) = self.choices.get(self.selected)
-                    && !self.choices.iter().any(|(c, _)| c == &text)
+                    && (text.starts_with('$') || !self.choices.iter().any(|(c, _)| c == &text))
                     && (!text.contains(' ')
                         || self.input.ends_with(' ')
                         || !self.input.starts_with("/model "))
@@ -1513,15 +1504,28 @@ mod tests {
         let dir = a.b.store.root.join(".ultron/skills/test");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("SKILL.md"), "---\nname: model\n---\nTest").unwrap();
-        for prefix in ["/", "$"] {
-            a.set(String::new());
-            a.insert(&format!("{prefix}skill-creat"));
-            press(&mut a, K::Tab);
-            assert_eq!(a.input, format!("{prefix}skill-creation "));
-            a.insert("build something");
-            assert!(a.choices.is_empty());
-            assert!(a.input.ends_with("build something"));
-        }
+        a.insert("/");
+        assert!(
+            a.choices
+                .iter()
+                .all(|(n, _)| n != "/skill-creation" && n != "/skill")
+        );
+        assert!(a.choices.iter().any(|(n, _)| n == "/skills"));
+        assert!(a.command("/skill-creation test".into()).is_err());
+        a.set(String::new());
+        a.insert("$");
+        assert!(a.choices.iter().all(|(n, _)| n.starts_with('$')));
+        let second = a.choices[1].0.clone();
+        press(&mut a, K::Down);
+        press(&mut a, K::Tab);
+        assert_eq!(a.input, format!("{second} "));
+        a.set(String::new());
+        a.insert("$skill-creat");
+        press(&mut a, K::Tab);
+        assert_eq!(a.input, "$skill-creation ");
+        a.insert("build something");
+        assert!(a.choices.is_empty());
+        assert_eq!(a.input, "$skill-creation build something");
         a.set(String::new());
         a.insert("/model");
         assert_eq!(a.choices.iter().filter(|(n, _)| n == "/model").count(), 1);
@@ -1542,7 +1546,7 @@ mod tests {
             term.draw(|f| view::render(f, &mut a)).unwrap();
         }
         press(&mut a, K::Enter);
-        assert_eq!(a.input, "/skill skill-creation build a checker");
+        assert_eq!(a.input, "$skill-creation build a checker");
         assert!(a.task.is_none());
         a.command("/agents".into()).unwrap();
         a.library.as_mut().unwrap().paste("reviewer");

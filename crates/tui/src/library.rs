@@ -81,8 +81,8 @@ impl Library {
             K::Right if self.entry().is_some() => self.preview = true,
             K::Enter => {
                 if let Some((name, _)) = self.entry() {
-                    let cmd = if self.agents { "agent" } else { "skill" };
-                    return Action::Use(format!("/{cmd} {name} "));
+                    let prefix = if self.agents { "/agent " } else { "$" };
+                    return Action::Use(format!("{prefix}{name} "));
                 }
             }
             K::Up | K::PageUp if self.preview => {
