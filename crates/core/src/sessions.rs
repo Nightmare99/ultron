@@ -212,6 +212,25 @@ impl Store {
         self.persist(s, None, false)?;
         Ok(())
     }
+    /// Copy the durable transcript and model history, including compaction,
+    /// under a fresh ID. Workspace changes and live approvals are not cloned.
+    pub fn fork(&self, source_id: &str, name: Option<&str>) -> Result<Session> {
+        let _turn = self.turn_lock(source_id)?;
+        let _profile = self.profile_lock()?;
+        let mut copy = self.load_or_new(source_id)?;
+        ensure!(
+            !copy.history.is_empty() || !copy.transcript.is_empty(),
+            "Send a message before forking this conversation"
+        );
+        copy.id = id();
+        ensure!(
+            !self.session_path(&copy.id)?.try_exists()?,
+            "Conversation ID already taken"
+        );
+        copy.name = format!("Fork of {}", copy.name);
+        self.persist(&copy, name, false)?;
+        self.session(&copy.id)
+    }
     pub fn rename(&self, key: &str, name: &str) -> Result<String> {
         let _lock = self.profile_lock()?;
         let s = if key.len() == 12 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -340,6 +359,53 @@ mod tests {
         );
         assert!(fs::read_dir(other).unwrap().next().is_none());
         assert_eq!(b.sessions().unwrap().len(), 2);
+    }
+    #[test]
+    fn fork_keeps_compacted_history_and_never_overwrites_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into(), dir.path().join("profile")).unwrap();
+        let source = Session {
+            id: id(),
+            name: "Parser".into(),
+            model: "ollama:test".into(),
+            context_tokens: Some(234),
+            transcript: vec![
+                ("You".into(), "Original prompt".into()),
+                ("Ultron".into(), "Reply".into()),
+            ],
+            history: vec![Message::user("Compacted context")],
+            ..Default::default()
+        };
+        assert!(store.fork(&source.id, None).is_err());
+        store.save(&source).unwrap();
+        let file = store.session_path(&source.id).unwrap();
+        let before = fs::read(&file).unwrap();
+        let lease = store.turn_lock(&source.id).unwrap();
+        assert!(store.fork(&source.id, None).is_err());
+        drop(lease);
+        assert!(store.fork(&source.id, Some("parser")).is_err());
+        assert_eq!(store.sessions().unwrap().len(), 1);
+        let mut fork = store.fork(&source.id, None).unwrap();
+        assert_ne!(fork.id, source.id);
+        assert_eq!(fork.name, "Fork of Parser");
+        assert_eq!(fork.transcript, source.transcript);
+        assert_eq!(json!(fork.history), json!(source.history));
+        assert_eq!(fork.model, source.model);
+        assert_eq!(fork.context_tokens, Some(234));
+        fork.transcript
+            .push(("You".into(), "Different direction".into()));
+        fork.history.push(Message::user("Different direction"));
+        store.save(&fork).unwrap();
+        assert_eq!(store.session(&fork.name).unwrap().history.len(), 2);
+        assert_eq!(
+            store.fork(&source.id, None).unwrap().name,
+            "Fork of Parser (2)"
+        );
+        assert_eq!(
+            store.fork(&source.id, Some("Plan B")).unwrap().name,
+            "Plan B"
+        );
+        assert_eq!(fs::read(file).unwrap(), before);
     }
     #[test]
     fn history_survives_restart_and_coalesces_adjacent_duplicates() {

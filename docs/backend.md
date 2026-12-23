@@ -39,6 +39,8 @@ A live frontend should display tool summaries and results, route approval questi
 
 Use `store.sessions()` to list IDs and names. Pass either to `reset` and access the canonical ID via `agent.session`. `store.rename(&agent.session, name)` updates the public name under a profile lock. A separate lock serializes turns for each conversation. After cancellation the session stores the interrupted request and short tool evidence. The next turn can use that context without replaying incomplete protocol messages.
 
+Call `store.fork(&agent.session, optional_name)` between turns, then `agent.reset(Some(copy.id))` with the returned session. The store checks the source turn lock, allocates a unique name under the profile lock and copies the persisted transcript and model context. The copy has an independent ID and undo history.
+
 For Clanker imports, `store.imports("clanker")` lists workspace snapshot IDs and titles, newest first. Pass the selected ID to `store.import("clanker", id)` to persist a new profile session and return its transcript. Call `agent.reset(Some(session.id))` to continue with the current Ultron model. Importing makes no provider requests.
 
 Use `queue_followup` to send instructions while the model is busy. `Event::FollowUp` marks consumption. On completion, use `take_pending` to check for late arrivals. `Backend::agents`, `steer` and `stop_agent` provide specialist controls. `Backend::refresh_models` updates an account without signing in again.

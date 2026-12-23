@@ -25,6 +25,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("copilot-login", "Connect GitHub Copilot"),
     ("antigravity-login", "Connect Google · unofficial"),
     ("effort", "Set reasoning effort"),
+    ("fork", "Continue in a separate copy · optional name"),
     ("restore", "Resume a conversation"),
     ("import", "Import an external conversation"),
     ("changes", "Review file edits"),
@@ -1022,8 +1023,10 @@ impl App {
                         .collect();
                 }
             }
-            "/restore" | "/resume" | "/import" => {
-                let session = if cmd == "/import" {
+            "/restore" | "/resume" | "/import" | "/fork" => {
+                let session = if cmd == "/fork" {
+                    s.fork(&self.b.session, (!arg.is_empty()).then_some(arg))?
+                } else if cmd == "/import" {
                     let (source, key) = arg.split_once(' ').context("Choose an import source")?;
                     s.import(source, key.trim())?
                 } else {
@@ -1032,6 +1035,10 @@ impl App {
                 self.b.reset(Some(session.id.clone()))?;
                 self.context = self.b.context_usage(&session);
                 self.title = session.name;
+                if cmd == "/fork" {
+                    self.toast = Some((Instant::now(), format!("Forked · {}", self.title)));
+                }
+                self.streaming = false;
                 self.updates.clear();
                 self.log = session.transcript;
                 self.scroll = 0;
@@ -1442,7 +1449,12 @@ impl App {
                 }
                 if self.task.is_some() {
                     let text = self.input.trim().to_string();
-                    if matches!(
+                    if text.split_whitespace().next() == Some("/fork") {
+                        self.toast = Some((
+                            Instant::now(),
+                            "Finish or interrupt the turn before forking".into(),
+                        ));
+                    } else if matches!(
                         text.split_whitespace().next(),
                         Some(
                             "/tasks"
@@ -1545,6 +1557,27 @@ mod tests {
         a.insert("/import clanker abcd1234");
         press(&mut a, K::Enter);
         assert_eq!(a.title, "Cache review");
+    }
+    #[test]
+    fn fork_switches_to_an_independent_session_and_resets_approvals() {
+        let (_dir, mut a) = fixture();
+        let mut source = a.b.store.load_or_new(&a.b.session).unwrap();
+        source.transcript = vec![("You".into(), "Original".into())];
+        a.b.store.save(&source).unwrap();
+        a.insert("/for");
+        press(&mut a, K::Enter);
+        assert_ne!(source.id, a.b.session);
+        assert_eq!(a.title, "Fork of Original");
+        assert_eq!(a.log, source.transcript);
+        assert!(a.task.is_none());
+        assert!(!a.b.shell_approved());
+        let copy = a.b.session.clone();
+        assert!(a.command("/fork Original".into()).is_err());
+        assert_eq!(a.b.session, copy);
+        a.command("/resume Original".into()).unwrap();
+        assert_eq!(a.b.session, source.id);
+        a.command("/fork Other plan".into()).unwrap();
+        assert_eq!(a.title, "Other plan");
     }
     #[test]
     fn skill_shortcuts_complete_without_consuming_the_task() {
