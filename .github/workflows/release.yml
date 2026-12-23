@@ -27,7 +27,8 @@ jobs:
             platform: linux-amd64
           - os: ubuntu-24.04-arm
             platform: linux-arm64
-          - os: macos-latest
+          # Separate Intel runner for ARM so an unavailable ARM pool cannot block release.
+          - os: macos-15-intel
             platform: darwin-arm64
           - os: macos-15-intel
             platform: darwin-amd64
@@ -60,12 +61,22 @@ jobs:
             cargo fmt --all -- --check
             cargo clippy --workspace --all-targets --locked -- -D warnings
           fi
-          cargo test --release --workspace --locked
+          if [[ "$PLATFORM" == darwin-arm64 ]]; then
+            rustup target add aarch64-apple-darwin
+          else
+            cargo test --release --workspace --locked
+          fi
       - name: Build and verify native executable
         shell: bash
         run: |
-          cargo build --locked --release
-          test "$(target/release/ultron --version | tr -d '\r')" = "ultron $VERSION"
+          if [[ "$PLATFORM" == darwin-arm64 ]]; then
+            cargo build --release --locked --target aarch64-apple-darwin
+            mkdir -p target/release
+            cp target/aarch64-apple-darwin/release/ultron target/release/ultron
+          else
+            cargo build --locked --release
+            test "$(target/release/ultron --version | tr -d '\r')" = "ultron $VERSION"
+          fi
           if [[ "$PLATFORM" == darwin-* ]]; then
             arch=x86_64
             if [[ "$PLATFORM" == darwin-arm64 ]]; then arch=arm64; fi
