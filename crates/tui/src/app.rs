@@ -97,6 +97,7 @@ pub struct App {
     pub input: String,
     pub cursor: usize,
     pub choices: Vec<(String, String)>,
+    skill_names: Option<Vec<(String, String)>>,
     pub selected: usize,
     pub task: Option<tokio::task::JoinHandle<()>>,
     pub scroll: usize,
@@ -167,6 +168,7 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         input: String::new(),
         cursor: 0,
         choices: vec![],
+        skill_names: None,
         selected: 0,
         task: None,
         scroll: 0,
@@ -643,6 +645,7 @@ impl App {
     }
     fn set(&mut self, s: String) {
         self.input = s;
+        self.skill_names = None;
         self.cursor = self.input.len();
         self.choices.clear();
         self.selected = 0;
@@ -663,16 +666,44 @@ impl App {
     fn complete(&mut self) {
         self.selected = 0;
         self.choices.clear();
-        if self.question.is_some() || !self.input.starts_with('/') || self.input.contains('\n') {
+        if self.question.is_some()
+            || !self.input.starts_with(['/', '$'])
+            || self.input.contains('\n')
+        {
+            self.skill_names = None;
             return;
         }
         let (cmd, q) = self.input.split_once(' ').unwrap_or((&self.input, ""));
         if !self.input.contains(' ') {
-            self.choices = COMMANDS
-                .iter()
-                .filter(|(n, _)| n.starts_with(&cmd[1..]))
-                .map(|(n, d)| (format!("/{n}"), d.to_string()))
-                .collect();
+            let sigil = &cmd[..1];
+            let prefix = cmd[1..].to_lowercase();
+            if sigil == "/" {
+                self.choices = COMMANDS
+                    .iter()
+                    .filter(|(n, _)| n.starts_with(&prefix))
+                    .map(|(n, d)| (format!("/{n}"), d.to_string()))
+                    .collect();
+            }
+            let skills = self.skill_names.get_or_insert_with(|| {
+                self.b
+                    .store
+                    .catalog("skills")
+                    .into_iter()
+                    .map(|(name, entry)| (name, entry.description().to_owned()))
+                    .collect()
+            });
+            self.choices.extend(
+                skills
+                    .iter()
+                    .filter(|(name, _)| {
+                        name.to_lowercase().starts_with(&prefix)
+                            && (sigil == "$"
+                                || !COMMANDS.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)))
+                    })
+                    .map(|(name, description)| {
+                        (format!("{sigil}{name}"), format!("Skill · {description}"))
+                    }),
+            );
         } else {
             let opts: Vec<(String, String)> = match cmd {
                 "/model" => self
@@ -1056,7 +1087,7 @@ impl App {
                 }
                 if arg.is_empty() {
                     self.library = Some(library::Library::new(&self.b, agents, ""));
-                } else if s.entry(kind, arg).is_ok() {
+                } else if agents && s.entry(kind, arg).is_ok() {
                     self.set(format!("{cmd} {arg} "));
                 } else {
                     s.invocation(kind, arg)?;
@@ -1081,6 +1112,7 @@ impl App {
             )),
             "/compact" => self.launch(text),
             _ if super::login(cmd).is_some() || !cmd.starts_with('/') => self.launch(text),
+            _ if s.invocation("skills", &text[1..]).is_ok() => self.launch(text),
             _ => bail!("Unknown or incomplete command. Try /help"),
         }
         Ok(())
@@ -1419,7 +1451,7 @@ impl App {
                         self.command(text)?;
                     } else if self.accepting
                         && !text.is_empty()
-                        && !text.starts_with('/')
+                        && !text.starts_with(['/', '$'])
                         && self.png.is_none()
                     {
                         self.record_input(&text)?;
@@ -1474,6 +1506,28 @@ mod tests {
         let store = Store::new(tmp.path().into(), tmp.path().join("profile")).unwrap();
         let a = build_app(Backend::open(store).unwrap(), true, channel().0).unwrap();
         (tmp, a)
+    }
+    #[test]
+    fn skill_shortcuts_complete_without_consuming_the_task() {
+        let (_tmp, mut a) = fixture();
+        let dir = a.b.store.root.join(".ultron/skills/test");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "---\nname: model\n---\nTest").unwrap();
+        for prefix in ["/", "$"] {
+            a.set(String::new());
+            a.insert(&format!("{prefix}skill-creat"));
+            press(&mut a, K::Tab);
+            assert_eq!(a.input, format!("{prefix}skill-creation "));
+            a.insert("build something");
+            assert!(a.choices.is_empty());
+            assert!(a.input.ends_with("build something"));
+        }
+        a.set(String::new());
+        a.insert("/model");
+        assert_eq!(a.choices.iter().filter(|(n, _)| n == "/model").count(), 1);
+        a.set(String::new());
+        a.insert("$model");
+        assert!(a.choices.iter().any(|(n, _)| n == "$model"));
     }
     #[test]
     fn library_previews_filter_and_prepares_a_task_without_running_it() {

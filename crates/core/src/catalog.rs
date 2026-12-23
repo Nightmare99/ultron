@@ -199,7 +199,8 @@ impl Store {
                 command
                     .get(..name.len())
                     .is_some_and(|head| head.eq_ignore_ascii_case(name))
-                    && command[name.len()..].starts_with(char::is_whitespace)
+                    && ((kind == "skills" && name.len() == command.len())
+                        || command[name.len()..].starts_with(char::is_whitespace))
             })
             .max_by_key(|(name, _)| name.len())
             .with_context(|| format!("Choose a name from /{kind} and provide a task"))?;
@@ -244,6 +245,14 @@ mod tests {
             .unwrap();
             assert_eq!(s.entry("skills", "SKILL-CREATION").unwrap().text, body);
         }
+        assert_eq!(s.invocation("skills", "skill-creation").unwrap().2, "");
+        assert_eq!(
+            s.invocation("skills", "skill-creation  Make a review skill")
+                .unwrap()
+                .2,
+            "Make a review skill"
+        );
+        assert!(s.invocation("agents", "reviewer").is_err());
         assert!(Entry::parse("unsafe.md".into(), "test", "---\ntools: [\n---\ninvalid").is_none());
     }
 }

@@ -141,11 +141,13 @@ The [operating prompt](crates/core/src/system.md) adapts Clanker’s instruction
 
 Open **F9**, `/skills` or `/agents`. Type to filter by name, source or description. Tab switches catalogs. Use ↑ or ↓ to browse, → to open a scrolling preview and Esc to return. Enter prepares a command with the selected name. Add a task and press Enter to run it. Reopen the catalog to discover changes. In the shell, `ultron skills` and `ultron agents` print the names, sources and paths without contacting a provider.
 
+Start a prompt with `$name` or `/name` to invoke a skill directly. Tab completes its name. Press Enter to use the skill on its own, or append a task. The slash menu gives built-in commands priority. Use `$name` or `/skill name` if a skill shares a command name. Quote dollar-prefixed prompts in a shell, for example `ultron '$skill-creation Build a code review checklist'`.
+
 The binary includes `skill-creation`, `agent-creation`, `workflow-creation` and a read-only `reviewer` agent. Try these in the TUI.
 
 ```text
-/skill skill-creation Create a skill for verifying our migration scripts
-/skill agent-creation Define a read-only API compatibility reviewer
+/skill-creation Create a skill for verifying our migration scripts
+$agent-creation Define a read-only API compatibility reviewer
 /agent reviewer Check the error handling in the login flow
 ```
 
