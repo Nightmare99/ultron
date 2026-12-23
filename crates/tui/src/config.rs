@@ -1,7 +1,10 @@
 //! Settings navigation. Drafts use the same editor as model and theme settings.
 use crate::{
     settings::Editor,
-    view::{FG, GOOD, RED, SUB, SURFACE, accent, draw},
+    view::{
+        FG, GOOD, RED, SUB, SURFACE, accent, center_rows, dialog_bounds, dialog_hint, draw,
+        shortcuts,
+    },
 };
 use Section::*;
 use anyhow::{Context, Result, ensure};
@@ -483,41 +486,53 @@ impl Preferences {
         Ok(Action::Stay)
     }
     pub fn render(&self, f: &mut Frame, b: &Backend) {
-        let Rect {
-            width: w,
-            height: h,
-            ..
-        } = f.area();
         let c = accent(&b.settings);
         let items = self.items(b);
         let (section, label, hint) = MENU[self.menu];
         let index = if self.inside { self.row } else { self.menu };
-        let cap = (h - 6) as usize;
-        let step = if !self.inside && cap >= items.len() * 2 {
+        let bounds = dialog_bounds(f.area(), 58);
+        // Reserve the same hint space across rows to avoid shifting the selection.
+        let hint_rows = if bounds.width < 47 && bounds.height >= 12 {
             2
         } else {
             1
         };
+        let overhead = 4 + hint_rows;
+        let gaps = items.len().saturating_sub(1);
+        let step = if (!self.inside || section == Accounts)
+            && gaps * 2 + 1 + overhead <= bounds.height as usize
+        {
+            2
+        } else {
+            1
+        };
+        let area = center_rows(bounds, gaps * step + 1 + overhead);
+        let (x, top, w) = (area.x, area.y, area.width);
+        let cap = area.height as usize - overhead;
         let start = (index + 1).saturating_sub(cap);
         let title = if self.inside {
             format!("Settings   /   {label}")
         } else {
             "Settings".into()
         };
-        draw(f, 2, 0, w - 3, &title, c);
-        if w > 50 {
-            let page = format!("{} / {}", (index + 1).min(items.len()), items.len());
-            draw(f, w - 13, 0, 11, &page, SUB)
+        draw(f, x + 2, top, w - 3, &title, c);
+        let page = format!("{} / {}", (index + 1).min(items.len()), items.len());
+        let room = w.saturating_sub(title.len() as u16 + 6);
+        if page.len() <= room as usize {
+            f.render_widget(
+                Line::from(page).right_aligned().fg(SUB),
+                Rect::new(area.right() - room - 2, top, room, 1),
+            );
         }
         if items.is_empty() {
-            draw(f, 2, 3, w - 3, "Press a to add the first entry", SUB)
+            draw(f, x + 2, top + 2, w - 3, "a   Add first entry", SUB)
         }
         for (i, (key, val)) in items.iter().enumerate().skip(start).take(cap) {
             let active = i == index;
-            let y = 2 + ((i - start) * step) as u16;
+            let y = top + 2 + ((i - start) * step) as u16;
             if active {
-                f.render_widget(Block::default().bg(SURFACE), Rect::new(0, y, w, 1));
-                draw(f, 0, y, 1, "▎", c)
+                f.render_widget(Block::default().bg(SURFACE), Rect::new(x, y, w, 1));
+                draw(f, x, y, 1, "▎", c)
             }
             let split = if val.is_empty() {
                 w
@@ -526,11 +541,21 @@ impl Preferences {
             } else {
                 w.saturating_sub(if section == Accounts { 12 } else { 6 })
             };
-            draw(f, 2, y, split - 2, key, if active { c } else { FG });
+            let key = if self.inside && section == Accounts && split < 33 {
+                match PROVIDERS[i].0 {
+                    "antigravity" if split >= 27 => "Antigravity · unofficial",
+                    "antigravity" => "Antigravity",
+                    "chatgpt" if split < 19 => "OpenAI",
+                    _ => key,
+                }
+            } else {
+                key
+            };
+            draw(f, x + 2, y, split - 3, key, if active { c } else { FG });
             if split < w {
                 draw(
                     f,
-                    split,
+                    x + split,
                     y,
                     w - split - 1,
                     val,
@@ -542,27 +567,39 @@ impl Preferences {
                 )
             }
         }
-        let actions = if self.confirm {
-            if section == Accounts {
-                "Disconnect?   y confirm   Esc cancel"
-            } else {
-                "Delete?   y confirm   Esc cancel"
-            }
-        } else if !self.inside {
-            "↑ ↓ choose    Enter open    Esc close"
-        } else {
-            match section {
-                Accounts => "Enter sign in   r refresh   d disconnect   Esc back",
-                Tools => "Space toggle   Esc back",
-                Servers => "a add   e edit   Space toggle   d delete   Esc back",
-                _ => "a add   e edit   d delete   Esc back",
-            }
+        let actions: &[&str] = match (self.confirm, self.inside, section) {
+            (true, _, Accounts) => &["Disconnect?   y confirm   Esc cancel", "y disconnect  Esc"],
+            (true, _, _) => &["Delete?   y confirm   Esc cancel", "y delete  Esc"],
+            (_, false, _) => &[
+                "↑ ↓ choose    Enter open    Esc close",
+                "↑↓ move  ↵ open  Esc close",
+                "↑↓  ↵ open  Esc",
+            ],
+            (_, _, Accounts) => &[
+                "Enter sign in   r refresh   d disconnect   Esc back",
+                "↵ sign in  r refresh  d disconnect  Esc",
+                "↵ sign in  r d  Esc",
+            ],
+            (_, _, Tools) => &["Space toggle   Esc back", "Space toggle  Esc"],
+            (_, _, Servers) => &[
+                "a add   e edit   Space toggle   d delete   Esc back",
+                "a add  e edit  Space  d delete  Esc",
+                "a e d  Space  Esc",
+            ],
+            _ => &[
+                "a add   e edit   d delete   Esc back",
+                "a add  e edit  d delete  Esc",
+                "a add  e edit  Esc",
+            ],
         };
-        draw(
+        dialog_hint(
             f,
-            2,
-            h - 3,
-            w - 3,
+            Rect::new(
+                x + 2,
+                area.bottom() - 1 - hint_rows as u16,
+                w - 3,
+                hint_rows as u16,
+            ),
             if self.error.is_empty() {
                 hint
             } else {
@@ -572,10 +609,10 @@ impl Preferences {
         );
         draw(
             f,
-            2,
-            h - 2,
+            x + 2,
+            area.bottom() - 1,
             w - 3,
-            actions,
+            shortcuts(w - 3, actions),
             if self.confirm { RED } else { c },
         );
     }

@@ -1,12 +1,12 @@
 //! Terminal settings, with drafts that are saved only on confirmation.
 use crate::config::Section;
-use crate::view::{BG, FG, GOOD, RED, SUB, SURFACE, accent, color, draw};
+use crate::view::{
+    FG, GOOD, RED, SUB, SURFACE, accent, center_rows, color, dialog_bounds, dialog_hint, draw,
+    shortcuts,
+};
 use anyhow::{Context, Result, ensure};
 use crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M};
-use ratatui::{
-    prelude::*,
-    widgets::{Block, Clear},
-};
+use ratatui::{prelude::*, widgets::Block};
 use ultron_core::{Backend, ModelOptions};
 use unicode_width::UnicodeWidthStr;
 
@@ -502,12 +502,7 @@ impl Editor {
         Ok(Action::Stay)
     }
     pub fn render(&self, f: &mut Frame, b: &Backend) {
-        let full = f.area();
-        let w = full.width;
-        let h = full.height;
         let c = accent(&b.settings);
-        f.render_widget(Clear, full);
-        f.render_widget(Block::default().bg(BG), full);
         let list = matches!(self.mode, Mode::List | Mode::Delete);
         let title = match self.mode {
             Mode::List | Mode::Delete => "Models",
@@ -522,12 +517,20 @@ impl Editor {
             self.values.len()
         };
         let current = if list { self.selected } else { self.field };
-        let cap = (h - 6) as usize;
+        let bounds = dialog_bounds(f.area(), if list { 76 } else { 68 });
+        let hint_rows = if bounds.width < 64 && bounds.height >= 12 {
+            2
+        } else {
+            1
+        };
+        let area = center_rows(bounds, total.max(1) + 5 + hint_rows);
+        let (x, top, w) = (area.x, area.y, area.width);
+        let cap = area.height as usize - 5 - hint_rows;
         let start = (current + 1).saturating_sub(cap);
         draw(
             f,
-            1,
-            0,
+            x + 1,
+            top,
             w - 2,
             &format!("{title}    {} / {total}", (current + 1).min(total)),
             c,
@@ -540,19 +543,27 @@ impl Editor {
         } else if let Mode::Form(s) = self.mode {
             s.hint(self.field).into()
         } else if self.mode == Mode::Appearance {
-            "Named colors or #RRGGBB   ·   Logo accepts face, off or an absolute PNG path".into()
+            "Color name or #RRGGBB. Logo accepts face, off or /path/to.png.".into()
         } else {
-            "Enter saves and selects this model. Leave optional fields empty for provider defaults."
-                .into()
+            "Leave optional fields blank to use provider defaults.".into()
         };
-        draw(f, 1, 1, w - 2, &hint, SUB);
-        let label_width = if w >= 60 { 22 } else { (w / 2).min(18) };
+        dialog_hint(
+            f,
+            Rect::new(x + 1, top + 1, w - 2, hint_rows as u16),
+            &hint,
+            SUB,
+        );
+        let first_row = top + 2 + hint_rows as u16;
+        if total == 0 {
+            draw(f, x + 2, first_row, w - 3, "No matches", SUB);
+        }
+        let label_width = if w >= 60 { 22 } else { (w / 2).min(20) };
         for (row, i) in (start..total).take(cap).enumerate() {
-            let y = row as u16 + 3;
+            let y = first_row + row as u16;
             let active = i == current;
             if active {
-                f.render_widget(Block::default().bg(SURFACE), Rect::new(0, y, w, 1));
-                draw(f, 0, y, 1, "▎", c)
+                f.render_widget(Block::default().bg(SURFACE), Rect::new(x, y, w, 1));
+                draw(f, x, y, 1, "▎", c)
             }
             if list {
                 let name = &self.items[i];
@@ -563,11 +574,11 @@ impl Editor {
                     .get(name)
                     .map(String::as_str)
                     .unwrap_or("auto");
-                draw(f, 2, y, 2, if active_model { "●" } else { " " }, GOOD);
+                draw(f, x + 2, y, 2, if active_model { "●" } else { " " }, GOOD);
                 let end = if w >= 48 { w - 10 } else { w };
-                draw(f, 4, y, end - 4, name, if active { c } else { FG });
+                draw(f, x + 4, y, end - 4, name, if active { c } else { FG });
                 if w >= 48 {
-                    draw(f, end, y, 10, effort, SUB)
+                    draw(f, x + end, y, 10, effort, SUB)
                 }
             } else {
                 let labels = if let Mode::Form(s) = self.mode {
@@ -579,7 +590,7 @@ impl Editor {
                 };
                 draw(
                     f,
-                    2,
+                    x + 2,
                     y,
                     label_width - 2,
                     labels[i],
@@ -609,18 +620,30 @@ impl Editor {
                 } else {
                     FG
                 };
-                draw(f, label_width, y, w - label_width, display, tone);
+                draw(f, x + label_width, y, w - label_width, display, tone);
                 if active && !self.fixed() {
-                    f.set_cursor_position((label_width + val[first..self.cursor].width() as u16, y))
+                    f.set_cursor_position((
+                        x + label_width + val[first..self.cursor].width() as u16,
+                        y,
+                    ))
                 }
             }
         }
-        let actions = if self.mode == Mode::Delete {
-            "Delete local settings?  y confirm    Esc cancel"
-        } else if list {
-            "Enter use   a add   e edit   d delete   r refresh   Esc close"
-        } else {
-            "Enter save   ↑ ↓ field   ← → change   Ctrl U clear   Esc cancel"
+        let actions: &[&str] = match self.mode {
+            Mode::Delete => &[
+                "Delete local settings?  y confirm    Esc cancel",
+                "y delete  Esc cancel",
+            ],
+            Mode::List => &[
+                "Enter use   a add   e edit   d delete   r refresh   Esc close",
+                "↵ use  a add  e edit  / filter  Esc",
+                "↵ use  a  e  /  Esc",
+            ],
+            _ => &[
+                "Enter save   ↑↓ field   ←→ edit   Ctrl U clear   Esc back",
+                "↵ save  ↑↓ field  ←→ edit  Esc back",
+                "↵ save  ↑↓  ←→  Esc",
+            ],
         };
         let choices = if list {
             self.items
@@ -629,12 +652,18 @@ impl Editor {
                 .cloned()
                 .unwrap_or_default()
         } else {
-            self.options().join("   ")
+            let options = self.options();
+            let spaced = options.join("   ");
+            if spaced.width() <= (w - 2) as usize {
+                spaced
+            } else {
+                options.join(" ")
+            }
         };
         draw(
             f,
-            1,
-            h - 2,
+            x + 1,
+            area.bottom() - 2,
             w - 2,
             if self.error.is_empty() {
                 &choices
@@ -643,6 +672,13 @@ impl Editor {
             },
             if self.error.is_empty() { SUB } else { RED },
         );
-        draw(f, 1, h - 1, w - 2, actions, c);
+        draw(
+            f,
+            x + 1,
+            area.bottom() - 1,
+            w - 2,
+            shortcuts(w - 2, actions),
+            c,
+        );
     }
 }

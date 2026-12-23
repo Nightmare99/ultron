@@ -91,6 +91,44 @@ pub fn draw(f: &mut Frame, x: u16, y: u16, width: u16, text: &str, c: Color) {
         f.render_widget(Paragraph::new(text).fg(c), Rect::new(x, y, width, 1))
     }
 }
+/// Keep screen-sized views away from the edges when there is room. Measure
+/// wrapped content at this width before centering the actual number of rows.
+pub(super) fn dialog_bounds(screen: Rect, max_width: u16) -> Rect {
+    let margin = Margin {
+        horizontal: match screen.width {
+            0..32 => 0,
+            32..48 => 1,
+            _ => 2,
+        },
+        vertical: if screen.height >= 24 { 1 } else { 0 },
+    };
+    let inner = screen.inner(margin);
+    inner.centered_horizontally(Constraint::Length(max_width.min(inner.width)))
+}
+
+pub(super) fn center_rows(bounds: Rect, rows: usize) -> Rect {
+    let height = rows.min(bounds.height as usize) as u16;
+    bounds.centered_vertically(Constraint::Length(height))
+}
+
+/// Use the most descriptive set of shortcuts that fits without clipping a key.
+pub(super) fn shortcuts<'a>(width: u16, variants: &[&'a str]) -> &'a str {
+    variants
+        .iter()
+        .copied()
+        .find(|s| s.width() <= width as usize)
+        .unwrap_or("Esc")
+}
+
+pub(super) fn dialog_hint(f: &mut Frame, area: Rect, text: &str, color: Color) {
+    f.render_widget(
+        Paragraph::new(text)
+            .fg(color)
+            .wrap(ratatui::widgets::Wrap { trim: true }),
+        area,
+    );
+}
+
 fn center(f: &mut Frame, r: Rect, y: u16, text: &str, c: Color) {
     f.render_widget(
         Paragraph::new(text).centered().fg(c).bold(),
@@ -895,6 +933,43 @@ pub fn render(f: &mut Frame, a: &mut App) {
         p.render(f, &a.b);
         return;
     }
+    if let Some((title, text)) = &a.panel {
+        let preferred = if a.review_update.is_some() {
+            120
+        } else {
+            let longest = text.lines().map(UnicodeWidthStr::width).max().unwrap_or(0);
+            (longest.max(title.width()) + 4).clamp(46, 104) as u16
+        };
+        let bounds = dialog_bounds(full, preferred);
+        let inner = bounds.width - 4;
+        let mut lines = vec![];
+        for line in text.split('\n') {
+            wrap(
+                Line::from(line).fg(diff_color(line, &p)),
+                inner as usize,
+                &mut lines,
+            );
+        }
+        if let Some(c) = &a.review_update {
+            lines.extend(file_lines(c, inner, accent, &p, true));
+        }
+        let area = center_rows(bounds, lines.len() + 6);
+        let cap = (area.height - 6) as usize;
+        let x = area.x + 2;
+        f.render_widget(Block::default().bg(p.panel), area);
+        draw(f, x, area.y + 1, inner, title, accent);
+        a.scroll = a.scroll.min(lines.len().saturating_sub(cap));
+        for (i, line) in lines.iter().skip(a.scroll).take(cap).enumerate() {
+            f.render_widget(line, Rect::new(x, area.y + 3 + i as u16, inner, 1));
+        }
+        let help = if inner < 22 {
+            "↑↓ move  Esc close"
+        } else {
+            "↑ ↓ scroll   Esc close"
+        };
+        draw(f, x, area.bottom() - 2, inner, help, p.fg);
+        return;
+    }
     let width = w;
     let x = 0;
     let path =
@@ -1163,28 +1238,7 @@ pub fn render(f: &mut Frame, a: &mut App) {
         draw(f, x + 1, h - 1, help_width, &footer, p.sub);
         f.render_widget(meter, Rect::new(x + width - mw - 1, h - 1, mw, 1));
     }
-    if let Some((title, text)) = &a.panel {
-        let area = Rect::new(x, 1, width, h - 2);
-        f.render_widget(Clear, area);
-        f.render_widget(Block::default().bg(p.panel), area);
-        draw(f, x + 2, 2, width - 4, title, accent);
-        let mut lines: Vec<_> = rows(text, (width - 4) as usize)
-            .into_iter()
-            .map(|s| {
-                let fg = diff_color(&s, &p);
-                Line::from(s).fg(fg)
-            })
-            .collect();
-        if let Some(c) = &a.review_update {
-            lines.extend(file_lines(c, width - 4, accent, &p, true));
-        }
-        let start = a.scroll.min(lines.len().saturating_sub((h - 6) as usize));
-        a.scroll = start;
-        for (i, s) in lines.iter().skip(start).take((h - 6) as usize).enumerate() {
-            f.render_widget(s, Rect::new(x + 2, 4 + i as u16, width - 4, 1));
-        }
-        draw(f, x + 2, h - 2, width - 4, "↑ ↓ scroll   Esc close", p.fg);
-    } else if !picking {
+    if !picking {
         f.set_cursor_position((
             x + 4 + pre.last().unwrap().width() as u16,
             y + (pre.len() - skip - 1) as u16,

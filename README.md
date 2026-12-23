@@ -57,7 +57,11 @@ Ultron reads `.clanker/conversations/` in that project. It copies user and assis
 
 ## Providers
 
-Open **F8**, `/settings`, `/config` or `ultron config` for terminal settings. Use ↑ and ↓ to choose a section, Enter to open it and Esc to go back. Accounts supports sign-in, model refresh and disconnect. Choose Models to select a model after signing in. A provider prefix distinguishes an account from a separate API key.
+Open **F8**, `/settings`, `/config` or `ultron config` for terminal settings. Use ↑ and ↓ to choose a section, Enter to open it and Esc to go back.
+
+Settings, editors, the skills and agents browser, and panels such as Help and Usage stay centered when you resize the terminal. Longer lists scroll to keep the selection visible.
+
+Accounts supports sign-in, model refresh and disconnect. Choose Models to select a model after signing in. A provider prefix distinguishes an account from a separate API key.
 
 | Model prefix | Setup |
 | --- | --- |

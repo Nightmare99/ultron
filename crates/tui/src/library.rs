@@ -112,66 +112,16 @@ impl Library {
         Action::Stay
     }
     pub fn render(&mut self, f: &mut Frame, b: &Backend) {
-        let area = f.area();
-        let (w, h) = (area.width, area.height);
+        let bounds = view::dialog_bounds(f.area(), if self.preview { 88 } else { 112 });
+        let w = bounds.width;
         let c = accent(&b.settings);
-        let full = w < 78 || self.preview;
+        let full = f.area().width < 78 || self.preview;
         let split = if full { w } else { (w / 3).clamp(28, 44) };
-        let (label, other) = if self.agents {
-            ("Agents", "Skills")
-        } else {
-            ("Skills", "Agents")
-        };
-        let heading = format!("{label}   {} / {}", self.matches.len(), self.entries.len());
-        draw(f, 2, 0, w - 3, &heading, c);
-        if w >= 46 {
-            draw(f, w - 16, 0, 15, &format!("Tab   {other}"), SUB);
-        }
-        let search = if self.query.is_empty() {
-            "Type to filter".into()
-        } else {
-            format!("{}▏", self.query)
-        };
-        draw(
-            f,
-            2,
-            2,
-            w - 4,
-            &search,
-            if self.query.is_empty() { SUB } else { FG },
-        );
-        let cap = (h - 6) as usize;
-        let start = (self.selected + 1).saturating_sub(cap);
-        if self.entry().is_none() {
-            draw(f, 2, 4, w - 3, "No matches", SUB);
-        } else if !self.preview {
-            for (row, (index, &i)) in self
-                .matches
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(cap)
-                .enumerate()
-            {
-                let (name, entry) = &self.entries[i];
-                let y = 4 + row as u16;
-                let active = index == self.selected;
-                if active {
-                    f.render_widget(Block::default().bg(SURFACE), Rect::new(0, y, split, 1));
-                    draw(f, 0, y, 1, "▎", c);
-                }
-                let end = if full && w >= 49 { w - 21 } else { split };
-                draw(f, 2, y, end - 3, name, if active { c } else { FG });
-                if end < split {
-                    draw(f, end, y, 20, entry.source, SUB);
-                }
-            }
-        }
-        if (!full || self.preview)
+        let preview_x = if full { 2 } else { split + 3 };
+        let width = w - preview_x - 2;
+        let lines = if (!full || self.preview)
             && let Some((name, entry)) = self.entry()
         {
-            let x = if self.preview { 2 } else { split + 3 };
-            let width = w - x - 2;
             let mut lines = vec![
                 Line::from(name.clone()).fg(c).bold(),
                 Line::from(entry.source).fg(SUB),
@@ -208,18 +158,92 @@ impl Library {
             for line in tui_markdown::from_str_with_options(&entry.text, &opts).lines {
                 view::wrap(line, width as usize, &mut lines)
             }
-            self.offset = self.offset.min(lines.len().saturating_sub(cap));
-            for (i, line) in lines.iter().skip(self.offset).take(cap).enumerate() {
-                f.render_widget(line, Rect::new(x, 4 + i as u16, width, 1))
+            lines
+        } else {
+            vec![]
+        };
+        // Keep the list in place when moving between entries with different
+        // descriptions. Opening a preview gives it all the space it needs.
+        let rows = if self.preview {
+            lines.len()
+        } else if !full && !lines.is_empty() {
+            self.matches.len().max(16)
+        } else {
+            self.matches.len().max(1)
+        };
+        let area = view::center_rows(bounds, rows + 6);
+        let (x, top) = (area.x, area.y);
+        let (label, other) = if self.agents {
+            ("Agents", "Skills")
+        } else {
+            ("Skills", "Agents")
+        };
+        let heading = format!("{label}   {} / {}", self.matches.len(), self.entries.len());
+        draw(f, x + 2, top, w - 3, &heading, c);
+        if w >= 46 {
+            draw(f, x + w - 16, top, 15, &format!("Tab   {other}"), SUB);
+        }
+        let search = if self.query.is_empty() {
+            "Type to filter".into()
+        } else {
+            format!("{}▏", self.query)
+        };
+        draw(
+            f,
+            x + 2,
+            top + 2,
+            w - 4,
+            &search,
+            if self.query.is_empty() { SUB } else { FG },
+        );
+        let cap = (area.height - 6) as usize;
+        let start = (self.selected + 1).saturating_sub(cap);
+        if self.entry().is_none() {
+            draw(f, x + 2, top + 4, w - 3, "No matches", SUB);
+        } else if !self.preview {
+            for (row, (index, &i)) in self
+                .matches
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(cap)
+                .enumerate()
+            {
+                let (name, entry) = &self.entries[i];
+                let y = top + 4 + row as u16;
+                let active = index == self.selected;
+                if active {
+                    f.render_widget(Block::default().bg(SURFACE), Rect::new(x, y, split, 1));
+                    draw(f, x, y, 1, "▎", c);
+                }
+                let end = if full && w >= 49 { w - 21 } else { split };
+                draw(f, x + 2, y, end - 3, name, if active { c } else { FG });
+                if end < split {
+                    draw(f, x + end, y, 20, entry.source, SUB);
+                }
             }
         }
-        let help = if self.preview {
-            "↑ ↓ scroll   Enter use   Esc back"
-        } else if w < 54 {
-            "Enter use   → view   Tab switch   Esc close"
+        self.offset = self.offset.min(lines.len().saturating_sub(cap));
+        for (i, line) in lines.iter().skip(self.offset).take(cap).enumerate() {
+            f.render_widget(line, Rect::new(x + preview_x, top + 4 + i as u16, width, 1))
+        }
+        let help: &[&str] = if self.preview {
+            &["↑ ↓ scroll   Enter use   Esc back", "↑↓  ↵ use  Esc back"]
         } else {
-            "Enter use   → preview   ↑ ↓ browse   Tab switch   Esc close"
+            &[
+                "Enter use   → preview   ↑ ↓ browse   Tab switch   Esc close",
+                "Enter use   → view   Tab switch   Esc close",
+                "↵ use  → view  Tab swap  Esc back",
+                "↵ use  →  Tab  Esc",
+            ]
         };
-        draw(f, 2, h - 1, w - 3, help, c);
+        draw(
+            f,
+            x + 2,
+            area.bottom() - 1,
+            w - 3,
+            view::shortcuts(w - 3, help),
+            c,
+        );
     }
 }

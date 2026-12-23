@@ -1914,6 +1914,92 @@ mod tests {
     }
 
     #[test]
+    fn dialogs_center_the_header_content_and_actions_as_one_group() {
+        let (_dir, mut a) = fixture();
+        a.insert("unsent draft");
+        for cmd in [
+            "/settings",
+            "/model",
+            "/theme",
+            "/agents reviewer",
+            "/usage",
+        ] {
+            a.command(cmd.into()).unwrap();
+            for (w, h) in [(44, 63), (144, 52)] {
+                let text = screen(&mut a, w, h);
+                let mut rows = text
+                    .split('\n')
+                    .enumerate()
+                    .filter(|(_, row)| !row.is_empty());
+                let (top, heading) = rows.next().unwrap();
+                let (bottom, actions) = rows.last().unwrap();
+                assert!(
+                    top > 0 && top.abs_diff(h as usize - 1 - bottom) <= 1,
+                    "{cmd} {text}"
+                );
+                assert!(
+                    heading.starts_with("  ") && actions.contains("Esc"),
+                    "{cmd} {text}"
+                );
+                if w > 120 {
+                    assert!(heading.starts_with("            "), "{cmd} {text}");
+                }
+                assert!(!text.contains("unsent draft"));
+            }
+            press(&mut a, K::Esc);
+            assert_eq!(a.input, "unsent draft");
+        }
+    }
+
+    #[test]
+    fn centered_form_cursor_tracks_unicode_and_selected_row_across_resizes() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (_dir, mut a) = fixture();
+        a.command("/model add".into()).unwrap();
+        press(&mut a, K::Tab);
+        a.editor.as_mut().unwrap().paste("界λ");
+        for (w, h) in [(140, 60), (44, 52), (22, 7), (81, 24)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| view::render(f, &mut a)).unwrap();
+            let pos = term.get_cursor_position().unwrap();
+            let buffer = term.backend().buffer();
+            assert_eq!(buffer[(pos.x - 1, pos.y)].symbol(), "λ");
+            assert_eq!(buffer[(pos.x - 3, pos.y)].symbol(), "界");
+            let band: Vec<_> = (0..w)
+                .filter(|&x| buffer[(x, pos.y)].bg == view::SURFACE)
+                .collect();
+            assert!(band[0].abs_diff(w - 1 - band.last().unwrap()) <= 1);
+            assert_eq!(buffer[(band[0], pos.y)].symbol(), "▎");
+        }
+    }
+
+    #[test]
+    fn compact_dialogs_keep_selected_items_and_scrolling_accessible() {
+        let (_dir, mut a) = fixture();
+        press(&mut a, K::F(8));
+        press(&mut a, K::End);
+        for (w, h) in [(22, 7), (40, 12), (62, 64)] {
+            let text = screen(&mut a, w, h);
+            assert!(text.contains("▎ Logging") && text.contains("Esc"), "{text}");
+        }
+        press(&mut a, K::Esc);
+        a.panel(
+            "Preview",
+            (0..80)
+                .map(|n| format!("line {n}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        for _ in 0..12 {
+            press(&mut a, K::PageDown);
+        }
+        assert!(screen(&mut a, 26, 10).contains("line 79"));
+        assert!(screen(&mut a, 100, 60).contains("line 79"));
+        press(&mut a, K::PageUp);
+        assert!(!screen(&mut a, 100, 60).contains("line 79"));
+    }
+
+    #[test]
     fn inline_question_preserves_chat_and_expanded_draft_across_queued_prompts() {
         let (_dir, mut a) = fixture();
         a.log.push(("Ultron".into(), "Here is the plan.".into()));
