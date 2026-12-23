@@ -4681,7 +4681,7 @@ checksum = "8f20bdbfc9915686faa18fb5bbe8b4552778505defbf9f12289beefbc44092a6"
 
 [[package]]
 name = "ultron"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4701,7 +4701,7 @@ dependencies = [
 
 [[package]]
 name = "ultron-core"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
