@@ -62,6 +62,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("q", "Quit Ultron"),
 ];
 pub struct Question {
+    pub offset: usize,
+    pub page: usize,
     pub prompt: String,
     pub approval: bool,
     pub choices: Option<ultron_core::Choices>,
@@ -87,6 +89,7 @@ pub struct App {
     toast: Option<(Instant, String)>,
     pub b: Backend,
     pub cache: view::ChatCache,
+    pub typing: Option<view::Typing>,
     pub library: Option<library::Library>,
     pub preferences: Option<config::Preferences>,
     pub editor: Option<Editor>,
@@ -130,7 +133,7 @@ pub struct App {
     streaming: bool,
     quit: bool,
     reload: bool,
-    draft: String,
+    draft: (String, usize, bool),
 }
 fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
     let branch = Command::new("git")
@@ -159,6 +162,7 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         toast: None,
         logo: view::load_logo(&b.settings.logo).ok(),
         cache: Default::default(),
+        typing: None,
         library: None,
         preferences: None,
         editor: None,
@@ -202,7 +206,7 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         streaming: false,
         quit: false,
         reload: false,
-        draft: String::new(),
+        draft: Default::default(),
     })
 }
 pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
@@ -263,14 +267,21 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
                 dirty = true;
                 a.toast = None;
             }
-            if dirty || a.intro || a.task.is_some() {
+            if dirty
+                || a.intro
+                || a.task.is_some()
+                || a.typing.as_ref().is_some_and(view::Typing::active)
+            {
                 terminal.draw(|f| {
                     view::render(f, &mut a);
                     a.overlay(f);
                 })?;
                 dirty = false
             }
-            let wait = if a.intro {
+            let wait = if a.typing.as_ref().is_some_and(view::Typing::active) {
+                dirty = true;
+                15
+            } else if a.intro {
                 30
             } else if a.task.is_some() {
                 45
@@ -339,7 +350,17 @@ impl App {
         self.streaming
     }
     fn scroll_by(&mut self, up: bool, amount: usize) {
-        let panel = self.panel.is_some() || self.question.is_some();
+        self.typing = None;
+        if let Some(q) = &mut self.question {
+            let step = amount.min(q.page);
+            q.offset = if up {
+                q.offset.saturating_sub(step)
+            } else {
+                q.offset.saturating_add(step)
+            };
+            return;
+        }
+        let panel = self.panel.is_some();
         if up != panel {
             self.scroll = self.scroll.saturating_add(amount)
         } else {
@@ -438,6 +459,7 @@ impl App {
     }
 
     fn note(&mut self, s: String) {
+        self.typing = None;
         self.log.push(("Ultron ·".into(), s));
         self.streaming = false
     }
@@ -445,17 +467,43 @@ impl App {
         if delta.is_empty() {
             return;
         }
-        if self.streaming
-            && let Some((last, text)) = self.log.last_mut()
-            && last == label
-        {
-            text.push_str(&delta);
+        let continuing = self.streaming && self.log.last().is_some_and(|(last, _)| last == label);
+        if continuing {
+            self.log.last_mut().unwrap().1.push_str(&delta);
         } else {
             self.log.push((label.into(), delta));
+        }
+        if label == "Ultron"
+            && self.motion
+            && self.scroll == 0
+            && self.panel.is_none()
+            && self.question.is_none()
+        {
+            if !continuing {
+                self.typing = Some(view::Typing::default());
+            }
+            if let Some(t) = &mut self.typing {
+                t.push(continuing);
+            }
+        } else {
+            self.typing = None;
         }
         self.streaming = true;
     }
     fn event(&mut self, e: Event) {
+        if matches!(
+            &e,
+            Event::Question { .. }
+                | Event::FileChange(_)
+                | Event::Tool(..)
+                | Event::Result(..)
+                | Event::Notice(_)
+                | Event::Notification(..)
+                | Event::FollowUp(_)
+                | Event::Done(Err(_))
+        ) {
+            self.typing = None;
+        }
         match e {
             Event::FollowUp(text) => {
                 self.pending.pop_front();
@@ -524,7 +572,10 @@ impl App {
                 choices,
                 reply,
             } => {
+                self.streaming = false;
                 let question = Question {
+                    offset: 0,
+                    page: 1,
                     prompt,
                     approval,
                     choices,
@@ -541,7 +592,8 @@ impl App {
                 if self.question.is_some() {
                     self.queue.push_back(question)
                 } else {
-                    self.draft = std::mem::take(&mut self.input);
+                    self.draft = (std::mem::take(&mut self.input), self.cursor, self.expanded);
+                    self.expanded = false;
                     self.cursor = 0;
                     self.question = Some(question)
                 }
@@ -593,14 +645,14 @@ impl App {
         }
         self.scroll = 0;
         self.question = self.queue.pop_front();
-        self.input = if self.question.is_none() {
-            std::mem::take(&mut self.draft)
+        if self.question.is_none() {
+            (self.input, self.cursor, self.expanded) = std::mem::take(&mut self.draft);
         } else {
-            String::new()
-        };
-        self.cursor = self.input.len();
+            self.set(String::new());
+        }
     }
     fn launch(&mut self, text: String) {
+        self.typing = None;
         self.accepting = !text.starts_with('/');
         self.scroll = 0;
         self.elapsed = Instant::now();
@@ -918,6 +970,7 @@ impl App {
         Ok(())
     }
     fn command(&mut self, text: String) -> Result<()> {
+        self.typing = None;
         let (cmd, arg) = text.split_once(' ').unwrap_or((&text, ""));
         let arg = arg.trim();
         let s = self.b.store.clone();
@@ -1163,8 +1216,14 @@ impl App {
     fn key(&mut self, k: KeyEvent) -> Result<()> {
         let ctrl = k.modifiers.intersects(M::CONTROL | M::SUPER);
         let alt = k.modifiers.contains(M::ALT);
+        if k.code == K::End || (ctrl && k.code == K::Char('c')) {
+            self.typing = None;
+        }
         if ctrl && k.code == K::Char('d') {
             self.quit = true;
+            return Ok(());
+        }
+        if self.question.is_some() && matches!(k.code, K::F(_)) {
             return Ok(());
         }
         if let Some(q) = &mut self.question
@@ -1367,8 +1426,7 @@ impl App {
                 self.loop_goal = None;
                 self.panel = None;
                 if self.question.take().is_some() {
-                    let draft = std::mem::take(&mut self.draft);
-                    self.set(draft);
+                    (self.input, self.cursor, self.expanded) = std::mem::take(&mut self.draft);
                 }
                 self.queue.clear();
                 self.note("Interrupted".into())
@@ -1838,6 +1896,135 @@ mod tests {
         assert_eq!(saved.logo_color, "#aaccee");
         assert!(!a.motion);
     }
+    fn screen(a: &mut App, width: u16, height: u16) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|f| view::render(f, a)).unwrap();
+        let b = term.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| b[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn inline_question_preserves_chat_and_expanded_draft_across_queued_prompts() {
+        let (_dir, mut a) = fixture();
+        a.log.push(("Ultron".into(), "Here is the plan.".into()));
+        a.insert("unfinished λ");
+        press(&mut a, K::Left);
+        let position = a.cursor;
+        a.expanded = true;
+        let (first, mut answer) = oneshot::channel();
+        let (second, mut next) = oneshot::channel();
+        a.event(Event::Question {
+            prompt: "Which option?".into(),
+            approval: false,
+            choices: Some(ultron_core::Choices {
+                options: vec!["One".into(), "Two".into()],
+                multi_select: false,
+                allow_other: true,
+                allow_cancel: true,
+            }),
+            reply: first,
+        });
+        a.event(Event::Question {
+            prompt: "What name?".into(),
+            approval: false,
+            choices: None,
+            reply: second,
+        });
+        let view = screen(&mut a, 80, 24);
+        assert!(
+            view.contains("Here is the plan.") && view.contains("› One"),
+            "{view}"
+        );
+        assert!(view.lines().skip(12).any(|l| l.contains("Which option?")));
+        assert!(!view.contains("unfinished"));
+        a.insert("Three");
+        assert!(screen(&mut a, 44, 16).contains("Three"));
+        press(&mut a, K::Enter);
+        assert_eq!(answer.try_recv().unwrap(), "Three");
+        assert_eq!(a.input, "");
+        assert!(screen(&mut a, 44, 16).contains("What name?"));
+        a.insert("Lumen");
+        press(&mut a, K::Enter);
+        assert_eq!(next.try_recv().unwrap(), "Lumen");
+        assert!(a.question.is_none() && a.expanded);
+        assert_eq!(a.input, "unfinished λ");
+        assert_eq!(a.cursor, position);
+        assert!(a.history.is_empty());
+    }
+
+    #[test]
+    fn compact_approval_shows_a_safe_default_and_pages_long_commands() {
+        let (_dir, mut a) = fixture();
+        a.log.push(("You".into(), "Run tests".into()));
+        let (reply, mut rx) = oneshot::channel();
+        a.event(Event::Question {
+            prompt: format!("Run command?\n{}last line", "echo test\n".repeat(14)),
+            approval: true,
+            choices: Some(ultron_core::Choices {
+                options: vec![
+                    "No".into(),
+                    "Yes".into(),
+                    "Allow shell for this session".into(),
+                ],
+                multi_select: false,
+                allow_other: false,
+                allow_cancel: true,
+            }),
+            reply,
+        });
+        let view = screen(&mut a, 42, 16);
+        assert!(
+            view.contains("Run tests") && view.contains("› No") && view.contains("Run command?"),
+            "{view}"
+        );
+        assert!(!view.contains('❯'));
+        for _ in 0..15 {
+            press(&mut a, K::PageDown);
+            screen(&mut a, 42, 16);
+        }
+        assert!(screen(&mut a, 42, 16).contains("last line"));
+        for (w, h) in [(22, 7), (27, 10), (32, 12), (60, 20), (98, 36)] {
+            assert!(screen(&mut a, w, h).contains("› No"));
+        }
+        press(&mut a, K::Enter);
+        assert_eq!(rx.try_recv().unwrap(), "No");
+    }
+
+    #[test]
+    fn reveal_is_visual_only_and_skips_on_end_or_reduced_motion() {
+        let (_dir, mut a) = fixture();
+        let message = "**Markdown** and Unicode 日本語 in a long reply. ".repeat(8);
+        a.event(Event::Text(message.clone()));
+        assert!(a.typing.is_none());
+        assert!(screen(&mut a, 80, 24).contains("Markdown"));
+        a.motion = true;
+        a.streaming = false;
+        a.event(Event::Text(message.clone()));
+        a.event(Event::Done(Ok(message.clone())));
+        assert!(a.typing.is_some());
+        assert_eq!(a.log.last().unwrap().1, message);
+        a.insert("draft");
+        press(&mut a, K::End);
+        assert!(a.typing.is_none());
+        assert_eq!(a.input, "draft");
+        assert!(!screen(&mut a, 80, 24).contains("**Markdown"));
+        a.event(Event::Thinking("Excerpt".into()));
+        assert!(a.typing.is_none());
+        a.event(Event::Text("New text".into()));
+        press(&mut a, K::PageUp);
+        assert!(a.typing.is_none());
+    }
+
     #[test]
     fn question_checklist_is_separate_from_command_history() {
         let (_dir, mut a) = fixture();

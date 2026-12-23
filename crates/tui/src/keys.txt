@@ -2,7 +2,8 @@ Enter      send or choose
 Tab        complete
 Alt Enter  new line
 ↑ ↓        navigate or recall prompt
-PgUp/Dn    scroll
+PgUp/Dn    scroll chat or question
+End        show the full reply so far
 Esc        dismiss or cancel
 Ctrl C     interrupt
 Ctrl D     quit

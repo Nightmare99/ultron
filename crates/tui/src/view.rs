@@ -1,9 +1,12 @@
+mod question;
+mod typing;
 use crate::app::App;
 use ratatui::{
     prelude::*,
     widgets::{Block, Clear, Paragraph},
 };
 use std::sync::OnceLock;
+pub(crate) use typing::Typing;
 use unicode_width::UnicodeWidthStr;
 
 pub const BG: Color = Color::Rgb(0, 0, 0);
@@ -677,6 +680,11 @@ fn chat(f: &mut Frame, a: &mut App, r: Rect, accent: Color, p: &Palette) {
             if standalone {
                 lines.push(Line::default());
             }
+            if i + 1 == a.log.len()
+                && let Some(typing) = a.typing.as_mut()
+            {
+                typing.format(&lines);
+            }
             if i == cache.entries.len() {
                 cache.entries.push((key, lines));
             } else {
@@ -684,6 +692,15 @@ fn chat(f: &mut Frame, a: &mut App, r: Rect, accent: Color, p: &Palette) {
             }
         }
         total += cache.entries[i].1.len();
+    }
+    let partial = a
+        .typing
+        .as_mut()
+        .and_then(|typing| typing.advance(std::time::Instant::now()));
+    if let Some((visible, _)) = partial
+        && let Some((_, lines)) = cache.entries.last()
+    {
+        total = total - lines.len() + visible;
     }
     let height = r.height as usize;
     let limit = total.saturating_sub(height);
@@ -706,6 +723,16 @@ fn chat(f: &mut Frame, a: &mut App, r: Rect, accent: Color, p: &Palette) {
         }
         for line in lines.iter().skip(skip) {
             if row >= r.height {
+                return;
+            }
+            if let Some((_, width)) = partial
+                && limit - offset + row as usize + 1 == total
+            {
+                let width = width.min(r.width);
+                f.render_widget(line, Rect::new(r.x, r.y + row, width, 1));
+                if width < r.width {
+                    draw(f, r.x + width, r.y + row, 1, "▏", accent);
+                }
                 return;
             }
             f.render_widget(line, Rect::new(r.x, r.y + row, r.width, 1));
@@ -902,7 +929,9 @@ pub fn render(f: &mut Frame, a: &mut App) {
     if pre.last().unwrap().width() == available {
         pre.push(String::new())
     }
-    let max_rows = if a.expanded {
+    let max_rows = if a.question.is_some() {
+        (h / 5).clamp(1, 4)
+    } else if a.expanded {
         h - 6
     } else {
         (h / 3).clamp(1, 6)
@@ -915,38 +944,56 @@ pub fn render(f: &mut Frame, a: &mut App) {
     let skip = pre.len().saturating_sub(num as usize);
     let y = h - num - 3;
     let box_area = Rect::new(x, y - 1, width, num + 2);
-    f.render_widget(Block::default().bg(p.panel), box_area);
-    let active = if a.question.is_some() {
-        Color::Yellow
+    let fixed = a
+        .question
+        .as_ref()
+        .and_then(|q| q.choices.as_ref())
+        .is_some_and(|c| !c.allow_other);
+    let active = if a.question.as_ref().is_some_and(|q| q.approval) {
+        Color::Rgb(235, 188, 101)
     } else {
         accent
     };
-    for i in y - 1..=y + num {
-        draw(f, x, i, 1, "▎", active)
-    }
-    draw(f, x + 2, y, 1, "❯", active);
-    for (i, line) in input.iter().skip(skip).take(num as usize).enumerate() {
-        draw(f, x + 4, y + i as u16, width - 5, line, p.fg)
-    }
-    if a.input.is_empty() {
-        let hint = if let Some(q) = &a.question {
-            if q.approval && q.choices.is_some() {
-                "↑ ↓ choose   ·   Enter to confirm"
-            } else if q.approval {
-                "Approve?  y / N  ·  Enter to confirm"
+    let picking = a
+        .question
+        .as_ref()
+        .and_then(|q| q.choices.as_ref().map(|c| q.selected < c.options.len()))
+        .unwrap_or(false);
+    if !fixed {
+        f.render_widget(Block::default().bg(p.panel), box_area);
+        for i in y - 1..=y + num {
+            draw(f, x, i, 1, "▎", active)
+        }
+        draw(f, x + 2, y, 1, "❯", active);
+        for (i, line) in input.iter().skip(skip).take(num as usize).enumerate() {
+            draw(f, x + 4, y + i as u16, width - 5, line, p.fg)
+        }
+        if a.input.is_empty() {
+            let hint = if let Some(q) = &a.question {
+                if picking {
+                    "Or type your own answer…"
+                } else if q.approval {
+                    "Approve?  y / N  ·  Enter to confirm"
+                } else {
+                    "Your answer…"
+                }
+            } else if a.png.is_some() {
+                "Image attached · add a prompt…"
+            } else if a.task.is_some() {
+                "Working…"
             } else {
-                "Your answer…"
-            }
-        } else if a.png.is_some() {
-            "Image attached · add a prompt…"
-        } else if a.task.is_some() {
-            "Working…"
-        } else {
-            "Ask Ultron to build, fix, or explain…"
-        };
-        draw(f, x + 5, y, width - 6, hint, p.sub);
+                "Ask Ultron to build, fix, or explain…"
+            };
+            draw(f, x + 5, y, width - 6, hint, p.sub);
+        }
     }
-    let mut body = Rect::new(x, 3, width, (y - 1).saturating_sub(4));
+    let top = if let Some(q) = &mut a.question {
+        question::dock(f, q, if fixed { h - 2 } else { box_area.y }, active, &p)
+    } else {
+        box_area.y
+    };
+    let body_y = if a.question.is_some() && h < 18 { 2 } else { 3 };
+    let mut body = Rect::new(x, body_y, width, top.saturating_sub(body_y + 1));
     if let Some((since, phase)) = a.compacting
         && body.height >= 2
         && a.scroll == 0
@@ -970,6 +1017,7 @@ pub fn render(f: &mut Frame, a: &mut App) {
         }
     }
     if let Some(latest) = a.pending.back()
+        && a.question.is_none()
         && body.height > 0
     {
         draw(
@@ -1027,60 +1075,8 @@ pub fn render(f: &mut Frame, a: &mut App) {
             }
         }
     }
-    if let Some(q) = &a.question {
-        body.y = 2;
-        body.height = y.saturating_sub(3);
-        f.render_widget(Clear, body);
-        let mut lines = rows(&q.prompt, body.width as usize);
-        if let Some(c) = &q.choices {
-            let count = c.options.len() + usize::from(c.allow_other);
-            let n = count.min(body.height.saturating_sub(1) as usize);
-            body.height -= n as u16;
-            let first = (q.selected + 1).saturating_sub(n);
-            for i in first..first + n {
-                let label = c.options.get(i).map_or("Other…", String::as_str);
-                let mark = if q.checked.contains(&i) {
-                    "✓"
-                } else if q.selected == i {
-                    "›"
-                } else {
-                    " "
-                };
-                draw(
-                    f,
-                    x,
-                    body.bottom() + (i - first) as u16,
-                    width,
-                    &format!("{mark} {label}"),
-                    if q.selected == i { accent } else { p.fg },
-                );
-            }
-        }
-        if lines.is_empty() {
-            lines.push(String::new());
-        }
-        let start = a
-            .scroll
-            .min(lines.len().saturating_sub(body.height as usize));
-        f.render_widget(
-            Paragraph::new(lines[start..].join("\n"))
-                .bg(BG)
-                .fg(Color::Yellow),
-            body,
-        );
-    }
-    let footer = if let Some(c) = a.question.as_ref().and_then(|q| q.choices.as_ref()) {
-        format!(
-            "↑ ↓ move   {}↵ choose{}",
-            if c.multi_select {
-                "Space toggle   "
-            } else {
-                ""
-            },
-            if c.allow_cancel { "   Esc cancel" } else { "" }
-        )
-    } else if a.question.is_some() {
-        "PgUp/Dn review    Esc decline".into()
+    let footer = if let Some(q) = &a.question {
+        question::footer(q, width)
     } else if !a.choices.is_empty() {
         "↑ ↓ navigate    Tab complete    ↵ choose".into()
     } else if let Some((since, _)) = a.compacting {
@@ -1107,6 +1103,8 @@ pub fn render(f: &mut Frame, a: &mut App) {
             },
             a.elapsed.elapsed().as_secs()
         )
+    } else if a.typing.as_ref().is_some_and(Typing::active) {
+        "End  show full reply".into()
     } else if a.expanded {
         "F5 close composer    Ctrl Enter send".into()
     } else if a.scroll > 0 {
@@ -1122,45 +1120,49 @@ pub fn render(f: &mut Frame, a: &mut App) {
     } else {
         "↵ send".into()
     };
-    let meter = context_meter(
-        a.context,
-        match width {
-            90.. => 32,
-            64.. => 23,
-            38.. => 12,
-            _ => 7,
-        },
-        accent,
-        p.sub,
-    );
-    let mw = meter.width() as u16;
-    let room = width.saturating_sub(mw + 4);
-    let status = if a.b.yolo {
-        "YOLO".to_owned()
-    } else if a.b.shell_approved() {
-        "shell approved".into()
-    } else if a.cache_read > 0 {
-        format!("{} cached", a.cache_read)
-    } else if a.tokens > 0 {
-        format!("{} tokens", a.tokens)
+    if a.question.is_some() {
+        draw(f, x + 1, h - 1, width - 2, &footer, p.sub);
     } else {
-        "ask before shell".into()
-    };
-    let sw = status.width() as u16;
-    let mut help_width = room;
-    if sw + 2 <= room && (a.b.shell_approved() || sw + 2 + footer.width() as u16 <= room) {
-        help_width -= sw + 2;
-        draw(
-            f,
-            x + room - sw + 1,
-            h - 1,
-            sw,
-            &status,
-            if a.b.shell_approved() { accent } else { p.sub },
+        let meter = context_meter(
+            a.context,
+            match width {
+                90.. => 32,
+                64.. => 23,
+                38.. => 12,
+                _ => 7,
+            },
+            accent,
+            p.sub,
         );
+        let mw = meter.width() as u16;
+        let room = width.saturating_sub(mw + 4);
+        let status = if a.b.yolo {
+            "YOLO".to_owned()
+        } else if a.b.shell_approved() {
+            "shell approved".into()
+        } else if a.cache_read > 0 {
+            format!("{} cached", a.cache_read)
+        } else if a.tokens > 0 {
+            format!("{} tokens", a.tokens)
+        } else {
+            "ask before shell".into()
+        };
+        let sw = status.width() as u16;
+        let mut help_width = room;
+        if sw + 2 <= room && (a.b.shell_approved() || sw + 2 + footer.width() as u16 <= room) {
+            help_width -= sw + 2;
+            draw(
+                f,
+                x + room - sw + 1,
+                h - 1,
+                sw,
+                &status,
+                if a.b.shell_approved() { accent } else { p.sub },
+            );
+        }
+        draw(f, x + 1, h - 1, help_width, &footer, p.sub);
+        f.render_widget(meter, Rect::new(x + width - mw - 1, h - 1, mw, 1));
     }
-    draw(f, x + 1, h - 1, help_width, &footer, p.sub);
-    f.render_widget(meter, Rect::new(x + width - mw - 1, h - 1, mw, 1));
     if let Some((title, text)) = &a.panel {
         let area = Rect::new(x, 1, width, h - 2);
         f.render_widget(Clear, area);
@@ -1182,7 +1184,7 @@ pub fn render(f: &mut Frame, a: &mut App) {
             f.render_widget(s, Rect::new(x + 2, 4 + i as u16, width - 4, 1));
         }
         draw(f, x + 2, h - 2, width - 4, "↑ ↓ scroll   Esc close", p.fg);
-    } else {
+    } else if !picking {
         f.set_cursor_position((
             x + 4 + pre.last().unwrap().width() as u16,
             y + (pre.len() - skip - 1) as u16,
