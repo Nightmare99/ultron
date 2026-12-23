@@ -39,6 +39,8 @@ A live frontend should display tool summaries and results, route approval questi
 
 Use `store.sessions()` to list IDs and names. Pass either to `reset` and access the canonical ID via `agent.session`. `store.rename(&agent.session, name)` updates the public name under a profile lock. A separate lock serializes turns for each conversation. After cancellation the session stores the interrupted request and short tool evidence. The next turn can use that context without replaying incomplete protocol messages.
 
+For Clanker imports, `store.imports("clanker")` lists workspace snapshot IDs and titles, newest first. Pass the selected ID to `store.import("clanker", id)` to persist a new profile session and return its transcript. Call `agent.reset(Some(session.id))` to continue with the current Ultron model. Importing makes no provider requests.
+
 Use `queue_followup` to send instructions while the model is busy. `Event::FollowUp` marks consumption. On completion, use `take_pending` to check for late arrivals. `Backend::agents`, `steer` and `stop_agent` provide specialist controls. `Backend::refresh_models` updates an account without signing in again.
 
 The provider adapter consumes SSE while fulfilling Rig's completion request. Rig handles tool selection and multi-turn history. Native tool calls, results and images are converted at the protocol boundary. Provider-specific replay data for the active round stays separate from user-visible text.

@@ -97,6 +97,7 @@ pub struct App {
     pub cursor: usize,
     pub choices: Vec<(String, String)>,
     skill_names: Option<Vec<(String, String)>>,
+    clanker_sessions: Option<Vec<(String, String)>>,
     pub selected: usize,
     pub task: Option<tokio::task::JoinHandle<()>>,
     pub scroll: usize,
@@ -168,6 +169,7 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         cursor: 0,
         choices: vec![],
         skill_names: None,
+        clanker_sessions: None,
         selected: 0,
         task: None,
         scroll: 0,
@@ -644,6 +646,7 @@ impl App {
     }
     fn set(&mut self, s: String) {
         self.input = s;
+        self.clanker_sessions = None;
         self.skill_names = None;
         self.cursor = self.input.len();
         self.choices.clear();
@@ -745,11 +748,26 @@ impl App {
                     .into_iter()
                     .map(|v| (v, String::new()))
                     .collect(),
+                "/import" if q.starts_with("clanker ") => {
+                    let sessions = self
+                        .clanker_sessions
+                        .get_or_insert_with(|| self.b.store.imports("clanker").unwrap_or_default());
+                    let filter = q["clanker ".len()..].trim().to_lowercase();
+                    self.choices = sessions
+                        .iter()
+                        .filter(|(id, title)| {
+                            id.to_lowercase().contains(&filter)
+                                || title.to_lowercase().contains(&filter)
+                        })
+                        .map(|(id, title)| (format!("/import clanker {id}"), title.clone()))
+                        .collect();
+                    return;
+                }
                 "/theme" | "/import" => {
                     let words = match cmd {
                         "/theme" => "cyan glacier moss violet amber ember",
 
-                        _ => "codex claude copilot opencode",
+                        _ => "clanker codex claude copilot opencode",
                     };
                     words
                         .split_whitespace()
@@ -989,9 +1007,29 @@ impl App {
                     self.note("No matching conversations".into())
                 }
             }
-            "/restore" | "/resume" => {
-                self.b.reset(Some(arg.into()))?;
-                let session = s.session(&self.b.session)?;
+            "/import" if !arg.contains(' ') => {
+                let sessions = s.imports(arg)?;
+                if sessions.is_empty() {
+                    self.note("No sessions for this workspace".into())
+                } else if arg == "clanker" {
+                    self.set("/import clanker ".into());
+                    self.clanker_sessions = Some(sessions);
+                    self.complete();
+                } else {
+                    self.choices = sessions
+                        .into_iter()
+                        .map(|(k, t)| (format!("/import {arg} {k}"), t))
+                        .collect();
+                }
+            }
+            "/restore" | "/resume" | "/import" => {
+                let session = if cmd == "/import" {
+                    let (source, key) = arg.split_once(' ').context("Choose an import source")?;
+                    s.import(source, key.trim())?
+                } else {
+                    s.session(arg)?
+                };
+                self.b.reset(Some(session.id.clone()))?;
                 self.context = self.b.context_usage(&session);
                 self.title = session.name;
                 self.updates.clear();
@@ -1001,25 +1039,6 @@ impl App {
                 self.input_tokens = 0;
                 self.cache_read = 0;
                 self.cache_written = 0;
-            }
-            "/import" => {
-                if let Some((source, key)) = arg.split_once(' ') {
-                    let imported = s.import(source, key)?;
-                    self.context = self.b.context_usage(&imported);
-                    self.b.reset(Some(imported.id))?;
-                    self.title = s.session(&self.b.session)?.name;
-                    self.updates.clear();
-                    self.log = imported.transcript;
-                } else {
-                    self.choices = s
-                        .imports(arg)?
-                        .into_iter()
-                        .map(|(k, t)| (format!("/import {arg} {k}"), t))
-                        .collect();
-                    if self.choices.is_empty() {
-                        self.note("No sessions for this workspace".into())
-                    }
-                }
             }
             "/memories" => self.panel("Memories", s.memories(arg)?),
             "/revise" => {
@@ -1497,6 +1516,35 @@ mod tests {
         let store = Store::new(tmp.path().into(), tmp.path().join("profile")).unwrap();
         let a = build_app(Backend::open(store).unwrap(), true, channel().0).unwrap();
         (tmp, a)
+    }
+    #[test]
+    fn import_clanker_filters_titles_and_opens_the_selected_copy() {
+        let (_tmp, mut a) = fixture();
+        let dir = a.b.store.root.join(".clanker/conversations");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (id, title) in [("abcd1234", "Cache review"), ("abcd5678", "Parser review")] {
+            std::fs::write(dir.join(format!("{id}.json")),json!({"title":title, "messages":[{"type":"human","content":"request"},{"type":"ai","content":title}]}).to_string()).unwrap();
+        }
+        a.insert("/import clan");
+        press(&mut a, K::Enter);
+        assert_eq!(a.input, "/import clanker ");
+        assert_eq!(a.choices.len(), 2);
+        a.insert("PARSE");
+        assert_eq!(
+            a.choices,
+            vec![("/import clanker abcd5678".into(), "Parser review".into())]
+        );
+        a.tokens = 300;
+        a.scroll = 5;
+        press(&mut a, K::Enter);
+        assert_eq!(a.title, "Parser review");
+        assert_eq!(a.log[1].1, "Parser review");
+        assert_eq!((a.tokens, a.scroll), (0, 0));
+        assert!(a.task.is_none());
+        assert_eq!(a.b.store.session(&a.title).unwrap().id, a.b.session);
+        a.insert("/import clanker abcd1234");
+        press(&mut a, K::Enter);
+        assert_eq!(a.title, "Cache review");
     }
     #[test]
     fn skill_shortcuts_complete_without_consuming_the_task() {

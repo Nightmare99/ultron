@@ -47,6 +47,12 @@ Conversations live in `~/.ultron/sessions/`. Ultron copies older per-workspace s
 
 ↑ and ↓ recall submitted prompts and slash commands across launches. Down past the newest entry restores the draft. Use Alt+↑ or Alt+↓ when a completion menu is open. Type part of a command and press Ctrl+R repeatedly to search backward. The last 1,000 entries are stored in `~/.ultron/history.json`. Adjacent duplicates, inputs over 128 KiB, attachments and approval answers are excluded.
 
+### Import a Clanker conversation
+
+Start Ultron in the project where you used Clanker. Type `/import clanker` and press Enter. The picker shows the most recently updated conversations first. Type part of a title or ID to filter, use ↑ and ↓ to select, then press Enter to open a copy. If you know the ID, use `/import clanker abcd1234` directly.
+
+Ultron reads `.clanker/conversations/` in that project. It copies user and assistant text into a new session under `~/.ultron/sessions/`, keeps the latest title when available, and adds a number if the name is taken. It leaves the original files untouched. The imported conversation uses your current Ultron model. System instructions, tool calls, tool results and image attachments stay out of the imported history. Use `/history` to find the copy later.
+
 ## Providers
 
 Open **F8**, `/settings`, `/config` or `ultron config` for terminal settings. Use ↑ and ↓ to choose a section, Enter to open it and Esc to go back. Accounts supports sign-in, model refresh and disconnect. Choose Models to select a model after signing in. A provider prefix distinguishes an account from a separate API key.
@@ -81,7 +87,7 @@ For remote access, `ultron openai-login --manual --no-browser` accepts the compl
 | Compose | Enter sends. Alt+Enter inserts a line. F5 expands the editor. Use Ctrl+Enter where supported, or F5 followed by Enter. Ctrl+V reads the system clipboard, including PNG image input. |
 | Navigate | Mouse wheel and Page Up or Page Down scroll inside the active view. Drag to copy text. F3 shows activity, F2 shows specialists, F4 shows file changes and F6 shows memory. |
 | Review and undo | `/changes`, `/undo` or `/undo turn`. Ultron checks the current file against recorded output before restoring it. In F4, use ← and → to select an edit. Press u twice to undo it or t twice to undo the turn. The inline preview shows numbered lines and counts for the entire file. F4 opens the complete diff for recorded file-tool edits. |
-| Manage context | `/compact`, `/history`, `/restore`, `/clear` or `/import`. Import reads local Codex, Claude Code, Copilot CLI or OpenCode conversations for the workspace. It imports prose and omits tool payloads. |
+| Manage context | `/compact`, `/history`, `/restore`, `/clear` or `/import`. Import reads local Clanker, Codex, Claude Code, Copilot CLI or OpenCode conversations for the workspace. It imports prose and omits tool payloads. |
 | Work with memory | `/remember TEXT`, `/remember global TEXT`, `/memories QUERY`, `/revise ID TEXT`, `/forget ID`. A successful save shows the memory title, scope and ID. Search titles and contents with F6 or `/memories QUERY`. All keywords must match, in any order. The agent can save comma-separated tags, filter by tag, and limit recall and list results. Revisions preserve prior values locally until the memory is deleted. Removing a memory leaves earlier conversation records intact. Memories default to the workspace. |
 | Adjust behavior | `/effort`, `/theme`, `/motion`, `/config`, `/mcp`, `/workflow`, `/skills`. Effort support depends on the selected model. |
 | Send follow-ups | Submit text during a running turn. Ultron queues it until the next model call or starts another turn when the current reply finishes. |

@@ -970,6 +970,15 @@ pub fn render(f: &mut Frame, a: &mut App) {
                 rect,
             );
             let c = if i == a.selected { accent } else { p.fg };
+            if let Some(id) = cmd.strip_prefix("/import clanker ") {
+                if width > 44 {
+                    draw(f, x + 2, rect.y, width - 15, desc, c);
+                    draw(f, x + width - 12, rect.y, 11, id, p.sub);
+                } else {
+                    draw(f, x + 2, rect.y, width.saturating_sub(3), desc, c);
+                }
+                continue;
+            }
             let text = if cmd.starts_with("/import ") && cmd.len() > width as usize {
                 desc
             } else {

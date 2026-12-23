@@ -1,3 +1,4 @@
+mod clanker;
 use super::*;
 use rusqlite::{Connection, OpenFlags};
 use std::io::{BufRead, BufReader};
@@ -56,6 +57,9 @@ fn db() -> Result<Connection> {
 }
 impl Store {
     pub fn imports(&self, source: &str) -> Result<Vec<(String, String)>> {
+        if source == "clanker" {
+            return clanker::list(self);
+        }
         if source == "opencode" {
             let db = db()?;
             let mut stmt = db.prepare("SELECT id,title FROM session WHERE parent_id IS NULL AND directory=? ORDER BY time_updated DESC")?;
@@ -74,7 +78,7 @@ impl Store {
             ),
             "claude" => ("CLAUDE_CONFIG_DIR", ".claude", vec!["projects"]),
             "copilot" => ("COPILOT_HOME", ".copilot", vec!["session-state"]),
-            _ => bail!("Choose codex, claude, copilot or opencode"),
+            _ => bail!("Choose clanker, codex, claude, copilot or opencode"),
         };
         let base = std::env::var_os(env)
             .map(PathBuf::from)
@@ -122,6 +126,9 @@ impl Store {
         Ok(list.into_iter().map(|(_, p, title)| (p, title)).collect())
     }
     pub fn import(&self, source: &str, key: &str) -> Result<Session> {
+        if source == "clanker" {
+            return clanker::import(self, key);
+        }
         let mut s = Session {
             id: id(),
             ..Default::default()

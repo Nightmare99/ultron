@@ -15,6 +15,35 @@ fn normalized(name: &str) -> String {
     name.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+impl Session {
+    /// Use the same title in an import picker and on first save. Leave room
+    /// for a numeric suffix if another conversation already has this name.
+    pub(super) fn suggested_name(&self) -> String {
+        let (title, limit) = if self.name.trim().is_empty() {
+            let prompt = self
+                .transcript
+                .iter()
+                .find(|(role, _)| role == "You")
+                .map(|(_, text)| text.as_str())
+                .unwrap_or_default();
+            (prompt, 48)
+        } else {
+            (self.name.as_str(), 72)
+        };
+        let title: String = normalized(title)
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(limit)
+            .collect();
+        let title = title.trim();
+        if title.is_empty() || (title.len() == 12 && title.bytes().all(|b| b.is_ascii_hexdigit())) {
+            "Conversation".into()
+        } else {
+            title.into()
+        }
+    }
+}
+
 // A concurrently spawned process can briefly inherit a file descriptor.
 // Unlock explicitly instead of relying on the last descriptor closing.
 pub(super) struct Lease(File);
@@ -161,21 +190,8 @@ impl Store {
                     "A conversation named “{name}” already exists"
                 );
             } else {
-                let title = s
-                    .transcript
-                    .iter()
-                    .find(|(role, _)| role == "You")
-                    .map(|(_, t)| normalized(t))
-                    .unwrap_or_default();
-                let title: String = title.chars().filter(|c| !c.is_control()).take(48).collect();
-                let base = if title.trim().is_empty()
-                    || (title.len() == 12 && title.bytes().all(|b| b.is_ascii_hexdigit()))
-                {
-                    "Conversation"
-                } else {
-                    title.trim()
-                };
-                name = base.into();
+                let base = s.suggested_name();
+                name = base.clone();
                 let mut i = 2;
                 while taken(&name) {
                     name = format!("{base} ({i})");
