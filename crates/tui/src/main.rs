@@ -1,9 +1,6 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use std::{
-    io::{self, Write},
-    process::Command,
-};
+use std::io::{self, Write};
 use ultron_core::{Backend, Compaction, Event, Sender, Store, channel};
 mod app;
 mod config;
@@ -37,6 +34,7 @@ struct Args {
     /// Skip confirmation for shell commands and file tools outside the workspace
     #[arg(long)]
     yolo: bool,
+    /// Check the latest stable release and print JSON without installing it
     #[arg(long)]
     check_update: bool,
     #[arg(long)]
@@ -85,26 +83,15 @@ async fn main() -> Result<()> {
             }
         }
     }
-    let mut b = Backend::open(Store::current()?)?;
+    let store = Store::current()?;
     if args.check_update {
-        let status = Command::new("gh")
-            .args([
-                "release",
-                "view",
-                "-R",
-                "Nightmare99/ultron",
-                "--json",
-                "tagName,url",
-            ])
-            .status()?;
-        if !status.success() {
-            bail!(
-                "No accessible release. Installed {}",
-                env!("CARGO_PKG_VERSION")
-            )
-        }
+        println!(
+            "{}",
+            serde_json::to_string(&store.latest_release(true).await?)?
+        );
         return Ok(());
     }
+    let mut b = Backend::open(store)?;
     if args.history {
         for (id, title) in b.store.sessions()? {
             println!("{title}  ·  {id}")

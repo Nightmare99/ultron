@@ -1029,6 +1029,16 @@ pub fn render(f: &mut Frame, a: &mut App) {
         composer::render(f, a, accent, &p);
         return;
     }
+    if a.b.settings.check_updates
+        && let Some(tag) = &a.available_release
+    {
+        let message = if w >= 42 {
+            format!("↑  Ultron {tag} available    /updates")
+        } else {
+            format!("↑ {tag}  /updates")
+        };
+        draw(f, x, 0, width, &message, accent);
+    }
     let available = (width - 6) as usize;
     let input = rows(&a.input, available);
     let mut pre = rows(&a.input[..a.cursor], available);

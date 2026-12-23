@@ -2,6 +2,8 @@
 
 The `ultron-core` crate owns model selection, account access, tool execution and storage. It depends on Tokio and Rig. Ratatui, terminal input, the clipboard and the settings page live in the `ultron` binary crate.
 
+To show update information, call `Store::latest_release(false)` from a background task. It returns a `Release` with the installed version, latest stable tag, release URL and availability flag. Pass `true` to bypass the five-minute cache on a manual check. Frontends decide when to run this optional request and should respect `Settings::check_updates` on startup. Opening a backend alone makes no release request.
+
 Construct a `Store` for an explicit project and profile. Keep one `Backend` per active conversation and run one turn at a time on that conversation. Clones share job, subagent and read state. A new frontend can start with the following pattern.
 
 ```rust

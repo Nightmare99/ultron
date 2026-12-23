@@ -40,6 +40,8 @@ mod storage;
 #[cfg(test)]
 mod test_provider;
 mod tools;
+mod updates;
+pub use updates::Release;
 mod vision;
 pub use changes::{DiffLine, FileUpdate};
 pub use compaction::ContextUsage;

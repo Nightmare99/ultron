@@ -24,6 +24,10 @@ irm https://raw.githubusercontent.com/Nightmare99/ultron/main/scripts/install.ps
 
 The installers check the archive against the release’s SHA-256 manifest, run `ultron --version` and install into `~/.local/bin`. Add that directory to PATH if needed. Set `ULTRON_BIN_DIR` to change the destination or `ULTRON_VERSION` to pin a tag such as `v0.2.0`. You can also [download a release](https://github.com/Nightmare99/ultron/releases/latest) and extract it manually.
 
+The TUI checks for a newer stable release in the background. It only fetches public release metadata, caches a successful check for five minutes in `~/.ultron/release.json`, and stays quiet when offline or up to date. If a newer version is available, the top line points to `/updates`. That command checks immediately and shows the installation instructions for your OS. Updates are always manual.
+
+Turn startup checks off in **F8 → Updates** or set `ULTRON_NO_UPDATE_CHECK=1`. Run `ultron --check-update` for a fresh JSON result with `installed`, `tagName`, `url` and `updateAvailable`.
+
 Open `ultron config` for terminal settings.
 
 Connect an account or set a provider key, then launch Ultron from the project you want it to work on. The launch screen accepts input immediately. Any key ends the animation. Use `--no-motion` or set `REDUCE_MOTION=1` for a static start.

@@ -24,6 +24,7 @@ pub enum Section {
     Tools,
     Shell,
     Servers,
+    Updates,
     Logging,
 }
 const MENU: &[(Section, &str, &str)] = &[
@@ -55,6 +56,7 @@ const MENU: &[(Section, &str, &str)] = &[
         "MCP servers",
         "Local processes and remote connections",
     ),
+    (Updates, "Updates", "Enter toggles startup release checks"),
     (
         Logging,
         "Logging",
@@ -330,6 +332,7 @@ impl Preferences {
                             ),
                             Shell => format!("{} blocked", s.blocked_commands.len()),
                             Servers => format!("{} configured", s.mcp.len()),
+                            Updates => on(s.check_updates),
                             Logging => {
                                 if s.logging.enabled {
                                     s.logging.level.clone()
@@ -431,6 +434,12 @@ impl Preferences {
             }
             K::Down | K::Tab | K::PageDown => {
                 *index = (*index + if k == K::PageDown { 8 } else { 1 }).min(last)
+            }
+            K::Enter | K::Right | K::Char(' ') if !self.inside && section == Updates => {
+                let mut settings = b.store.settings()?;
+                settings.check_updates = !settings.check_updates;
+                b.store.configure(&settings)?;
+                b.settings = settings;
             }
             K::Enter | K::Right if !self.inside => match section {
                 Models => return Ok(Action::Edit(Editor::models(b))),

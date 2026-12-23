@@ -13,6 +13,7 @@ use crossterm::{
 use serde_json::json;
 use std::{
     collections::VecDeque,
+    process::Command,
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
@@ -52,6 +53,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("logs", "View diagnostic logs"),
     ("usage", "View token and prompt cache usage"),
     ("mcp", "Test MCP servers and list tools"),
+    ("updates", "Check for a new Ultron release"),
     ("config", "Open settings"),
     ("settings", "Open settings"),
     ("reload", "Restart in this session"),
@@ -109,6 +111,8 @@ impl Composer {
 }
 
 pub struct App {
+    pub available_release: Option<String>,
+    update_check: Option<oneshot::Receiver<Result<ultron_core::Release>>>,
     review: Option<Review>,
     selection: Option<Selection>,
     clipboard: Option<arboard::Clipboard>,
@@ -182,6 +186,8 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
     let reduced = no_motion || std::env::var_os("REDUCE_MOTION").is_some();
     let motion = b.settings.motion && !reduced;
     Ok(App {
+        available_release: None,
+        update_check: None,
         review: None,
         selection: None,
         clipboard: None,
@@ -242,6 +248,9 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
         a.intro = false;
         a.preferences = Some(Default::default());
     }
+    if a.b.settings.check_updates && std::env::var_os("ULTRON_NO_UPDATE_CHECK").is_none() {
+        a.check_updates(false);
+    }
     let mut terminal = ratatui::init();
     struct Capture;
     impl Drop for Capture {
@@ -262,6 +271,7 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
         )?;
         let mut dirty = true;
         while !a.quit {
+            dirty |= a.poll_updates();
             for _ in 0..512 {
                 if let Ok(e) = rx.try_recv() {
                     a.event(e);
@@ -372,6 +382,59 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
     Ok(())
 }
 impl App {
+    fn check_updates(&mut self, manual: bool) {
+        if manual {
+            self.panel("Updates", "Checking GitHub for a stable release…".into());
+        }
+        let store = self.b.store.clone();
+        let (tx, rx) = oneshot::channel();
+        self.update_check = Some(rx);
+        tokio::spawn(async move {
+            let _ = tx.send(store.latest_release(manual).await);
+        });
+    }
+
+    fn poll_updates(&mut self) -> bool {
+        use oneshot::error::TryRecvError;
+        let Some(rx) = self.update_check.as_mut() else {
+            return false;
+        };
+        let result = match rx.try_recv() {
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Closed) => Err(anyhow::anyhow!("Update check interrupted")),
+            Ok(result) => result,
+        };
+        self.update_check = None;
+        if let Ok(info) = &result {
+            self.available_release = info.update_available.then(|| info.tag_name.clone());
+        }
+        if let Some((title, text)) = &mut self.panel
+            && title == "Updates"
+        {
+            *text = match result {
+                Ok(info) if info.update_available => {
+                    let command = if cfg!(windows) {
+                        "irm https://raw.githubusercontent.com/Nightmare99/ultron/main/scripts/install.ps1 | iex"
+                    } else {
+                        "curl -fsSL https://raw.githubusercontent.com/Nightmare99/ultron/main/scripts/install.sh | sh"
+                    };
+                    format!(
+                        "Installed   v{}\nAvailable   {}\n\n{}\n\nQuit Ultron and run in your shell to update\n\n{command}",
+                        info.installed, info.tag_name, info.url
+                    )
+                }
+                Ok(info) => format!(
+                    "Ultron v{} is up to date.\n\nLatest release   {}\n{}",
+                    info.installed, info.tag_name, info.url
+                ),
+                Err(e) => format!(
+                    "Could not check for updates. {e}\n\nhttps://github.com/Nightmare99/ultron/releases/latest"
+                ),
+            };
+        }
+        true
+    }
+
     pub fn streaming_active(&self) -> bool {
         self.streaming
     }
@@ -1064,6 +1127,7 @@ impl App {
                 )
             }
 
+            "/updates" => self.check_updates(true),
             "/config" | "/settings" => self.preferences = Some(Default::default()),
             "/model" | "/models" if arg.is_empty() => self.editor = Some(Editor::models(&self.b)),
             "/model" if matches!(arg, "add" | "edit") => {
@@ -1622,6 +1686,7 @@ impl App {
                                 | "/stop"
                                 | "/logs"
                                 | "/usage"
+                                | "/updates"
                                 | "/changes"
                         )
                     ) || text == "/loop off"
@@ -1801,6 +1866,33 @@ mod tests {
         press(&mut a, K::F(2));
         assert!(a.panel.as_ref().unwrap().0.starts_with("Tasks"));
     }
+    #[test]
+    fn update_notice_is_independent_of_chat_and_settings_control_startup_checks() {
+        let (_dir, mut a) = fixture();
+        a.insert("keep my draft");
+        let (tx, rx) = oneshot::channel();
+        a.update_check = Some(rx);
+        assert!(!a.poll_updates());
+        tx.send(Ok(ultron_core::Release {
+            installed: "1.0.0",
+            tag_name: "v1.1.0".into(),
+            url: String::new(),
+            update_available: true,
+        }))
+        .unwrap();
+        assert!(a.poll_updates());
+        assert!(screen(&mut a, 70, 21).contains("v1.1.0 available"));
+        assert!(a.log.is_empty() && a.panel.is_none());
+        press(&mut a, K::F(8));
+        press(&mut a, K::End);
+        press(&mut a, K::Up);
+        press(&mut a, K::Enter);
+        press(&mut a, K::Esc);
+        assert!(!a.b.store.settings().unwrap().check_updates);
+        assert!(!screen(&mut a, 70, 21).contains("v1.1.0"));
+        assert_eq!(a.input, "keep my draft");
+    }
+
     #[test]
     fn native_settings_save_discard_toggle_and_disconnect() {
         let (_dir, mut a) = fixture();
