@@ -10,6 +10,9 @@ Ctrl D     quit
 Ctrl V     paste image or text
 F2 tasks   F3 history   F4 changes
 F5 composer   F6 memories
+Tab        switch Write and Preview in the composer
+Shift Tab  preview while completing a command or skill
+Ctrl Enter send from either composer tab
 F7 models   F8 settings   /theme appearance
 F9 skills   Tab switch to agents
 $          complete a skill name, then add optional text

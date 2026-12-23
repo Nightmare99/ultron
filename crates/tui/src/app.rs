@@ -82,6 +82,32 @@ struct Review {
     index: usize,
     confirm: Option<bool>,
 }
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Composer {
+    #[default]
+    Compact,
+    Write,
+    Preview {
+        offset: usize,
+        page: usize,
+    },
+}
+impl Composer {
+    pub fn expanded(self) -> bool {
+        self != Self::Compact
+    }
+    pub fn preview(self) -> bool {
+        matches!(self, Self::Preview { .. })
+    }
+    fn toggle(&mut self) {
+        *self = if self.preview() {
+            Self::Write
+        } else {
+            Self::Preview { offset: 0, page: 1 }
+        };
+    }
+}
+
 pub struct App {
     review: Option<Review>,
     selection: Option<Selection>,
@@ -111,7 +137,7 @@ pub struct App {
     pub compacting: Option<(Instant, Compaction)>,
     reduced: bool,
     pub question: Option<Question>,
-    pub expanded: bool,
+    pub composer: Composer,
     pub png: Option<Vec<u8>>,
     pub context: ultron_core::ContextUsage,
     pub tokens: u64,
@@ -133,7 +159,7 @@ pub struct App {
     streaming: bool,
     quit: bool,
     reload: bool,
-    draft: (String, usize, bool),
+    draft: (String, usize, Composer),
 }
 fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
     let branch = Command::new("git")
@@ -184,7 +210,7 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         motion,
         compacting: None,
         question: None,
-        expanded: false,
+        composer: Composer::Compact,
         png: None,
         context,
         tokens: 0,
@@ -360,6 +386,16 @@ impl App {
             };
             return;
         }
+        if self.panel.is_none()
+            && let Composer::Preview { offset, .. } = &mut self.composer
+        {
+            *offset = if up {
+                offset.saturating_sub(amount)
+            } else {
+                offset.saturating_add(amount)
+            };
+            return;
+        }
         let panel = self.panel.is_some();
         if up != panel {
             self.scroll = self.scroll.saturating_add(amount)
@@ -412,6 +448,19 @@ impl App {
         let pt = (event.row, event.column);
         match event.kind {
             Down(Left) => {
+                if self.composer.expanded()
+                    && self.panel.is_none()
+                    && self.preferences.is_none()
+                    && self.library.is_none()
+                    && self.editor.is_none()
+                    && let Some(preview) = view::composer::tab_at(pt)
+                {
+                    if self.composer.preview() != preview {
+                        self.composer.toggle();
+                    }
+                    self.selection = None;
+                    return;
+                }
                 self.selection = Some(Selection {
                     start: pt,
                     end: pt,
@@ -447,7 +496,11 @@ impl App {
             } else {
                 (q.selected + 1).min(c.options.len() - 1 + usize::from(c.allow_other))
             };
-        } else if !self.choices.is_empty() && self.question.is_none() && self.panel.is_none() {
+        } else if !self.composer.preview()
+            && !self.choices.is_empty()
+            && self.question.is_none()
+            && self.panel.is_none()
+        {
             self.selected = if up {
                 self.selected.saturating_sub(1)
             } else {
@@ -592,8 +645,8 @@ impl App {
                 if self.question.is_some() {
                     self.queue.push_back(question)
                 } else {
-                    self.draft = (std::mem::take(&mut self.input), self.cursor, self.expanded);
-                    self.expanded = false;
+                    self.draft = (std::mem::take(&mut self.input), self.cursor, self.composer);
+                    self.composer = Composer::Compact;
                     self.cursor = 0;
                     self.question = Some(question)
                 }
@@ -646,7 +699,7 @@ impl App {
         self.scroll = 0;
         self.question = self.queue.pop_front();
         if self.question.is_none() {
-            (self.input, self.cursor, self.expanded) = std::mem::take(&mut self.draft);
+            (self.input, self.cursor, self.composer) = std::mem::take(&mut self.draft);
         } else {
             self.set(String::new());
         }
@@ -707,6 +760,9 @@ impl App {
         )
     }
     fn set(&mut self, s: String) {
+        if self.composer.preview() {
+            self.composer = Composer::Write;
+        }
         self.input = s;
         self.clanker_sessions = None;
         self.skill_names = None;
@@ -722,6 +778,9 @@ impl App {
                 return;
             }
             q.selected = c.options.len();
+        }
+        if self.composer.preview() {
+            self.composer = Composer::Write;
         }
         self.input.insert_str(self.cursor, s);
         self.cursor += s.len();
@@ -1349,6 +1408,35 @@ impl App {
             self.editor = Some(Editor::models(&self.b));
             return Ok(());
         }
+        if self.panel.is_none() && self.composer.expanded() {
+            if k.code == K::BackTab
+                || k.code == K::Tab && (self.composer.preview() || self.choices.is_empty())
+            {
+                self.composer.toggle();
+                return Ok(());
+            }
+            if let Composer::Preview {
+                ref mut offset,
+                page,
+            } = self.composer
+                && !matches!(k.code, K::F(_))
+                && !(ctrl && matches!(k.code, K::Enter | K::Char('c' | 'v')))
+            {
+                match k.code {
+                    K::Home => *offset = 0,
+                    K::End => *offset = usize::MAX,
+                    K::Up | K::PageUp => {
+                        *offset = offset.saturating_sub(if k.code == K::Up { 1 } else { page })
+                    }
+                    K::Down | K::PageDown => {
+                        *offset = offset.saturating_add(if k.code == K::Down { 1 } else { page })
+                    }
+                    K::Esc => self.composer = Composer::Write,
+                    _ => {}
+                }
+                return Ok(());
+            }
+        }
         if matches!(k.code, K::PageDown | K::PageUp) {
             self.scroll_by(k.code == K::PageUp, 8);
             return Ok(());
@@ -1413,7 +1501,7 @@ impl App {
             || k.code == K::Esc
                 && self.question.is_none()
                 && self.choices.is_empty()
-                && !self.expanded
+                && !self.composer.expanded()
         {
             if let Some(task) = self.task.take() {
                 task.abort();
@@ -1426,7 +1514,7 @@ impl App {
                 self.loop_goal = None;
                 self.panel = None;
                 if self.question.take().is_some() {
-                    (self.input, self.cursor, self.expanded) = std::mem::take(&mut self.draft);
+                    (self.input, self.cursor, self.composer) = std::mem::take(&mut self.draft);
                 }
                 self.queue.clear();
                 self.note("Interrupted".into())
@@ -1442,7 +1530,7 @@ impl App {
                     self.answer(String::new())
                 } else {
                     self.choices.clear();
-                    self.expanded = false
+                    self.composer = Composer::Compact
                 }
             }
             K::Char('v') if ctrl => self.paste()?,
@@ -1468,9 +1556,9 @@ impl App {
                 self.input.remove(self.cursor);
                 self.complete()
             }
-            K::Up if ctrl && self.question.is_none() => self.expanded = true,
+            K::Up if ctrl && self.question.is_none() => self.composer = Composer::Write,
             K::Char('r') if ctrl && self.question.is_none() => self.recall(true, true),
-            K::Up | K::Down if self.expanded && !alt => {
+            K::Up | K::Down if self.composer.expanded() && self.choices.is_empty() && !alt => {
                 let before = &self.input[..self.cursor];
                 let row_start = before.rfind('\n').map_or(0, |i| i + 1);
                 let column = before[row_start..].chars().count();
@@ -1507,7 +1595,9 @@ impl App {
                 self.complete()
             }
             K::Tab => self.complete(),
-            K::Enter if alt || k.modifiers.contains(M::SHIFT) || self.expanded && !ctrl => {
+            K::Enter
+                if alt || k.modifiers.contains(M::SHIFT) || self.composer.expanded() && !ctrl =>
+            {
                 self.insert("\n")
             }
             K::Enter => {
@@ -1548,12 +1638,13 @@ impl App {
                         self.pending.push_back(text.clone());
                         self.b.queue_followup(text);
                         self.set(String::new());
-                        self.expanded = false;
+                        self.composer = Composer::Compact;
                     }
                     return Ok(());
                 }
                 let mut text = self.input.trim().to_string();
-                if let Some((choice, _)) = self.choices.get(self.selected)
+                if !self.composer.expanded()
+                    && let Some((choice, _)) = self.choices.get(self.selected)
                     && (text.starts_with('$') || !self.choices.iter().any(|(c, _)| c == &text))
                     && (!text.contains(' ')
                         || self.input.ends_with(' ')
@@ -1565,11 +1656,17 @@ impl App {
                     return Ok(());
                 }
                 self.set(String::new());
-                self.expanded = false;
+                self.composer = Composer::Compact;
                 self.record_input(&text)?;
                 self.command(text)?
             }
-            K::F(5) => self.expanded = !self.expanded,
+            K::F(5) => {
+                self.composer = if self.composer.expanded() {
+                    Composer::Compact
+                } else {
+                    Composer::Write
+                }
+            }
             K::F(i @ 1..=6) => self.command(
                 [
                     "",
@@ -1789,12 +1886,12 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
             a.panel = None;
             a.set(String::new());
-            a.expanded = false;
+            a.composer = Composer::Compact;
             terminal.draw(|f| view::render(f, &mut a)).unwrap();
             a.insert("/");
             terminal.draw(|f| view::render(f, &mut a)).unwrap();
             a.set("λ\n文💡".repeat(30));
-            a.expanded = true;
+            a.composer = Composer::Write;
             terminal.draw(|f| view::render(f, &mut a)).unwrap();
             a.command("/help".into()).unwrap();
             terminal.draw(|f| view::render(f, &mut a)).unwrap();
@@ -1828,9 +1925,110 @@ mod tests {
         assert_eq!(a.input, "yes");
     }
     #[test]
+    fn preview_and_sent_messages_render_markdown_without_changing_source() {
+        let (_dir, mut a) = fixture();
+        let body =
+            "# Review\n\n**Important** *details* with `code` 界\n\n~~~rust\nlet x = 42;\n~~~";
+        a.insert(body);
+        press(&mut a, K::Left);
+        let cursor = a.cursor;
+        press(&mut a, K::F(5));
+        assert!(screen(&mut a, 64, 26).contains("**Important**"));
+        press(&mut a, K::Tab);
+        let preview = screen(&mut a, 64, 26);
+        assert!(
+            preview.contains("Important details with code") && preview.contains("let x = 42;"),
+            "{preview}"
+        );
+        assert!(!preview.contains("**") && !preview.contains("~~~"));
+        press(&mut a, K::Enter);
+        press(&mut a, K::Char('x'));
+        press(&mut a, K::Esc);
+        assert_eq!(a.composer, Composer::Write);
+        assert_eq!((&a.input[..], a.cursor), (body, cursor));
+        press(&mut a, K::F(5));
+        a.set(String::new());
+        a.event(Event::FollowUp(body.into()));
+        for cmd in ["", "/transcript"] {
+            if !cmd.is_empty() {
+                a.command(cmd.into()).unwrap();
+            }
+            let text = screen(&mut a, 80, 28);
+            assert!(
+                text.contains("You")
+                    && text.contains("Important details with code")
+                    && !text.contains("**"),
+                "{text}"
+            );
+        }
+        assert_eq!(a.log[0].1, body);
+    }
+
+    #[test]
+    fn preview_has_independent_scrolling_and_resumes_after_a_question() {
+        let (_dir, mut a) = fixture();
+        a.insert(&format!(
+            "Start\n\n{}\nEnd of draft",
+            "More text\n\n".repeat(40)
+        ));
+        a.scroll = 2;
+        press(&mut a, K::F(5));
+        press(&mut a, K::Tab);
+        assert!(screen(&mut a, 40, 15).contains("Start"));
+        press(&mut a, K::PageDown);
+        assert!(!screen(&mut a, 40, 15).contains("Start"));
+        press(&mut a, K::End);
+        assert!(screen(&mut a, 40, 15).contains("End of draft"));
+        assert_eq!(a.scroll, 2);
+        let (reply, mut answer) = oneshot::channel();
+        a.event(Event::Question {
+            prompt: "Pick a name".into(),
+            approval: false,
+            choices: None,
+            reply,
+        });
+        assert!(!screen(&mut a, 48, 18).contains("Preview"));
+        a.insert("Demo");
+        press(&mut a, K::Enter);
+        assert_eq!(answer.try_recv().unwrap(), "Demo");
+        assert!(a.composer.preview() && screen(&mut a, 40, 15).contains("End of draft"));
+        press(&mut a, K::Home);
+        assert!(screen(&mut a, 22, 7).contains("Start"));
+        a.mouse(event::MouseEvent {
+            kind: event::MouseEventKind::Down(event::MouseButton::Left),
+            row: 2,
+            column: 4,
+            modifiers: M::NONE,
+        });
+        assert_eq!(a.composer, Composer::Write);
+        a.set(String::new());
+        a.insert("/mo");
+        press(&mut a, K::Tab);
+        assert_eq!(a.input, "/model ");
+        press(&mut a, K::BackTab);
+        assert!(a.composer.preview());
+    }
+
+    #[test]
+    fn send_from_preview_preserves_markdown_in_history_and_followups() {
+        let (_dir, mut a) = fixture();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        a.task = Some(runtime.spawn(std::future::pending()));
+        a.accepting = true;
+        a.insert("**Keep** the `header`");
+        press(&mut a, K::F(5));
+        press(&mut a, K::Tab);
+        a.key(KeyEvent::new(K::Enter, M::CONTROL)).unwrap();
+        assert_eq!(a.composer, Composer::Compact);
+        assert_eq!(a.history, ["**Keep** the `header`"]);
+        assert_eq!(a.pending[0], a.history[0]);
+        assert!(a.input.is_empty());
+    }
+
+    #[test]
     fn unicode_composer_moves_by_character() {
         let (_dir, mut a) = fixture();
-        a.expanded = true;
+        a.composer = Composer::Write;
         a.insert("λ💡\n文");
         a.key(KeyEvent::new(K::Up, M::NONE)).unwrap();
         a.key(KeyEvent::new(K::Backspace, M::NONE)).unwrap();
@@ -2006,7 +2204,7 @@ mod tests {
         a.insert("unfinished λ");
         press(&mut a, K::Left);
         let position = a.cursor;
-        a.expanded = true;
+        a.composer = Composer::Write;
         let (first, mut answer) = oneshot::channel();
         let (second, mut next) = oneshot::channel();
         a.event(Event::Question {
@@ -2042,7 +2240,7 @@ mod tests {
         a.insert("Lumen");
         press(&mut a, K::Enter);
         assert_eq!(next.try_recv().unwrap(), "Lumen");
-        assert!(a.question.is_none() && a.expanded);
+        assert!(a.question.is_none() && a.composer.expanded());
         assert_eq!(a.input, "unfinished λ");
         assert_eq!(a.cursor, position);
         assert!(a.history.is_empty());

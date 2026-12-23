@@ -1,3 +1,4 @@
+pub(super) mod composer;
 mod question;
 mod typing;
 use crate::app::App;
@@ -389,6 +390,17 @@ pub(super) fn result_text(tool: &str, raw: &str) -> String {
     text
 }
 
+fn markdown(text: &str, width: u16, accent: Color, fg: Color) -> Vec<Line<'static>> {
+    let clean = text.replace('\t', "    ");
+    let options = tui_markdown::Options::new(Markdown(accent)).table_width(width);
+    let mut lines = Vec::new();
+    for mut line in tui_markdown::from_str_with_options(&clean, &options).lines {
+        line.style = Style::default().fg(fg).patch(line.style);
+        wrap(line, width as usize, &mut lines);
+    }
+    lines
+}
+
 fn format_entry(
     name: &str,
     text: &str,
@@ -517,7 +529,6 @@ fn format_entry(
         }
         return lines;
     }
-    let clean = text.replace('\t', "    ");
     let level = name.strip_prefix("Notification · ");
     let notice = name == "Notification" || level.is_some();
     let tone = match level {
@@ -534,22 +545,20 @@ fn format_entry(
                 .bold(),
         );
     }
-    if notice || matches!(name, "Ultron" | "Ultron ·") {
+    if notice || matches!(name, "You" | "Ultron" | "Ultron ·") {
         let width = if notice {
             width.saturating_sub(4).max(1)
         } else {
             width
         };
-        let options = tui_markdown::Options::new(Markdown(tone)).table_width(width);
-        let parsed = tui_markdown::from_str_with_options(&clean, &options);
-        for mut line in parsed.lines {
-            line.style = Style::default()
-                .fg(if name == "Ultron ·" { p.sub } else { p.fg })
-                .patch(line.style);
-            wrap(line, width as usize, &mut lines);
-        }
+        lines.extend(markdown(
+            text,
+            width,
+            tone,
+            if name == "Ultron ·" { p.sub } else { p.fg },
+        ));
     } else {
-        for s in clean.split('\n') {
+        for s in text.replace('\t', "    ").split('\n') {
             wrap(
                 Line::from(s).fg(if result.is_some() { p.red } else { p.sub }),
                 width as usize,
@@ -943,12 +952,30 @@ pub fn render(f: &mut Frame, a: &mut App) {
         let bounds = dialog_bounds(full, preferred);
         let inner = bounds.width - 4;
         let mut lines = vec![];
-        for line in text.split('\n') {
-            wrap(
-                Line::from(line).fg(diff_color(line, &p)),
-                inner as usize,
-                &mut lines,
-            );
+        if title == "Activity" && !a.log.is_empty() {
+            for (role, body) in &a.log {
+                if matches!(role.as_str(), "You" | "Ultron" | "Ultron ·") {
+                    lines.extend(format_entry(role, body, inner, accent, &p));
+                } else {
+                    // Keep complete tool output and thinking visible in the activity log.
+                    for line in std::iter::once(role.as_str()).chain(body.lines()) {
+                        wrap(
+                            Line::from(line).fg(diff_color(line, &p)),
+                            inner as usize,
+                            &mut lines,
+                        );
+                    }
+                    lines.push(Line::default());
+                }
+            }
+        } else {
+            for line in text.split('\n') {
+                wrap(
+                    Line::from(line).fg(diff_color(line, &p)),
+                    inner as usize,
+                    &mut lines,
+                );
+            }
         }
         if let Some(c) = &a.review_update {
             lines.extend(file_lines(c, inner, accent, &p, true));
@@ -998,6 +1025,10 @@ pub fn render(f: &mut Frame, a: &mut App) {
     draw(f, x, 1, width - mw - 1, &left, p.fg);
     draw(f, x + width - mw, 1, mw, &model, accent);
 
+    if a.composer.expanded() {
+        composer::render(f, a, accent, &p);
+        return;
+    }
     let available = (width - 6) as usize;
     let input = rows(&a.input, available);
     let mut pre = rows(&a.input[..a.cursor], available);
@@ -1006,16 +1037,10 @@ pub fn render(f: &mut Frame, a: &mut App) {
     }
     let max_rows = if a.question.is_some() {
         (h / 5).clamp(1, 4)
-    } else if a.expanded {
-        h - 6
     } else {
         (h / 3).clamp(1, 6)
     };
-    let num = if a.expanded {
-        max_rows
-    } else {
-        input.len().max(pre.len()).min(max_rows as usize) as u16
-    };
+    let num = input.len().max(pre.len()).min(max_rows as usize) as u16;
     let skip = pre.len().saturating_sub(num as usize);
     let y = h - num - 3;
     let box_area = Rect::new(x, y - 1, width, num + 2);
@@ -1180,8 +1205,6 @@ pub fn render(f: &mut Frame, a: &mut App) {
         )
     } else if a.typing.as_ref().is_some_and(Typing::active) {
         "End  show full reply".into()
-    } else if a.expanded {
-        "F5 close composer    Ctrl Enter send".into()
     } else if a.scroll > 0 {
         "PgDn  return to latest".into()
     } else if a.png.is_some() {
