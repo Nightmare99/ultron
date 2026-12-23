@@ -82,6 +82,8 @@ pub struct Session {
     pub name: String,
     pub model: String,
     pub updated: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
     pub transcript: Vec<(String, String)>,
     pub(super) history: Vec<Message>,
 }

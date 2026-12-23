@@ -42,6 +42,7 @@ mod test_provider;
 mod tools;
 mod vision;
 pub use changes::{DiffLine, FileUpdate};
+pub use compaction::ContextUsage;
 pub fn builtin_tools() -> impl Iterator<Item = &'static str> {
     tools::SPECS.iter().map(|s| s.0)
 }
@@ -69,6 +70,7 @@ pub enum Compaction {
 }
 pub enum Event {
     Compaction(Compaction),
+    Context(ContextUsage),
     Notification(Level, String),
     Text(String),
     FollowUp(String),
@@ -108,6 +110,7 @@ pub struct Backend {
 #[derive(Default)]
 struct Shared {
     pending: Mutex<Vec<String>>,
+    context_tokens: Mutex<Option<u64>>,
     approved_shell: std::sync::atomic::AtomicBool,
     jobs: Mutex<BTreeMap<String, jobs::Job>>,
     runs: Mutex<BTreeMap<String, agents::Run>>,
@@ -403,11 +406,14 @@ impl Backend {
         let _lease = self.store.turn_lock(&self.session)?;
         let mut session = self.store.load_or_new(&self.session)?;
         let mut history = std::mem::take(&mut session.history);
+        *self.shared.context_tokens.lock().unwrap() = None;
         if input == "/compact" {
             let model = providers::Model::new(t.clone())?;
             let summary = model.compact(&mut history, self.available(0), true).await?;
             session.history = history;
+            session.context_tokens = None;
             self.store.save(&session)?;
+            t.emit(Event::Context(self.context_usage(&session)));
             t.emit(Event::Text(summary.clone()));
             return Ok(summary);
         }
@@ -463,6 +469,7 @@ impl Backend {
             session.transcript.push(("You".into(), msg.clone()));
         }
         session.history = history;
+        session.context_tokens = *self.shared.context_tokens.lock().unwrap();
         session.transcript.push(("Ultron".into(), reply.clone()));
         session.model = self.model.clone();
         self.store.save(&session)?;

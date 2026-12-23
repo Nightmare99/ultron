@@ -716,7 +716,7 @@ pub fn selection(f: &mut Frame, a: (u16, u16), b: (u16, u16), highlight: bool) -
     rows.join("\n")
 }
 
-// Mirrored traces converge on a fixed pair of bars. Keep the label stationary
+// A single sweep moves from left to right. Keep the label stationary
 // and reserve exactly one row, regardless of the frame or segment count.
 fn compact_line(
     phase: ultron_core::Compaction,
@@ -736,38 +736,76 @@ fn compact_line(
     } else {
         String::new()
     };
-    let half = ((width as usize).saturating_sub(label.len() + detail.len() + 8) / 2).min(14);
-    let mut spans = Vec::new();
-    if half > 0 {
-        let wave = |d: usize| {
-            let offset = match tick {
-                Some(n) => (n as usize + d) % 12,
-                None => d.min(6),
+    let len = (width as usize)
+        .saturating_sub(label.len() + detail.len() + 4)
+        .min(20);
+    let mut spans = vec![];
+    if len >= 4 {
+        let head = tick.map(|t| t as usize % (len + 3));
+        for index in 0..len {
+            let offset = head.and_then(|n| n.checked_sub(index));
+            let (glyph, light) = match offset {
+                Some(0) => ("█", 1.),
+                Some(1) => ("▓", 0.85),
+                Some(2) => ("▒", 0.70),
+                Some(3) => ("░", 0.52),
+                _ if tick.is_none() && index * total.max(1) < current * len => ("━", 0.85),
+                _ => ("━", 0.22),
             };
-            let glyph = match offset {
-                0 => "█",
-                1 => "▓",
-                2 => "▒",
-                3 => "░",
-                _ => "·",
-            };
-            let brightness = match offset {
-                0 => 1.,
-                1 => 0.85,
-                2 => 0.72,
-                3 => 0.55,
-                _ => 0.28,
-            };
-            Span::styled(glyph, blend(BG, accent, brightness))
-        };
-        spans.extend((1..=half).rev().map(wave));
-        spans.push(Span::styled("▐▌", accent));
-        spans.extend((1..=half).map(wave));
+            spans.push(Span::styled(glyph, blend(BG, accent, light)));
+        }
         spans.push(Span::raw("  "));
     }
     spans.push(Span::styled(label, accent).bold());
     spans.push(Span::styled(detail, SUB));
     Line::from(spans).centered()
+}
+
+fn context_meter(
+    c: ultron_core::ContextUsage,
+    width: u16,
+    accent: Color,
+    sub: Color,
+) -> Line<'static> {
+    let left = c.remaining_percent();
+    let tone = if left <= 10 {
+        RED
+    } else if left <= 100 - c.compact_percent + 5 {
+        Color::Rgb(235, 188, 101)
+    } else {
+        accent
+    };
+    let mut parts = vec![];
+    let ring = match left {
+        0 => "○",
+        1..=34 => "◔",
+        35..=64 => "◑",
+        65..=94 => "◕",
+        _ => "●",
+    };
+    if width >= 32 {
+        parts.push(Span::styled(
+            if c.history_bytes {
+                "history  "
+            } else {
+                "context  "
+            },
+            sub,
+        ));
+    }
+    parts.push(Span::styled(ring, tone));
+    if width >= 23 {
+        let filled = ((left as usize + 5) / 10)
+            .clamp(usize::from(left > 0), if left < 100 { 9 } else { 10 });
+        parts.push(Span::styled(format!(" {}", "━".repeat(filled)), tone));
+        parts.push(Span::styled("━".repeat(10 - filled), LINE));
+    }
+    let approx = if c.estimated { "~" } else { "" };
+    parts.push(Span::styled(format!(" {approx}{left:>3}%"), tone));
+    if width >= 12 {
+        parts.push(Span::styled(" free", sub));
+    }
+    Line::from(parts)
 }
 
 pub fn render(f: &mut Frame, a: &mut App) {
@@ -1023,34 +1061,54 @@ pub fn render(f: &mut Frame, a: &mut App) {
         "PgDn  return to latest".into()
     } else if a.png.is_some() {
         "◈  PNG attached".into()
-    } else if width >= 58 {
+    } else if width >= 113 {
         "↵ send    / commands    F5 compose    F7 models    F8 settings".into()
-    } else {
+    } else if width >= 86 {
+        "↵ send   / commands   F7 models   F8 settings".into()
+    } else if width >= 50 {
         "↵ send   / commands".into()
+    } else {
+        "↵ send".into()
     };
-    draw(f, x + 1, h - 1, width - 2, &footer, p.sub);
+    let meter = context_meter(
+        a.context,
+        match width {
+            90.. => 32,
+            64.. => 23,
+            38.. => 12,
+            _ => 7,
+        },
+        accent,
+        p.sub,
+    );
+    let mw = meter.width() as u16;
+    let room = width.saturating_sub(mw + 4);
     let status = if a.b.yolo {
-        "YOLO".into()
+        "YOLO".to_owned()
     } else if a.b.shell_approved() {
         "shell approved".into()
-    } else if a.cache_read > 0 && width as usize > footer.width() + 36 {
-        format!("{} tokens · {} cached", a.tokens, a.cache_read)
+    } else if a.cache_read > 0 {
+        format!("{} cached", a.cache_read)
     } else if a.tokens > 0 {
         format!("{} tokens", a.tokens)
     } else {
         "ask before shell".into()
     };
     let sw = status.width() as u16;
-    if width > sw + footer.width() as u16 + 3 {
+    let mut help_width = room;
+    if sw + 2 <= room && (a.b.shell_approved() || sw + 2 + footer.width() as u16 <= room) {
+        help_width -= sw + 2;
         draw(
             f,
-            x + width - sw - 1,
+            x + room - sw + 1,
             h - 1,
             sw,
             &status,
             if a.b.shell_approved() { accent } else { p.sub },
-        )
+        );
     }
+    draw(f, x + 1, h - 1, help_width, &footer, p.sub);
+    f.render_widget(meter, Rect::new(x + width - mw - 1, h - 1, mw, 1));
     if let Some((title, text)) = &a.panel {
         let area = Rect::new(x, 1, width, h - 2);
         f.render_widget(Clear, area);
@@ -1084,7 +1142,27 @@ pub fn render(f: &mut Frame, a: &mut App) {
 mod tests {
     use super::*;
     #[test]
-    fn compact_frames_move_inward_without_shifting_the_label() {
+    fn gauge_drains_and_fits_narrow_widths() {
+        for used in [0, 1, 33, 80, 99, 100, 108] {
+            let c = ultron_core::ContextUsage {
+                used,
+                capacity: 100,
+                history_bytes: false,
+                estimated: true,
+                compact_percent: 80,
+            };
+            for width in [7, 12, 23, 32] {
+                let line = context_meter(c, width, CYAN, SUB);
+                assert!(line.width() <= width as usize, "{line}");
+                assert!(
+                    line.to_string()
+                        .contains(&format!("{}%", c.remaining_percent()))
+                );
+            }
+        }
+    }
+    #[test]
+    fn compact_frames_move_right_without_shifting_the_label() {
         let phase = ultron_core::Compaction::Summarizing {
             current: 1,
             total: 3,
@@ -1097,6 +1175,8 @@ mod tests {
             assert!(a.to_string().contains("1/3"));
             if width >= 40 {
                 assert_ne!(a, b);
+                assert_eq!(a.to_string().chars().position(|c| c == '█'), Some(0));
+                assert_eq!(b.to_string().chars().position(|c| c == '█'), Some(3));
             }
             assert_eq!(
                 compact_line(phase, None, width, CYAN),

@@ -115,7 +115,53 @@ fn note(m: &Message) -> String {
         Message::System { .. } => String::new(),
     }
 }
+/// Live context is distinct from cumulative billing. An unknown model limit
+/// uses the same history byte budget as automatic compaction.
+#[derive(Clone, Copy, Debug)]
+pub struct ContextUsage {
+    pub used: u64,
+    pub capacity: u64,
+    pub estimated: bool,
+    pub history_bytes: bool,
+    pub compact_percent: u8,
+}
+impl ContextUsage {
+    pub fn remaining_percent(self) -> u8 {
+        let free = self.capacity.saturating_sub(self.used);
+        ((free as u128 * 100 + self.capacity as u128 / 2) / (self.capacity.max(1) as u128)) as u8
+    }
+}
 impl Backend {
+    pub fn context_usage(&self, session: &Session) -> ContextUsage {
+        let reported = session
+            .context_tokens
+            .filter(|_| session.model == self.model);
+        self.measure_context(reported, size(&session.history), 0)
+    }
+    pub(super) fn measure_context(
+        &self,
+        reported: Option<u64>,
+        history: usize,
+        fixed: usize,
+    ) -> ContextUsage {
+        if let Some(window) = self.window() {
+            ContextUsage {
+                used: reported.unwrap_or_else(|| history.saturating_add(fixed).div_ceil(3) as u64),
+                capacity: window as u64,
+                estimated: reported.is_none() && (history > 0 || fixed > 0),
+                history_bytes: false,
+                compact_percent: self.settings.compact_percent.clamp(50, 99) as u8,
+            }
+        } else {
+            ContextUsage {
+                used: history as u64,
+                capacity: self.settings.compact_bytes.max(1) as u64,
+                estimated: false,
+                history_bytes: true,
+                compact_percent: 100,
+            }
+        }
+    }
     fn window(&self) -> Option<usize> {
         self.options()
             .max_input_tokens
@@ -418,6 +464,7 @@ impl providers::Model {
                 None,
             ));
         }
+        let image_bytes = available.saturating_sub(room);
         if retry {
             room = room.min((before / 2).max(2048));
         }
@@ -427,6 +474,13 @@ impl providers::Model {
                 size(&history) <= room,
                 "The current request exceeds the estimated input budget. Shorten the prompt or adjust the model input limit."
             );
+        }
+        if self.turn.progress.is_none() {
+            self.turn.emit(Event::Context(app.measure_context(
+                None,
+                size(&history),
+                fixed.saturating_add(image_bytes),
+            )));
         }
         *self.checkpoint.lock().unwrap() = Checkpoint {
             seen,
@@ -447,6 +501,31 @@ impl providers::Model {
 mod tests {
     use super::*;
     use crate::test_provider::*;
+
+    #[tokio::test]
+    async fn gauge_uses_latest_main_context_and_tracks_window_changes() {
+        let (_dir, mut b, _) = setup().await;
+        b.settings
+            .options
+            .get_mut(&b.model)
+            .unwrap()
+            .max_input_tokens = Some(10000);
+        let mut s = Session {
+            model: b.model.clone(),
+            context_tokens: Some(6720),
+            ..Default::default()
+        };
+        assert_eq!(b.context_usage(&s).remaining_percent(), 33);
+        s.context_tokens = Some(11000);
+        assert_eq!(b.context_usage(&s).remaining_percent(), 0);
+        b.settings
+            .options
+            .get_mut(&b.model)
+            .unwrap()
+            .max_input_tokens = None;
+        assert!(b.context_usage(&s).history_bytes);
+        assert_eq!(b.context_usage(&s).remaining_percent(), 100);
+    }
 
     #[test]
     fn chunks_bound_bytes_and_keep_both_ends() {

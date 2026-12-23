@@ -100,7 +100,9 @@ Ultron keeps the operating prompt and tool order stable. Workspace information, 
 
 Ultron checks the estimated input size before each inference, including tool rounds. Under **Settings → Conversation**, set the trigger percentage (80% by default), the fallback history size for an unknown model window and how many recent turns to keep (four by default, space permitting). You can set an explicit model input limit in F7. `/compact` runs the same process on demand.
 
-During compaction, two moving traces converge as Ultron summarizes segments and merges notes. Reduced motion keeps the indicator static. Older exchanges become bounded notes that are merged in order. The current task list is carried forward. If summarization fails, Ultron retains excerpts. The visible transcript stays intact.
+The footer shows remaining context with a draining circle, bar and percentage. Ultron uses the latest main request’s input and output, including cache reads. A tilde marks estimates. With no configured or discovered model limit, the meter tracks the history byte budget used by compaction. Open `/usage` for details.
+
+During compaction, one sweep moves left to right as Ultron summarizes segments and merges notes. Reduced motion keeps the indicator static. Older exchanges become bounded notes that are merged in order. The current task list is carried forward. If summarization fails, Ultron retains excerpts. The visible transcript stays intact.
 
 For vision-capable models, paste an image or ask Ultron to read a PNG, JPEG, WebP, BMP or GIF file up to 8 MB. The next request includes a resized preview up to 1,024 pixels on the long edge. A context rejection triggers one retry with a tighter budget and smaller previews. History keeps a text marker. Paste again or ask Ultron to reread the file for another visual inspection.
 
@@ -196,7 +198,7 @@ Maintainers can select **Actions → Release → Run workflow** on main, then ch
 gh workflow run release.yml --ref main -f release_type=patch
 ```
 
-All five binaries use the same prospective version. All five targets run tests in release mode and build in parallel with per-platform dependency caches. Intel and Apple Silicon Macs each verify their native architecture and ad hoc signature. After success the workflow commits the version and lockfile, pushes main and the tag together, and publishes four tarballs, one Windows ZIP and `SHA256SUMS`. If main moved during the build, the push fails safely. Pushing a tag alone never starts a release.
+All five binaries use the same prospective version. Five jobs build in parallel with per-platform dependency caches. Linux, Windows and Intel Mac jobs run native tests in release mode. A separate Intel Mac cross-compiles for Apple Silicon so publication can proceed when GitHub has no ARM Mac runners available. Both Mac jobs check architecture and ad hoc signatures. After success the workflow commits the version and lockfile, pushes main and the tag together, and publishes four tarballs, one Windows ZIP and `SHA256SUMS`. If main moved during the build, the push fails safely. Pushing a tag alone never starts a release.
 
 ## License
 

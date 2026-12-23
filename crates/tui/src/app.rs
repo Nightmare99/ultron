@@ -108,6 +108,7 @@ pub struct App {
     pub question: Option<Question>,
     pub expanded: bool,
     pub png: Option<Vec<u8>>,
+    pub context: ultron_core::ContextUsage,
     pub tokens: u64,
     pub input_tokens: u64,
     pub cache_read: u64,
@@ -137,6 +138,7 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().into())
         .unwrap_or_default();
     let session = b.store.load_or_new(&b.session)?;
+    let context = b.context_usage(&session);
     let log = session.transcript;
     let mut history = b.store.command_history()?;
     if history.is_empty() {
@@ -176,6 +178,7 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         question: None,
         expanded: false,
         png: None,
+        context,
         tokens: 0,
         input_tokens: 0,
         cache_read: 0,
@@ -475,6 +478,7 @@ impl App {
                 self.streaming = false;
                 self.log.push((format!("› {n}"), args))
             }
+            Event::Context(usage) => self.context = usage,
             Event::Usage(i, o) => {
                 self.tokens += i + o;
                 self.input_tokens += i;
@@ -536,6 +540,7 @@ impl App {
                 let pending = self.b.take_pending();
                 self.pending.clear();
                 if let Ok(s) = self.b.store.load_or_new(&self.b.session) {
+                    self.context = self.b.context_usage(&s);
                     self.title = s.name;
                 }
                 self.streaming = false;
@@ -594,6 +599,12 @@ impl App {
             self.png.take(),
             self.tx.clone(),
         )));
+    }
+    fn refresh_context(&mut self) -> Result<()> {
+        self.context = self
+            .b
+            .context_usage(&self.b.store.load_or_new(&self.b.session)?);
+        Ok(())
     }
     fn record_input(&mut self, text: &str) -> Result<()> {
         self.b.store.remember_command(text)?;
@@ -867,9 +878,13 @@ impl App {
                 self.title.clear();
                 self.scroll = 0;
                 self.b.reset(None)?;
+                self.context = self.b.context_usage(&Default::default());
                 self.updates.clear();
                 self.log.clear();
-                self.tokens = 0;self.input_tokens=0;self.cache_read=0;self.cache_written=0;
+                self.tokens = 0;
+                self.input_tokens = 0;
+                self.cache_read = 0;
+                self.cache_written = 0;
                 self.png = None
             }
             "/help" => {
@@ -900,6 +915,7 @@ impl App {
             "/model" => {
                 self.b.model = arg.into();
                 self.b.settings.model = arg.into();
+                self.refresh_context()?;
                 s.configure(&self.b.settings)?;
                 self.note(format!("Using {arg}"))
             }
@@ -951,15 +967,20 @@ impl App {
             "/restore" | "/resume" => {
                 self.b.reset(Some(arg.into()))?;
                 let session = s.session(&self.b.session)?;
+                self.context = self.b.context_usage(&session);
                 self.title = session.name;
                 self.updates.clear();
                 self.log = session.transcript;
                 self.scroll = 0;
-                self.tokens = 0;self.input_tokens=0;self.cache_read=0;self.cache_written=0;
+                self.tokens = 0;
+                self.input_tokens = 0;
+                self.cache_read = 0;
+                self.cache_written = 0;
             }
             "/import" => {
                 if let Some((source, key)) = arg.split_once(' ') {
                     let imported = s.import(source, key)?;
+                    self.context = self.b.context_usage(&imported);
                     self.b.reset(Some(imported.id))?;
                     self.title = s.session(&self.b.session)?.name;
                     self.updates.clear();
@@ -1007,7 +1028,17 @@ impl App {
                 }))
             }
 
-            "/usage"=>self.panel("Tokens · since opening this conversation",format!("Input   {}\nOutput  {}\nTotal   {}\n\nCache reads    {}\nCache writes   {}\n\nCache counts are included in input when reported by the provider.",self.input_tokens,self.tokens-self.input_tokens,self.tokens,self.cache_read,self.cache_written)),
+            "/usage" => {
+                let c = self.context;
+                let kind = if c.history_bytes {
+                    "History budget (bytes)"
+                } else if c.estimated {
+                    "Estimated context (tokens)"
+                } else {
+                    "Context (tokens)"
+                };
+                self.panel("Usage",format!("{kind}  {} / {}   ·   {}% free\nAutomatic compaction at {}% used\n\nSince opening this conversation\nInput   {}\nOutput  {}\nTotal   {}\n\nCache reads    {}\nCache writes   {}\n\nCache counts are included in input when reported by the provider.",c.used,c.capacity,c.remaining_percent(),c.compact_percent,self.input_tokens,self.tokens-self.input_tokens,self.tokens,self.cache_read,self.cache_written))
+            }
             "/logs" => self.panel("Logs", self.b.logs()?),
             "/transcript" => self.panel(
                 "Activity",
@@ -1135,6 +1166,7 @@ impl App {
                 Action::Close => self.editor = None,
                 Action::Changed => {
                     self.editor = None;
+                    self.refresh_context()?;
                     self.motion = self.b.settings.motion && !self.reduced;
                     self.logo = view::load_logo(&self.b.settings.logo).ok();
                     self.intro = self.preferences.is_none() && self.motion && self.log.is_empty();
@@ -1181,7 +1213,10 @@ impl App {
             match p.key(&mut self.b, k.code) {
                 config::Action::Stay => {}
                 config::Action::Edit(editor) => self.editor = Some(editor),
-                config::Action::Close => self.preferences = None,
+                config::Action::Close => {
+                    self.preferences = None;
+                    self.refresh_context()?;
+                }
                 config::Action::Launch(cmd) => {
                     self.preferences = None;
                     self.launch(cmd);

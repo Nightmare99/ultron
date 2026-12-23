@@ -313,6 +313,14 @@ impl Model {
         ensure!(response.finished, "Stream interrupted before completion");
         self.turn
             .emit(Event::Usage(response.input, response.output));
+        if !summary && self.turn.progress.is_none() && response.input > 0 {
+            let total = response.input.saturating_add(response.output);
+            *app.shared.context_tokens.lock().unwrap() = Some(total);
+            let usage = app.measure_context(Some(total), 0, 0);
+            if !usage.history_bytes {
+                self.turn.emit(Event::Context(usage));
+            }
+        }
         if response.cached != 0 || response.written != 0 {
             self.turn.emit(Event::CacheUsage {
                 read: response.cached,
