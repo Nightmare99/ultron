@@ -60,6 +60,7 @@ pub(super) fn render(f: &mut Frame, a: &mut App, accent: Color, p: &Palette) {
             draw(f, 3, top, width, "Nothing to preview yet.", p.sub);
         }
         for (i, line) in lines.iter().skip(*offset).take(cap).enumerate() {
+            a.copy[top as usize + i] = Some(lines.copy_row(*offset + i, 3, width));
             f.render_widget(line, Rect::new(3, top + i as u16, width, 1));
         }
     } else {
@@ -71,6 +72,13 @@ pub(super) fn render(f: &mut Frame, a: &mut App, accent: Color, p: &Palette) {
         for (i, line) in input.iter().skip(skip).take(cap).enumerate() {
             draw(f, 3, top + i as u16, width, line, p.fg);
         }
+        copy::draft(
+            &mut a.copy,
+            &a.input,
+            &input,
+            skip,
+            Rect::new(3, top, width, height),
+        );
         if a.input.is_empty() {
             draw(f, 4, top, width - 1, "Write a message in Markdown…", p.sub);
         }

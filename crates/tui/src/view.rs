@@ -1,5 +1,9 @@
+mod copy;
+use copy::Formatted;
+pub(crate) use copy::{CopyRow, selection, wrap};
 pub(super) mod composer;
 mod question;
+mod todos;
 mod typing;
 use crate::app::App;
 use ratatui::{
@@ -149,6 +153,18 @@ fn fit(s: &str, width: u16) -> String {
     }
     out
 }
+fn elide(text: &str, width: u16) -> String {
+    if text.width() <= width as usize {
+        return text.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut short = fit(text, width - 1);
+    short.push('…');
+    short
+}
+
 fn mask() -> &'static image::RgbImage {
     static SOURCE: OnceLock<image::RgbImage> = OnceLock::new();
     SOURCE.get_or_init(|| {
@@ -327,43 +343,6 @@ impl tui_markdown::StyleSheet for Markdown {
     }
 }
 
-// Wrap already styled text, retaining grapheme boundaries and code indentation.
-// Materializing physical lines lets wheel scrolling use exactly the same layout.
-pub(super) fn wrap(line: Line<'_>, width: usize, out: &mut Vec<Line<'static>>) {
-    use unicode_segmentation::UnicodeSegmentation;
-    let mut current = Line::default();
-    let mut used = 0;
-    for span in line.spans {
-        let style = line.style.patch(span.style);
-        for word in span.content.split_word_bounds() {
-            let n = word.width();
-            if used > 0 && used + n > width && !word.trim().is_empty() && n <= width {
-                out.push(std::mem::take(&mut current));
-                used = 0;
-            }
-            for g in word.graphemes(true) {
-                let n = g.width();
-                if used + n > width {
-                    out.push(std::mem::take(&mut current));
-                    used = 0;
-                    if g == " " {
-                        continue;
-                    }
-                }
-                if let Some(last) = current.spans.last_mut()
-                    && last.style == style
-                {
-                    last.content.to_mut().push_str(g)
-                } else {
-                    current.push_span(Span::styled(g.to_owned(), style))
-                }
-                used += n;
-            }
-        }
-    }
-    out.push(current);
-}
-
 fn blend(base: Color, ink: Color, amount: f32) -> Color {
     let (Color::Rgb(r, g, b), Color::Rgb(x, y, z)) = (base, ink) else {
         return ink;
@@ -375,13 +354,12 @@ fn blend(base: Color, ink: Color, amount: f32) -> Color {
 pub(super) fn result_text(tool: &str, raw: &str) -> String {
     let mut text = raw.replace('\t', "    ");
     text.retain(|ch| !ch.is_control() || ch == '\n');
-    if text.trim().is_empty() || tool.starts_with("todo_") && text.trim() == "[]" {
+    if text.trim().is_empty() {
         return match tool {
             "grep_search" | "glob_search" => "No matches",
             "list_directory" => "Empty directory",
             "read_file" => "No text in the selected range",
             "outline_file" => "No declarations found",
-            "todo_read" | "todo_write" | "todo_update" => "No tasks",
             "subagent_status" => "No specialist tasks",
             _ => "Completed without output",
         }
@@ -390,27 +368,84 @@ pub(super) fn result_text(tool: &str, raw: &str) -> String {
     text
 }
 
-fn markdown(text: &str, width: u16, accent: Color, fg: Color) -> Vec<Line<'static>> {
+fn markdown(text: &str, width: u16, accent: Color, fg: Color) -> Formatted {
     let clean = text.replace('\t', "    ");
     let options = tui_markdown::Options::new(Markdown(accent)).table_width(width);
-    let mut lines = Vec::new();
-    for mut line in tui_markdown::from_str_with_options(&clean, &options).lines {
+    let mut lines = Formatted::default();
+    use tui_markdown::pulldown_cmark::{Event, Options, Parser};
+    // Keep the renderer's Markdown extensions while retaining source line
+    // breaks in the terminal. Only the layout engine adds soft wraps.
+    let flags = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_HEADING_ATTRIBUTES
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        | Options::ENABLE_SUPERSCRIPT
+        | Options::ENABLE_SUBSCRIPT
+        | Options::ENABLE_MATH
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_DEFINITION_LIST
+        | Options::ENABLE_GFM
+        | Options::ENABLE_TABLES;
+    let events = Parser::new_ext(&clean, flags).map(|event| match event {
+        Event::SoftBreak => Event::HardBreak,
+        other => other,
+    });
+    for mut line in options.render_events(events).lines {
         line.style = Style::default().fg(fg).patch(line.style);
-        wrap(line, width as usize, &mut lines);
+        lines.wrap(line, width as usize);
     }
     lines
 }
 
-fn format_entry(
-    name: &str,
-    text: &str,
-    width: u16,
-    accent: Color,
-    p: &Palette,
-) -> Vec<Line<'static>> {
-    let mut lines = vec![];
+fn format_entry(name: &str, text: &str, width: u16, accent: Color, p: &Palette) -> Formatted {
+    let mut lines = Formatted::default();
+    if name == "› execute_shell" {
+        let label = if width < 31 {
+            "$ "
+        } else {
+            "› execute_shell  "
+        };
+        let command = result_text("execute_shell", text).replace('\n', " ↵ ");
+        lines.push(Line::from(vec![
+            Span::styled(label, accent),
+            Span::styled(
+                elide(&command, width.saturating_sub(label.width() as u16)),
+                p.fg,
+            ),
+        ]));
+        return lines;
+    }
+    if name == "↳ execute_shell" {
+        let clean = result_text("execute_shell", text);
+        let mut rows = clean.lines().filter(|s| !s.trim().is_empty()).peekable();
+        while lines.len() < 3 {
+            let Some(row) = rows.next() else { break };
+            let failed = row
+                .strip_prefix("exit ")
+                .and_then(|s| s.parse::<i32>().ok())
+                .is_some_and(|code| code != 0);
+            let tone = if lines.is_empty() && (failed || row.starts_with("Error:")) {
+                p.red
+            } else {
+                p.sub
+            };
+            let hint = if lines.len() == 2 && rows.peek().is_some() {
+                "  … F3"
+            } else {
+                ""
+            };
+            let room = width.saturating_sub(2 + hint.width() as u16);
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {}", elide(row, room)), tone),
+                Span::styled(hint, accent),
+            ]));
+        }
+        lines.push(Line::default());
+        return lines;
+    }
     if name == "Thinking" {
-        let rail = blend(p.sub, accent, 0.26);
+        let ink = blend(p.sub, accent, 0.45);
+        let rail = blend(ink, BG, 0.20);
         let inner = width.saturating_sub(3).max(1);
         // Bound the live preview even when a provider streams a long trace.
         let start = text.ceil_char_boundary(text.len().saturating_sub(4096));
@@ -422,27 +457,27 @@ fn format_entry(
                 continue;
             }
             for line in tui_markdown::from_str_with_options(row, &options).lines {
-                wrap(line, inner as usize, &mut lines);
+                lines.wrap(line, inner as usize);
             }
         }
         let hidden = lines.len().saturating_sub(5);
         let mut header = Line::from(vec![
             Span::styled("╭  ", rail),
-            Span::styled("Thinking", p.sub).bold(),
+            Span::styled("Thinking", ink).bold(),
         ]);
         if hidden > 0 || start > 0 {
-            lines.drain(..hidden);
             header.push_span(Span::styled("   ·   F3 full text", p.sub));
         }
-        for line in &mut lines {
+        for line in &mut lines.lines {
             for span in &mut line.spans {
-                span.style.fg = Some(p.sub);
+                span.style.fg = Some(ink);
                 span.style.bg = None;
             }
             line.spans
                 .insert(0, Span::styled("│  ", blend(p.panel, rail, 0.55)));
         }
-        lines.insert(0, header);
+        lines.header(header, hidden);
+        lines.omit_gutter(3);
         lines.push(Line::default());
         return lines;
     }
@@ -462,40 +497,16 @@ fn format_entry(
                 } else {
                     ""
                 };
-                wrap(
+                lines.wrap(
                     Line::from(format!("  {preview}{ellipsis}")).fg(p.sub),
                     width as usize,
-                    &mut lines,
                 );
             }
             if results.next().is_some() {
                 lines.push(Line::from("  … F6 memories").fg(accent));
             }
         } else if matches!(tool, "remember" | "forget" | "revise_memory") {
-            wrap(
-                Line::from(format!("  {text}")).fg(p.sub),
-                width as usize,
-                &mut lines,
-            );
-        } else if matches!(tool, "todo_write" | "todo_update" | "todo_read")
-            && let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(text)
-        {
-            for item in items {
-                let (symbol, tone) = match item["status"].as_str() {
-                    Some("completed") => ("✓", p.good),
-                    Some("in_progress") => ("◉", accent),
-                    _ => ("○", p.sub),
-                };
-                wrap(
-                    Line::from(format!(
-                        "  {symbol}  {}",
-                        item["content"].as_str().unwrap_or("")
-                    ))
-                    .fg(tone),
-                    width as usize,
-                    &mut lines,
-                );
-            }
+            lines.wrap(Line::from(format!("  {text}")).fg(p.sub), width as usize);
         } else {
             let mut truncated = false;
             let mut rows = text.lines().filter(|row| !row.trim().is_empty());
@@ -503,10 +514,9 @@ fn format_entry(
                 let preview = fit(row, width.saturating_sub(4).saturating_mul(2));
                 let clipped = preview.len() < row.len();
                 truncated |= clipped;
-                wrap(
+                lines.wrap(
                     Line::from(format!("  {preview}{}", if clipped { "…" } else { "" })).fg(p.sub),
                     width as usize,
-                    &mut lines,
                 );
             }
             if truncated || rows.next().is_some() {
@@ -523,7 +533,7 @@ fn format_entry(
             Span::styled(text.replace('\n', " "), if memory { p.fg } else { p.sub }),
         ]);
         if memory {
-            wrap(header, width as usize, &mut lines);
+            lines.wrap(header, width as usize);
         } else {
             lines.push(header);
         }
@@ -559,17 +569,17 @@ fn format_entry(
         ));
     } else {
         for s in text.replace('\t', "    ").split('\n') {
-            wrap(
+            lines.wrap(
                 Line::from(s).fg(if result.is_some() { p.red } else { p.sub }),
                 width as usize,
-                &mut lines,
             )
         }
     }
     if notice {
-        lines.insert(0, Line::default());
+        lines.header(Line::default(), 0);
+        lines.omit_gutter(2);
         lines.push(Line::default());
-        for line in &mut lines {
+        for line in &mut lines.lines {
             line.style.bg = Some(if level.is_some() {
                 blend(p.notification, tone, 0.065)
             } else {
@@ -595,9 +605,9 @@ fn file_lines(
     accent: Color,
     p: &Palette,
     full: bool,
-) -> Vec<Line<'static>> {
+) -> Formatted {
     use unicode_segmentation::UnicodeSegmentation;
-    let mut rows = vec![];
+    let mut rows = Formatted::default();
     let mut header = Line::from(vec![
         Span::styled(format!("  {}  ", change.action), accent).bold(),
     ]);
@@ -609,10 +619,9 @@ fn file_lines(
         header.push_span(Span::styled(plus, p.good));
         header.push_span(Span::styled(minus, p.red));
         rows.push(header.bg(p.panel));
-        wrap(
+        rows.wrap(
             Line::from(format!("  {path}")).fg(p.fg).bold(),
             width as usize,
-            &mut rows,
         );
     } else {
         let size = width as usize - used;
@@ -635,7 +644,7 @@ fn file_lines(
         header.push_span(Span::styled(minus, p.red));
         rows.push(header);
     }
-    for row in &mut rows {
+    for row in &mut rows.lines {
         row.style.bg = Some(p.panel);
     }
     let digits = change
@@ -658,15 +667,16 @@ fn file_lines(
             _ => (p.sub, BG),
         };
         let text = line.text.replace('\t', "    ");
-        let mut pieces = Vec::new();
+        let mut pieces = Formatted::default();
         if full {
-            wrap(Line::from(text), room, &mut pieces);
+            pieces.wrap(Line::from(text), room);
         } else if text.width() > room {
             pieces.push(Line::from(format!("{}…", fit(&text, room as u16 - 1))));
         } else {
             pieces.push(Line::from(text));
         }
-        for (i, mut piece) in pieces.into_iter().enumerate() {
+        pieces.omit_gutter((digits + 6) as u16);
+        for (i, piece) in pieces.lines.iter_mut().enumerate() {
             let mut row = if i == 0 {
                 Line::from(vec![
                     Span::styled(format!("  {:>digits$} ", line.number), p.sub),
@@ -676,8 +686,9 @@ fn file_lines(
                 Line::from(" ".repeat(digits + 6))
             };
             row.spans.append(&mut piece.spans);
-            rows.push(row.fg(if line.sign == ' ' { p.sub } else { p.fg }).bg(tint));
+            *piece = row.fg(if line.sign == ' ' { p.sub } else { p.fg }).bg(tint);
         }
+        rows.extend(pieces);
     }
     if change.omitted > 0 {
         let hint = if change.preview {
@@ -685,10 +696,9 @@ fn file_lines(
         } else {
             "   F4 full diff"
         };
-        wrap(
+        rows.wrap(
             Line::from(format!("  … {} more lines{hint}", change.omitted)).fg(p.sub),
             width as usize,
-            &mut rows,
         );
     }
     rows.push(Line::default());
@@ -697,7 +707,7 @@ fn file_lines(
 
 #[derive(Default)]
 pub struct ChatCache {
-    entries: Vec<(u64, Vec<Line<'static>>)>,
+    entries: Vec<(u64, Formatted)>,
     total: usize,
 }
 fn chat(f: &mut Frame, a: &mut App, r: Rect, accent: Color, p: &Palette) {
@@ -768,20 +778,23 @@ fn chat(f: &mut Frame, a: &mut App, r: Rect, accent: Color, p: &Palette) {
             skip -= lines.len();
             continue;
         }
-        for line in lines.iter().skip(skip) {
+        for (index, line) in lines.iter().enumerate().skip(skip) {
             if row >= r.height {
                 return;
             }
+            let target = &mut a.copy[(r.y + row) as usize];
             if let Some((_, width)) = partial
                 && limit - offset + row as usize + 1 == total
             {
                 let width = width.min(r.width);
+                *target = Some(lines.copy_row(index, r.x, width));
                 f.render_widget(line, Rect::new(r.x, r.y + row, width, 1));
                 if width < r.width {
                     draw(f, r.x + width, r.y + row, 1, "▏", accent);
                 }
                 return;
             }
+            *target = Some(lines.copy_row(index, r.x, r.width));
             f.render_widget(line, Rect::new(r.x, r.y + row, r.width, 1));
             row += 1
         }
@@ -796,35 +809,6 @@ fn diff_color(s: &str, p: &Palette) -> Color {
     } else {
         p.sub
     }
-}
-
-pub fn selection(f: &mut Frame, a: (u16, u16), b: (u16, u16), highlight: bool) -> String {
-    if a == b {
-        return String::new();
-    }
-    let (start, end) = (a.min(b), a.max(b));
-    let area = f.area();
-    let mut rows = vec![];
-    let buffer = f.buffer_mut();
-    for row in start.0..=end.0.min(area.height.saturating_sub(1)) {
-        let mut col = if row == start.0 { start.1 } else { 0 };
-        let limit = if row == end.0 {
-            end.1.saturating_add(1).min(area.width)
-        } else {
-            area.width
-        };
-        let mut text = String::new();
-        while col < limit {
-            let cell = &mut buffer[(col, row)];
-            if highlight {
-                cell.set_bg(CYAN).set_fg(BG);
-            }
-            text.push_str(cell.symbol());
-            col = col.saturating_add(cell.symbol().width().max(1) as u16);
-        }
-        rows.push(text.trim_end().to_owned());
-    }
-    rows.join("\n")
 }
 
 // A single sweep moves from left to right. Keep the label stationary
@@ -923,6 +907,8 @@ pub fn render(f: &mut Frame, a: &mut App) {
     let full = f.area();
     let w = full.width;
     let h = full.height;
+    a.copy.clear();
+    a.copy.resize(h as usize, None);
     let accent = accent(&a.b.settings);
     let p = Palette::new(&a.b.settings);
     f.render_widget(Block::default().bg(BG).fg(p.fg), full);
@@ -951,30 +937,23 @@ pub fn render(f: &mut Frame, a: &mut App) {
         };
         let bounds = dialog_bounds(full, preferred);
         let inner = bounds.width - 4;
-        let mut lines = vec![];
+        let mut lines = Formatted::default();
         if title == "Activity" && !a.log.is_empty() {
             for (role, body) in &a.log {
                 if matches!(role.as_str(), "You" | "Ultron" | "Ultron ·") {
                     lines.extend(format_entry(role, body, inner, accent, &p));
                 } else {
                     // Keep complete tool output and thinking visible in the activity log.
+                    let body = body.replace('\t', "    ");
                     for line in std::iter::once(role.as_str()).chain(body.lines()) {
-                        wrap(
-                            Line::from(line).fg(diff_color(line, &p)),
-                            inner as usize,
-                            &mut lines,
-                        );
+                        lines.wrap(Line::from(line).fg(diff_color(line, &p)), inner as usize);
                     }
                     lines.push(Line::default());
                 }
             }
         } else {
             for line in text.split('\n') {
-                wrap(
-                    Line::from(line).fg(diff_color(line, &p)),
-                    inner as usize,
-                    &mut lines,
-                );
+                lines.wrap(Line::from(line).fg(diff_color(line, &p)), inner as usize);
             }
         }
         if let Some(c) = &a.review_update {
@@ -987,6 +966,7 @@ pub fn render(f: &mut Frame, a: &mut App) {
         draw(f, x, area.y + 1, inner, title, accent);
         a.scroll = a.scroll.min(lines.len().saturating_sub(cap));
         for (i, line) in lines.iter().skip(a.scroll).take(cap).enumerate() {
+            a.copy[area.y as usize + 3 + i] = Some(lines.copy_row(a.scroll + i, x, inner));
             f.render_widget(line, Rect::new(x, area.y + 3 + i as u16, inner, 1));
         }
         let help = if inner < 22 {
@@ -1078,6 +1058,13 @@ pub fn render(f: &mut Frame, a: &mut App) {
         for (i, line) in input.iter().skip(skip).take(num as usize).enumerate() {
             draw(f, x + 4, y + i as u16, width - 5, line, p.fg)
         }
+        copy::draft(
+            &mut a.copy,
+            &a.input,
+            &input,
+            skip,
+            Rect::new(x + 4, y, width - 5, num),
+        );
         if a.input.is_empty() {
             let hint = if let Some(q) = &a.question {
                 if picking {
@@ -1098,12 +1085,57 @@ pub fn render(f: &mut Frame, a: &mut App) {
         }
     }
     let top = if let Some(q) = &mut a.question {
-        question::dock(f, q, if fixed { h - 2 } else { box_area.y }, active, &p)
+        question::dock(
+            f,
+            &mut a.copy,
+            q,
+            if fixed { h - 2 } else { box_area.y },
+            active,
+            &p,
+        )
     } else {
         box_area.y
     };
     let body_y = if a.question.is_some() && h < 18 { 2 } else { 3 };
-    let mut body = Rect::new(x, body_y, width, top.saturating_sub(body_y + 1));
+    let pad = if width < 50 { 1 } else { 2 };
+    let count = a
+        .choices
+        .len()
+        .min(7)
+        .min(top.saturating_sub(body_y) as usize);
+    let mut bottom = top - count as u16;
+    if a.question.is_none() && count == 0 {
+        if let Some(latest) = a.pending.back()
+            && bottom > body_y + 1
+        {
+            bottom -= 1;
+            draw(
+                f,
+                pad,
+                bottom,
+                width - pad * 2,
+                &format!(
+                    "Queued ({})   {}",
+                    a.pending.len(),
+                    latest.replace('\n', " ")
+                ),
+                accent,
+            );
+        }
+        if a.compacting.is_none() {
+            // Keep at least three transcript rows. The question picker and
+            // completions own this space whenever they need the keyboard.
+            let room = bottom.saturating_sub(body_y + 4);
+            bottom -= todos::dock(
+                f,
+                Rect::new(pad, bottom - room, width - pad * 2, room),
+                &a.todos,
+                accent,
+                &p,
+            );
+        }
+    }
+    let mut body = Rect::new(x, body_y, width, bottom.saturating_sub(body_y + 1));
     if let Some((since, phase)) = a.compacting
         && body.height >= 2
         && a.scroll == 0
@@ -1119,32 +1151,21 @@ pub fn render(f: &mut Frame, a: &mut App) {
     }
     if body.height > 0 {
         if a.log.is_empty() {
-            let mut hero = body;
-            hero.height = hero.height.saturating_sub(a.choices.len().min(7) as u16);
-            welcome(f, a, hero, accent)
+            welcome(f, a, body, accent)
         } else {
-            chat(f, a, body, accent, &p)
+            chat(
+                f,
+                a,
+                body.inner(Margin {
+                    horizontal: pad,
+                    vertical: 0,
+                }),
+                accent,
+                &p,
+            )
         }
     }
-    if let Some(latest) = a.pending.back()
-        && a.question.is_none()
-        && body.height > 0
-    {
-        draw(
-            f,
-            x,
-            y - 2,
-            width,
-            &format!(
-                "Queued ({})   {}",
-                a.pending.len(),
-                latest.replace('\n', " ")
-            ),
-            accent,
-        );
-    }
-    if !a.choices.is_empty() {
-        let count = a.choices.len().min(7).min(body.height as usize);
+    if count > 0 {
         let skip = (a.selected + 1).saturating_sub(count);
         for (row, (i, (cmd, desc))) in a
             .choices
@@ -1329,10 +1350,12 @@ mod tests {
     fn every_visible_tool_has_a_result_or_an_empty_state() {
         let palette = Palette::new(&Default::default());
         for tool in ultron_core::builtin_tools().chain(["mcp_sample"]) {
-            if matches!(
-                tool,
-                "notify" | "ask_user" | "write_file" | "edit_file" | "append_file"
-            ) {
+            if crate::app::todo_tool(tool)
+                || matches!(
+                    tool,
+                    "notify" | "ask_user" | "write_file" | "edit_file" | "append_file"
+                )
+            {
                 continue;
             }
             for sample in ["ready", "", "  ", "Error: failed"] {
@@ -1345,7 +1368,6 @@ mod tests {
             }
         }
         assert_eq!(result_text("grep_search", ""), "No matches");
-        assert_eq!(result_text("todo_read", "[]"), "No tasks");
         assert!(!result_text("execute_shell", "ok\x1b[31m").contains('\x1b'));
     }
     #[test]
@@ -1378,7 +1400,7 @@ mod tests {
             )
         };
         let violet = render(Color::Rgb(191, 160, 255));
-        assert_eq!(violet, render(CYAN));
+        assert_eq!(violet.lines, render(CYAN).lines);
         assert_eq!(violet[1].spans[0].style.fg, Some(CYAN));
     }
     #[test]

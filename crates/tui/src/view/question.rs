@@ -2,7 +2,14 @@
 use super::*;
 use crate::app::Question;
 
-pub(super) fn dock(f: &mut Frame, q: &mut Question, bottom: u16, tone: Color, p: &Palette) -> u16 {
+pub(super) fn dock(
+    f: &mut Frame,
+    copy: &mut [Option<CopyRow>],
+    q: &mut Question,
+    bottom: u16,
+    tone: Color,
+    p: &Palette,
+) -> u16 {
     let width = f.area().width;
     let available = bottom.saturating_sub(6).max(2).min(bottom);
     let limit = (f.area().height.saturating_mul(2) / 5)
@@ -13,22 +20,21 @@ pub(super) fn dock(f: &mut Frame, q: &mut Question, bottom: u16, tone: Color, p:
     let padding = usize::from(limit >= 8);
     let bottom_padding = if fixed { padding } else { 0 };
     let budget = limit as usize - heading - padding - bottom_padding;
-    let mut prompt = Vec::new();
+    let mut prompt = Formatted::default();
     // Keep approval text literal: in particular, don't treat shell syntax as Markdown.
     for line in q.prompt.trim_end().split('\n') {
-        wrap(
+        prompt.wrap(
             Line::from(line.replace('\t', "    ")).fg(p.fg),
             (width - 6) as usize,
-            &mut prompt,
         );
     }
-    let mut options = Vec::new();
+    let mut options = Formatted::default();
     let mut selected = 0..0;
     if let Some(choices) = &q.choices {
         for (i, label) in choices.options.iter().enumerate() {
             let active = i == q.selected;
             let start = options.len();
-            let mut wrapped = vec![];
+            let mut wrapped = Formatted::default();
             let check = if !choices.multi_select {
                 ""
             } else if q.checked.contains(&i) {
@@ -37,12 +43,9 @@ pub(super) fn dock(f: &mut Frame, q: &mut Question, bottom: u16, tone: Color, p:
                 "[ ] "
             };
             let indent = 2 + check.width();
-            wrap(
-                Line::from(label.as_str()),
-                (width - 5) as usize - indent,
-                &mut wrapped,
-            );
-            for (n, mut row) in wrapped.into_iter().enumerate() {
+            wrapped.wrap(Line::from(label.as_str()), (width - 5) as usize - indent);
+            wrapped.omit_gutter(indent as u16);
+            for (n, row) in wrapped.lines.iter_mut().enumerate() {
                 let prefix = if n == 0 {
                     format!("{}{}", if active { "› " } else { "  " }, check)
                 } else {
@@ -64,8 +67,8 @@ pub(super) fn dock(f: &mut Frame, q: &mut Question, bottom: u16, tone: Color, p:
                 } else {
                     Style::new().fg(p.fg)
                 };
-                options.push(row);
             }
+            options.extend(wrapped);
             if active {
                 selected = start..options.len();
             }
@@ -141,6 +144,7 @@ pub(super) fn dock(f: &mut Frame, q: &mut Question, bottom: u16, tone: Color, p:
         .take(prompt_rows)
         .enumerate()
     {
+        copy[y as usize + i] = Some(prompt.copy_row(prompt_start + i, 3, width - 5));
         f.render_widget(row, Rect::new(3, y + i as u16, width - 5, 1));
     }
     let y = y + (prompt_rows + gap) as u16;
@@ -150,6 +154,7 @@ pub(super) fn dock(f: &mut Frame, q: &mut Question, bottom: u16, tone: Color, p:
         .take(choice_rows)
         .enumerate()
     {
+        copy[y as usize + i] = Some(options.copy_row(choice_start + i, 2, width - 4));
         f.render_widget(row, Rect::new(2, y + i as u16, width - 4, 1));
     }
     top

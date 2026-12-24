@@ -37,6 +37,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("workflow", "Run a saved prompt"),
     ("agents", "Browse available agents"),
     ("tasks", "Review specialist runs"),
+    ("todos", "View the complete task list"),
     ("stop", "Stop a task by ID"),
     ("steer", "Send a task ID and follow-up"),
     ("loop", "Repeat a goal until interrupted"),
@@ -63,6 +64,9 @@ const COMMANDS: &[(&str, &str)] = &[
     ("quit", "Quit Ultron"),
     ("q", "Quit Ultron"),
 ];
+pub(crate) fn todo_tool(name: &str) -> bool {
+    matches!(name, "todo_read" | "todo_update" | "todo_write")
+}
 pub struct Question {
     pub offset: usize,
     pub page: usize,
@@ -119,6 +123,7 @@ pub struct App {
     toast: Option<(Instant, String)>,
     pub b: Backend,
     pub cache: view::ChatCache,
+    pub copy: Vec<Option<view::CopyRow>>,
     pub typing: Option<view::Typing>,
     pub library: Option<library::Library>,
     pub preferences: Option<config::Preferences>,
@@ -127,6 +132,7 @@ pub struct App {
     pub review_update: Option<ultron_core::FileUpdate>,
     pub logo: Option<image::GrayImage>,
     pub log: Vec<(String, String)>,
+    pub todos: Vec<ultron_core::Todo>,
     pub input: String,
     pub cursor: usize,
     pub choices: Vec<(String, String)>,
@@ -194,12 +200,14 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         toast: None,
         logo: view::load_logo(&b.settings.logo).ok(),
         cache: Default::default(),
+        copy: vec![],
         typing: None,
         library: None,
         preferences: None,
         editor: None,
         updates: Default::default(),
         review_update: None,
+        todos: b.store.todos(&b.session).unwrap_or_default(),
         b,
         log,
         input: String::new(),
@@ -472,7 +480,7 @@ impl App {
             return;
         }
         if let Some(sel) = &self.selection {
-            let text = view::selection(f, sel.start, sel.end, !sel.released);
+            let text = view::selection(f, sel.start, sel.end, !sel.released, &self.copy);
             if sel.released {
                 self.selection = None;
                 if !text.is_empty() {
@@ -646,6 +654,26 @@ impl App {
                 self.updates.insert(self.log.len(), update);
                 self.log
                     .push((self.updates[&self.log.len()].summary(), snippet));
+            }
+            Event::Tool(n, _) if todo_tool(&n) => self.streaming = false,
+            Event::Result(n, out) if todo_tool(&n) => {
+                self.streaming = false;
+                // The generic result preview can be truncated. Re-read the
+                // session plan if the full list did not fit in the event.
+                if let Ok(items) =
+                    serde_json::from_str(&out).or_else(|_| self.b.store.todos(&self.b.session))
+                {
+                    self.todos = items;
+                    if self
+                        .panel
+                        .as_ref()
+                        .is_some_and(|(title, _)| title == "TODOs")
+                    {
+                        let scroll = self.scroll;
+                        self.show_todos();
+                        self.scroll = scroll;
+                    }
+                }
             }
             Event::Result(n, out) => {
                 self.streaming = false;
@@ -1064,6 +1092,22 @@ impl App {
         ));
         self.scroll = 0;
     }
+    fn show_todos(&mut self) {
+        let body = self
+            .todos
+            .iter()
+            .map(|item| {
+                let mark = match item.status.as_str() {
+                    "completed" => "✓",
+                    "in_progress" => "›",
+                    _ => "○",
+                };
+                format!("{mark}  {}", item.content)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.panel("TODOs", body);
+    }
     fn panel(&mut self, title: &str, body: String) {
         self.review = None;
         self.review_update = None;
@@ -1109,6 +1153,7 @@ impl App {
                 self.context = self.b.context_usage(&Default::default());
                 self.updates.clear();
                 self.log.clear();
+                self.todos.clear();
                 self.tokens = 0;
                 self.input_tokens = 0;
                 self.cache_read = 0;
@@ -1225,6 +1270,7 @@ impl App {
                 }
                 self.streaming = false;
                 self.updates.clear();
+                self.todos = s.todos(&self.b.session).unwrap_or_default();
                 self.log = session.transcript;
                 self.scroll = 0;
                 self.tokens = 0;
@@ -1244,6 +1290,7 @@ impl App {
             "/skills" | "/agents" => {
                 self.library = Some(library::Library::new(&self.b, cmd == "/agents", arg))
             }
+            "/todos" => self.show_todos(),
             "/tasks" => self.panel("Tasks  /stop ID · /steer ID text", self.b.agents()),
             "/stop" => {
                 self.b.stop_agent(arg)?;
@@ -1680,6 +1727,7 @@ impl App {
                         text.split_whitespace().next(),
                         Some(
                             "/tasks"
+                                | "/todos"
                                 | "/agents"
                                 | "/skills"
                                 | "/steer"
@@ -2204,6 +2252,201 @@ mod tests {
     }
 
     #[test]
+    fn todo_events_update_only_the_session_dock_and_yield_to_interactions() {
+        let (_dir, mut a) = fixture();
+        let mut session = a.b.store.load_or_new(&a.b.session).unwrap();
+        session.transcript = vec![("You".into(), "Plan".into())];
+        a.b.store.save(&session).unwrap();
+        a.log = session.transcript;
+        let tasks = json!([
+            {"status":"completed", "content":"Investigate"},
+            {"status":"pending", "content":"Audit"},
+            {"status":"in_progress", "active_form":"Testing the parser", "content":"Run tests"},
+            {"status":"pending", "content":"Document"}
+        ])
+        .to_string();
+        std::fs::write(
+            a.b.store
+                .workspace
+                .join(format!("{}-todos.json", a.b.session)),
+            &tasks,
+        )
+        .unwrap();
+        for tool in ["todo_write", "todo_update", "todo_read"] {
+            a.event(Event::Tool(tool.into(), "args".into()));
+            a.event(Event::Result(tool.into(), tasks.clone()));
+        }
+        assert_eq!(a.log.len(), 1);
+        let wide = screen(&mut a, 72, 26);
+        assert!(
+            wide.contains("  You\n  Plan")
+                && wide.contains("TODOs  1/4")
+                && wide.contains("Testing the parser"),
+            "{wide}"
+        );
+        assert!(!wide.contains("Investigate") && !wide.contains("todo_"));
+        a.pending.push_back("follow-up".into());
+        let short = screen(&mut a, 36, 15);
+        assert!(
+            short.contains("Testing")
+                && short.contains("Queued (1)")
+                && !short.contains("Document"),
+            "{short}"
+        );
+        a.pending.clear();
+        a.insert("/tod");
+        let menu = screen(&mut a, 52, 23);
+        assert!(menu.contains("/todos") && !menu.contains("Testing the parser"));
+        press(&mut a, K::Enter);
+        assert!(screen(&mut a, 54, 20).contains("Investigate"));
+        press(&mut a, K::Esc);
+        let (reply, _rx) = oneshot::channel();
+        a.event(Event::Question {
+            prompt: "Which suite?".into(),
+            approval: false,
+            choices: None,
+            reply,
+        });
+        let asking = screen(&mut a, 52, 23);
+        assert!(asking.contains("Which suite?") && !asking.contains("TODOs"));
+        a.insert("Both");
+        press(&mut a, K::Enter);
+        assert!(screen(&mut a, 52, 23).contains("Testing the parser"));
+        a.command("/new".into()).unwrap();
+        assert!(a.todos.is_empty());
+        a.command("/resume Plan".into()).unwrap();
+        assert_eq!(a.todos.len(), 4);
+        a.todos.clear();
+        a.event(Event::Result("todo_read".into(), "[ … truncated".into()));
+        assert_eq!(a.todos.len(), 4);
+        a.event(Event::Result(
+            "todo_update".into(),
+            r#"[{"status":"completed","content":"Done"}]"#.into(),
+        ));
+        assert!(screen(&mut a, 52, 23).contains("1/1  Complete"));
+        a.event(Event::Result("todo_write".into(), "[]".into()));
+        assert!(!screen(&mut a, 52, 23).contains("TODOs"));
+    }
+
+    #[test]
+    fn shell_preview_is_physically_bounded_and_activity_keeps_the_report() {
+        let (_dir, mut a) = fixture();
+        let command = format!("printf 'λ'\n{}", "界".repeat(90));
+        let report = format!("exit 1\n{}\nsecond\nthird\nlast", "x".repeat(200));
+        a.event(Event::Tool("execute_shell".into(), command.clone()));
+        a.event(Event::Result("execute_shell".into(), report.clone()));
+        for w in [22, 40, 80] {
+            let text = screen(&mut a, w, 22);
+            let rows: Vec<_> = text.lines().collect();
+            assert!(
+                rows[3].contains("…") && rows[4].contains("exit 1"),
+                "{text}"
+            );
+            assert!(
+                rows[5].contains("…") && rows[6].contains("second") && rows[6].contains("F3"),
+                "{text}"
+            );
+            assert!(!text.contains("third") && !text.contains("last"));
+        }
+        press(&mut a, K::F(3));
+        let (_, body) = a.panel.unwrap();
+        assert!(body.contains(&command) && body.contains(&report));
+    }
+
+    #[test]
+    fn drag_copy_joins_soft_wraps_and_preserves_newlines_and_indentation() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (_dir, mut a) = fixture();
+        let text = "1234567890123456789012 next **word**\nAnother line with 界 and e\u{301}.\n\n~~~text\n  long_identifier_with_more_than_twenty_columns\n    indented\n~~~";
+        let expected = "1234567890123456789012 next word\nAnother line with 界 and e\u{301}.\n\n  long_identifier_with_more_than_twenty_columns\n    indented";
+        for role in ["Ultron", "You", "Notification · Info"] {
+            a.log = vec![(role.into(), text.into())];
+            for w in [24, 48, 80] {
+                let mut term = Terminal::new(TestBackend::new(w, 34)).unwrap();
+                term.draw(|f| {
+                    view::render(f, &mut a);
+                    let buf = f.buffer_mut();
+                    let line = |needle: &str| {
+                        (0..34)
+                            .find(|&y| {
+                                (0..w)
+                                    .map(|x| buf[(x, y)].symbol())
+                                    .collect::<String>()
+                                    .contains(needle)
+                            })
+                            .unwrap()
+                    };
+                    let from = (line("12345"), 0);
+                    let to = (line("indented"), w - 1);
+                    assert_eq!(
+                        view::selection(f, from, to, false, &a.copy),
+                        expected,
+                        "{w} columns, {role}"
+                    );
+                    assert_eq!(view::selection(f, to, from, true, &a.copy), expected);
+                })
+                .unwrap();
+            }
+        }
+        a.log.clear();
+        let draft = "a long message with spaces and 界 and a newline\n    more text";
+        a.insert(draft);
+        a.composer = Composer::Write;
+        let mut term = Terminal::new(TestBackend::new(32, 24)).unwrap();
+        term.draw(|f| {
+            view::render(f, &mut a);
+            assert_eq!(view::selection(f, (4, 0), (6, 31), false, &a.copy), draft);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn copy_excludes_diff_and_approval_gutters_after_wrapping() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (_dir, mut a) = fixture();
+        let code = "printf '%s' 'a line that will wrap several times on a small terminal' # end";
+        let mut term = Terminal::new(TestBackend::new(36, 32)).unwrap();
+        let mut verify = |a: &mut App| {
+            let text = screen(a, 36, 32);
+            let row = |s: &str| text.lines().position(|l| l.contains(s)).unwrap() as u16;
+            term.draw(|f| {
+                view::render(f, a);
+                assert_eq!(
+                    view::selection(f, (row("printf"), 0), (row("end"), 35), false, &a.copy),
+                    code
+                );
+            })
+            .unwrap();
+        };
+        a.panel("Changes", String::new());
+        a.review_update = Some(ultron_core::FileUpdate {
+            tool: "write_file".into(),
+            path: "check.sh".into(),
+            action: "Created",
+            added: 1,
+            removed: 0,
+            lines: vec![ultron_core::DiffLine {
+                number: 1,
+                sign: '+',
+                text: code.into(),
+                new_hunk: false,
+            }],
+            omitted: 0,
+            preview: false,
+        });
+        verify(&mut a);
+        press(&mut a, K::Esc);
+        let (reply, _rx) = oneshot::channel();
+        a.event(Event::Question {
+            prompt: code.into(),
+            approval: true,
+            choices: None,
+            reply,
+        });
+        verify(&mut a);
+    }
+
+    #[test]
     fn dialogs_center_the_header_content_and_actions_as_one_group() {
         let (_dir, mut a) = fixture();
         a.insert("unsent draft");
@@ -2450,7 +2693,9 @@ mod tests {
             assert!(text.contains("Final note") && !text.contains("First"));
             assert!(text.contains("The answer") && !text.contains("**"));
             let y = rows.iter().position(|r| r.contains("Final note")).unwrap() as u16;
-            assert_eq!(b[(3, y)].fg, view::SUB);
+            let color = b[(if width < 50 { 4 } else { 5 }, y)].fg;
+            assert_ne!(color, view::SUB);
+            assert_ne!(color, view::accent(&a.b.settings));
         }
         a.command("/transcript".into()).unwrap();
         assert!(a.panel.unwrap().1.contains("First"));

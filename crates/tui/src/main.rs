@@ -48,6 +48,14 @@ struct Args {
     #[arg(trailing_var_arg = true)]
     prompt: Vec<String>,
 }
+// Single-prompt mode keeps stderr bounded even for long activity reports.
+fn preview(s: &str, limit: usize) -> String {
+    if s.len() > limit {
+        format!("{}…", &s[..s.floor_char_boundary(limit)])
+    } else {
+        s.to_owned()
+    }
+}
 fn login(cmd: &str) -> Option<&'static str> {
     match cmd.trim_start_matches('/') {
         "openai-login" => Some("chatgpt"),
@@ -228,9 +236,9 @@ async fn main() -> Result<()> {
                 eprintln!("    Cache · {read} read · {written} written")
             }
             Event::FileChange(change) => eprintln!("    {}", change.summary()),
-            Event::Tool(name, args) => eprintln!("  › {name} {args}"),
+            Event::Tool(name, args) => eprintln!("  › {name} {}", preview(&args, 160)),
             Event::Result(name, out) => {
-                let text = view::result_text(&name, &out);
+                let text = view::result_text(&name, &preview(&out, 4000));
                 for line in text.lines() {
                     eprintln!("    {line}");
                 }
