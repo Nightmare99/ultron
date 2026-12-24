@@ -210,7 +210,7 @@ impl Job {
             (Some(code), false) => format!("exit {code}"),
             (None, false) => "running".into(),
         };
-        format!("{} · {state}", clip(&self.label, 512))
+        format!("{}{state}", report_prefix(&self.label))
     }
     fn status_report(&self, id: &str) -> String {
         format!(
@@ -227,6 +227,11 @@ impl Job {
         )
     }
 }
+
+pub(super) fn report_prefix(label: &str) -> String {
+    format!("{} · ", clip(label, 512))
+}
+
 // Defense in depth for obvious destructive commands, including in --yolo.
 // A shell is not a security boundary.
 fn check_command(command: &str, blocked: &[String]) -> Result<()> {

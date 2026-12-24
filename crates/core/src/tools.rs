@@ -52,9 +52,16 @@ impl ToolDyn for Tool {
             };
             t.app.log("INFO", &format!("tool {}", self.def.name));
             let visible = !matches!(self.def.name.as_str(), "notify" | "ask_user");
+            let command = (self.def.name == "execute_shell" && self.remote.is_none())
+                .then(|| a["command"].as_str())
+                .flatten();
             if visible {
-                t.emit(Event::Tool(self.name(), summary.clone()));
+                t.emit(Event::Tool(
+                    self.name(),
+                    command.unwrap_or(&summary).to_owned(),
+                ));
             }
+            let prefix = command.map(|cmd| jobs::report_prefix(a["name"].as_str().unwrap_or(cmd)));
             let operation = async {
                 ensure!(!t.tx.is_closed(), "Cancelled");
                 if let Some(remote) = &self.remote {
@@ -75,10 +82,8 @@ impl ToolDyn for Tool {
                     self.def.name.as_str(),
                     "write_file" | "edit_file" | "append_file"
                 );
-            let out = match result {
-                Ok(v) => clip(&v, 48000),
-                Err(e) => format!("Error: {e:#}"),
-            };
+            let report = result.unwrap_or_else(|e| format!("Error: {e:#}"));
+            let out = clip(&report, 48000);
             if out.starts_with("Error:") {
                 t.app
                     .log("ERROR", &format!("tool {} failed", self.def.name));
@@ -88,7 +93,11 @@ impl ToolDyn for Tool {
             }
             if visible && !reported {
                 // Keep the raw memory ID in the model's tool result for later revisions.
-                let display = if remember && !out.starts_with("Error:") {
+                let display = if let Some(prefix) = prefix {
+                    // Keep the entire captured report for F3. The command has
+                    // its own event and may itself span several lines.
+                    report.strip_prefix(&prefix).unwrap_or(&report).to_owned()
+                } else if remember && !out.starts_with("Error:") {
                     format!("Saved to {scope} memory · {out}")
                 } else {
                     clip(&out, 4000)
@@ -1045,6 +1054,30 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(!t.app.store.root.join("demo").exists());
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_activity_keeps_the_command_and_captured_tail_outside_the_model_budget() {
+        let (_dir, mut turn) = fixture();
+        turn.app.yolo = true;
+        let (tx, mut rx) = channel();
+        turn.tx = tx;
+        let command = format!(
+            "printf '%050000d' 0; echo end-of-report # {}",
+            "a".repeat(640)
+        );
+        let result = list(&turn)
+            .into_iter()
+            .find(|t| t.name() == "execute_shell")
+            .unwrap()
+            .call(json!({"command":command}).to_string())
+            .await
+            .unwrap();
+        assert!(result.ends_with("… truncated"));
+        assert!(matches!(rx.try_recv(),Ok(Event::Tool(_,s)) if s==command));
+        assert!(
+            matches!(rx.try_recv(),Ok(Event::Result(_,s)) if s.starts_with("exit 0\n") && s.ends_with("end-of-report\n"))
+        );
     }
     #[cfg(unix)]
     #[tokio::test]

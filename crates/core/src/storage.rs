@@ -71,6 +71,13 @@ impl Default for Settings {
         }
     }
 }
+#[derive(Clone, Deserialize, Debug)]
+pub struct Todo {
+    pub content: String,
+    pub status: String,
+    pub active_form: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Store {
     pub home: PathBuf,
@@ -182,6 +189,11 @@ impl Store {
         };
         store.prepare_sessions()?;
         Ok(store)
+    }
+    /// The complete plan for a session in the current workspace.
+    pub fn todos(&self, session: &str) -> Result<Vec<Todo>> {
+        valid(session)?;
+        read(&self.workspace.join(format!("{session}-todos.json")))
     }
     pub fn settings(&self) -> Result<Settings> {
         read(&self.home.join("config.json"))
