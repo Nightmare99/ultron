@@ -22,3 +22,6 @@ rpassword = "7.5.5"
 
 [dev-dependencies]
 tempfile.workspace=true
+
+[target.'cfg(unix)'.dev-dependencies]
+portable-pty = "0.9"

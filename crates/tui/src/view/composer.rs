@@ -93,9 +93,10 @@ pub(super) fn render(f: &mut Frame, a: &mut App, accent: Color, p: &Palette) {
 
     let hints: &[&str] = if preview {
         &[
-            "Tab edit    ↑↓ scroll    Ctrl Enter send    F5 collapse",
-            "Tab edit   ↑↓ scroll   F5 collapse",
-            "Tab edit   ↑↓ scroll",
+            "Tab edit    ↑↓ scroll    Ctrl+Enter or Ctrl+J send    F5 collapse",
+            "Tab edit   ↑↓ scroll   Ctrl+J send   F5 close",
+            "Tab edit   ↑↓ scroll   Ctrl+J send",
+            "Tab edit  ^J send",
         ]
     } else if let Some((cmd, _)) = a.choices.get(a.selected) {
         draw(f, 3, h - 3, width, cmd, accent);
@@ -106,10 +107,11 @@ pub(super) fn render(f: &mut Frame, a: &mut App, accent: Color, p: &Palette) {
         ]
     } else {
         &[
-            "Tab preview    Enter newline    Ctrl Enter send    F5 collapse",
-            "Tab preview   Ctrl Enter send   F5 close",
-            "Tab preview   F5 close",
-            "Tab preview   F5",
+            "Tab preview    Enter newline    Ctrl+Enter or Ctrl+J send    F5 collapse",
+            "Tab preview   Ctrl+Enter or Ctrl+J send   F5 close",
+            "Tab preview   Ctrl+J send   F5 close",
+            "Tab preview  ^J send",
+            "Tab view  ^J send",
         ]
     };
     let meter = context_meter(a.context, if w >= 90 { 23 } else { 12 }, accent, p.sub);

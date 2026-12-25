@@ -260,9 +260,14 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
         a.check_updates(false);
     }
     let mut terminal = ratatui::init();
-    struct Capture;
+    struct Capture {
+        enhanced_keys: bool,
+    }
     impl Drop for Capture {
         fn drop(&mut self) {
+            if self.enhanced_keys {
+                let _ = execute!(io::stdout(), event::PopKeyboardEnhancementFlags);
+            }
             let _ = execute!(
                 io::stdout(),
                 event::DisableMouseCapture,
@@ -270,7 +275,17 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
             );
         }
     }
-    let capture = Capture;
+    // Ask terminals that support CSI-u to distinguish Ctrl+Enter from
+    // Return. Legacy Windows input supplies modifier state directly.
+    let capture = Capture {
+        enhanced_keys: execute!(
+            io::stdout(),
+            event::PushKeyboardEnhancementFlags(
+                event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+            )
+        )
+        .is_ok(),
+    };
     let result = (|| -> Result<()> {
         execute!(
             io::stdout(),
@@ -1447,7 +1462,7 @@ impl App {
         }
         self.edit_input(k, ctrl, alt)
     }
-    fn edit_input(&mut self, k: KeyEvent, ctrl: bool, alt: bool) -> Result<()> {
+    fn edit_input(&mut self, mut k: KeyEvent, ctrl: bool, alt: bool) -> Result<()> {
         if let Some(e) = &mut self.editor {
             match e.key(&mut self.b, k) {
                 Action::Close => self.editor = None,
@@ -1520,6 +1535,11 @@ impl App {
             return Ok(());
         }
         if self.panel.is_none() && self.composer.expanded() {
+            // A line feed is Ctrl+J in raw mode. Some terminals send it
+            // for Ctrl+Enter. Keep plain Enter as newline in Write.
+            if ctrl && matches!(k.code, K::Char('j' | '\n' | '\r')) {
+                k.code = K::Enter;
+            }
             if k.code == K::BackTab
                 || k.code == K::Tab && (self.composer.preview() || self.choices.is_empty())
             {
@@ -2163,6 +2183,37 @@ mod tests {
         assert_eq!(a.history, ["**Keep** the `header`"]);
         assert_eq!(a.pending[0], a.history[0]);
         assert!(a.input.is_empty());
+    }
+
+    #[test]
+    fn composer_send_keys_work_in_both_tabs_without_changing_enter() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for preview in [false, true] {
+            for key in [
+                KeyEvent::new(K::Enter, M::CONTROL),
+                KeyEvent::new(K::Enter, M::SUPER),
+                KeyEvent::new(K::Char('j'), M::CONTROL),
+                KeyEvent::new(K::Char('\n'), M::CONTROL),
+            ] {
+                let (_dir, mut a) = fixture();
+                a.task = Some(runtime.spawn(std::future::pending()));
+                a.accepting = true;
+                press(&mut a, K::F(5));
+                a.insert("First");
+                press(&mut a, K::Enter);
+                a.insert("Second");
+                if preview {
+                    press(&mut a, K::Tab);
+                    press(&mut a, K::Enter);
+                }
+                assert_eq!(a.input, "First\nSecond");
+                assert!(a.pending.is_empty());
+                a.key(key).unwrap();
+                assert_eq!(a.pending[0], "First\nSecond");
+                assert_eq!(a.composer, Composer::Compact);
+                assert!(a.input.is_empty());
+            }
+        }
     }
 
     #[test]
