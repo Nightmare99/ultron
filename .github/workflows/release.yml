@@ -27,14 +27,13 @@ jobs:
             platform: linux-amd64
           - os: ubuntu-24.04-arm
             platform: linux-arm64
-          # Separate Intel runner for ARM so an unavailable ARM pool cannot block release.
-          - os: macos-15-intel
-            platform: darwin-arm64
-          - os: macos-15-intel
-            platform: darwin-amd64
+          - os: macos-latest
+            platform: darwin
           - os: windows-latest
             platform: windows-amd64
-    runs-on: ${{ matrix.os }}
+    # One Mac builds both architectures. A retry uses the other pool
+    # even when the first job timed out before acquiring a runner.
+    runs-on: ${{ matrix.platform == 'darwin' && github.run_attempt != '1' && 'macos-15-intel' || matrix.os }}
     env:
       PLATFORM: ${{ matrix.platform }}
     steps:
@@ -61,38 +60,34 @@ jobs:
             cargo fmt --all -- --check
             cargo clippy --workspace --all-targets --locked -- -D warnings
           fi
-          if [[ "$PLATFORM" == darwin-arm64 ]]; then
-            rustup target add aarch64-apple-darwin
-          else
-            cargo test --release --workspace --locked
-          fi
-      - name: Build and verify executable
+          cargo test --release --workspace --locked
+      - name: Build and verify native executable
         shell: bash
         run: |
-          if [[ "$PLATFORM" == darwin-arm64 ]]; then
-            cargo build --release --locked --target aarch64-apple-darwin
-            mkdir -p target/release
-            cp target/aarch64-apple-darwin/release/ultron target/release/ultron
-          else
-            cargo build --locked --release
-            test "$(target/release/ultron --version | tr -d '\r')" = "ultron $VERSION"
-          fi
-          if [[ "$PLATFORM" == darwin-* ]]; then
-            arch=x86_64
-            if [[ "$PLATFORM" == darwin-arm64 ]]; then arch=arm64; fi
-            lipo target/release/ultron -verify_arch "$arch"
-            codesign --force --sign - target/release/ultron
-            codesign --verify target/release/ultron
-          fi
+          cargo build --locked --release
+          test "$(target/release/ultron --version | tr -d '\r')" = "ultron $VERSION"
           git show HEAD:LICENSE > target/release/LICENSE
           cmp LICENSE target/release/LICENSE
+      - name: Build the second Mac architecture and verify both signatures
+        if: matrix.platform == 'darwin'
+        run: bash scripts/build-macos.sh >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v7
         with:
-          name: ultron-${{ matrix.platform }}
+          name: ultron-${{ env.PLATFORM }}
           path: |
             target/release/ultron
             target/release/ultron.exe
             target/release/LICENSE
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.platform == 'darwin'
+        with:
+          name: ultron-${{ env.CROSS_PLATFORM }}
+          path: |
+            target/${{ env.CROSS_TARGET }}/release/ultron
+            target/${{ env.CROSS_TARGET }}/release/LICENSE
           if-no-files-found: error
           retention-days: 7
 

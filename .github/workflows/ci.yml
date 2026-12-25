@@ -8,7 +8,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-15-intel, windows-latest]
-    runs-on: ${{ matrix.os }}
+    # Keep normal push checks in the opposite pool from release builds.
+    runs-on: ${{ matrix.os == 'macos-15-intel' && github.run_attempt != '1' && 'macos-latest' || matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

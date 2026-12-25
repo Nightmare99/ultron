@@ -225,7 +225,9 @@ Maintainers can select **Actions → Release → Run workflow** on main, then ch
 gh workflow run release.yml --ref main -f release_type=patch
 ```
 
-All five binaries use the same prospective version. Five jobs build in parallel with per-platform dependency caches. Linux, Windows and Intel Mac jobs run native tests in release mode. A separate Intel Mac cross-compiles for Apple Silicon so publication can proceed when GitHub has no ARM Mac runners available. Both Mac jobs check architecture and ad hoc signatures. After success the workflow commits the version and lockfile, pushes main and the tag together, and publishes four tarballs, one Windows ZIP and `SHA256SUMS`. If main moved during the build, the push fails safely. Pushing a tag alone never starts a release.
+Four jobs build five binaries from the same version. Both Linux jobs, Windows and macOS run native release tests. A single Mac builds both Intel and Apple Silicon executables, verifies their architectures and checks ad hoc signatures. If GitHub cannot assign a Mac, choose **Re-run failed jobs** on that run. The retry switches from `macos-latest` to `macos-15-intel` and reuses successful jobs. CI uses the opposite pool order.
+
+After success the workflow commits the version and lockfile, pushes main and the tag together, and publishes four tarballs, one Windows ZIP and `SHA256SUMS`. If main moved during the build, the push fails safely. Pushing a tag alone never starts a release.
 
 ## License
 
