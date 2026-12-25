@@ -9,6 +9,8 @@ use crossterm::{
         KeyModifiers as M,
     },
     execute,
+    style::Print,
+    terminal::SetTitle,
 };
 use serde_json::json;
 use std::{
@@ -254,6 +256,18 @@ fn build_app(b: Backend, no_motion: bool) -> Result<App> {
         draft: Default::default(),
     })
 }
+fn terminal_title(name: &str) -> String {
+    // Session names may come from imported files. OSC must never contain
+    // terminal control characters, including BEL, ESC or a C1 terminator.
+    let clean: String = name.chars().filter(|c| !c.is_control()).take(96).collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        "Ultron".into()
+    } else {
+        format!("{clean} · Ultron")
+    }
+}
+
 pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
     let mut a = build_app(b, no_motion)?;
     if settings {
@@ -266,9 +280,13 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
     let mut terminal = ratatui::init();
     struct Capture {
         enhanced_keys: bool,
+        saved_title: bool,
     }
     impl Drop for Capture {
         fn drop(&mut self) {
+            if self.saved_title {
+                let _ = execute!(io::stdout(), Print("\x1b[23;0t"));
+            }
             if self.enhanced_keys {
                 let _ = execute!(io::stdout(), event::PopKeyboardEnhancementFlags);
             }
@@ -282,6 +300,8 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
     // Ask terminals that support CSI-u to distinguish Ctrl+Enter from
     // Return. Legacy Windows input supplies modifier state directly.
     let capture = Capture {
+        // Save the window and icon titles once, then restore them on exit.
+        saved_title: execute!(io::stdout(), Print("\x1b[22;0t")).is_ok(),
         enhanced_keys: execute!(
             io::stdout(),
             event::PushKeyboardEnhancementFlags(
@@ -296,6 +316,7 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
             EnableBracketedPaste,
             event::EnableMouseCapture
         )?;
+        let mut last_title = None;
         let mut dirty = true;
         while !a.quit {
             dirty |= a.poll_updates();
@@ -306,6 +327,15 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
                 } else {
                     break;
                 }
+            }
+            if a.retiring.as_ref().is_some_and(|task| task.is_finished()) {
+                a.retiring = None;
+                let _ = a.refresh_context();
+                dirty = true;
+            }
+            if last_title.as_deref() != Some(a.title.as_str()) {
+                let _ = execute!(io::stdout(), SetTitle(terminal_title(&a.title)));
+                last_title = Some(a.title.clone());
             }
             if a.started.elapsed() > Duration::from_millis(1450) {
                 a.intro = false
@@ -767,10 +797,7 @@ impl App {
                 self.accepting = false;
                 let pending = self.b.take_pending();
                 self.pending.clear();
-                if let Ok(s) = self.b.store.load_or_new(&self.b.session) {
-                    self.context = self.b.context_usage(&s);
-                    self.title = s.name;
-                }
+                let _ = self.refresh_context();
                 self.streaming = false;
                 match result {
                     Ok(t) => {
@@ -833,9 +860,9 @@ impl App {
         }));
     }
     fn refresh_context(&mut self) -> Result<()> {
-        self.context = self
-            .b
-            .context_usage(&self.b.store.load_or_new(&self.b.session)?);
+        let session = self.b.store.load_or_new(&self.b.session)?;
+        self.context = self.b.context_usage(&session);
+        self.title = session.name;
         Ok(())
     }
     fn record_input(&mut self, text: &str) -> Result<()> {
@@ -1891,6 +1918,15 @@ mod tests {
         press(&mut a, K::Enter);
         assert_eq!(a.title, "Cache review");
     }
+    #[test]
+    fn terminal_title_never_embeds_control_sequences() {
+        assert_eq!(terminal_title(""), "Ultron");
+        assert_eq!(terminal_title("API review 界"), "API review 界 · Ultron");
+        let title = terminal_title("a\x07\x1b]0;injected\u{9c}\n\r\t");
+        assert!(!title.chars().any(char::is_control));
+        assert!(terminal_title(&"x".repeat(200)).len() < 120);
+    }
+
     #[test]
     fn fork_switches_to_an_independent_session_and_resets_approvals() {
         let (_dir, mut a) = fixture();

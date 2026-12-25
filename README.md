@@ -45,6 +45,8 @@ ultron --resume "Parser cleanup" --rename "Parser review"
 
 ## Conversations and command history
 
+The terminal tab follows the conversation name, including when you rename, resume, import or fork a session. New conversations show **Ultron** until they have a name. Terminals that support saving window titles restore the previous one when you quit.
+
 Use `/rename Parser cleanup` to give the current conversation a name, even before sending a prompt. Names are unique throughout the profile, case-insensitive, and can include spaces. Unnamed sessions get a short title from the first prompt. `/history` and `/resume` open the same searchable list. Type a filter, move with ↑ and ↓, then press Enter. `/new` starts a fresh conversation.
 
 Use `/fork` to continue the current conversation in a new copy or `/fork Alternative parser` to name it. The copy starts with the same saved transcript and model context, including any compaction summary. Resume either version from `/history`. File edits remain in the same workspace. Undo records, shell approvals and running tasks do not transfer. Finish or interrupt an active turn before forking.
