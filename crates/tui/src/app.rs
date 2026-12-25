@@ -1404,7 +1404,7 @@ impl App {
         if k.code == K::End || (ctrl && k.code == K::Char('c')) {
             self.typing = None;
         }
-        if ctrl && k.code == K::Char('d') {
+        if ctrl && matches!(k.code, K::Char('d' | 'q')) {
             self.quit = true;
             return Ok(());
         }
@@ -2213,6 +2213,35 @@ mod tests {
                 assert_eq!(a.composer, Composer::Compact);
                 assert!(a.input.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn quit_shortcuts_take_priority_over_choices_and_interrupt_stays_in_app() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for shortcut in ['q', 'd'] {
+            let (_dir, mut a) = fixture();
+            a.task = Some(runtime.spawn(std::future::pending()));
+            a.key(KeyEvent::new(K::Char('c'), M::CONTROL)).unwrap();
+            assert!(!a.quit && a.task.is_none());
+            let (reply, mut rx) = oneshot::channel();
+            a.event(Event::Question {
+                prompt: "Allow the command?".into(),
+                approval: true,
+                choices: Some(ultron_core::Choices {
+                    options: vec!["No".into(), "Yes".into()],
+                    multi_select: false,
+                    allow_other: false,
+                    allow_cancel: true,
+                }),
+                reply,
+            });
+            a.key(KeyEvent::new(K::Char(shortcut), M::CONTROL)).unwrap();
+            assert!(a.quit);
+            assert!(matches!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
         }
     }
 

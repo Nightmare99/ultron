@@ -6,7 +6,7 @@ PgUp/Dn    scroll chat or question
 End        show the full reply so far
 Esc        dismiss or cancel
 Ctrl C     interrupt
-Ctrl D     quit
+Ctrl Q/D   quit to shell
 Ctrl V     paste image or text
 F2 tasks   F3 history   F4 changes
 F5 composer   F6 memories

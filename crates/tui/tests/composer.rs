@@ -9,12 +9,17 @@ use std::{
 };
 
 #[test]
-fn ctrl_enter_and_line_feed_submit_the_expanded_composer() {
-    for (tab, send) in [
-        ("", "\x1b[13;5u"),
-        ("\x1b[Z", "\x1b[13;5u"),
-        ("", "\n"),
-        ("\x1b[Z", "\n"),
+fn composer_send_and_global_quit_shortcuts_restore_terminal_input() {
+    // F5, a local command, optional Shift+Tab for Preview, then send.
+    // Also quit with a live draft via Ctrl+Q and Ctrl+D.
+    for keys in [
+        "\x1b[15~/quit\x1b[13;5u",
+        "\x1b[15~/quit\x1b[Z\x1b[13;5u",
+        "\x1b[15~/quit\n",
+        "\x1b[15~/quit\x1b[Z\n",
+        "\x1b[15~unsent\t\x11",
+        "\x1b[15~unsent\x04",
+        "\x1b[15~unsent\x1b[113;5u",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let pty = NativePtySystem::default()
@@ -47,14 +52,13 @@ fn ctrl_enter_and_line_feed_submit_the_expanded_composer() {
                 else {
                     let _ = child.kill();
                     let _ = child.wait();
-                    panic!("missing {pattern:?} in {tab:?} with {send:?}");
+                    panic!("missing {pattern:?} with {keys:?}");
                 };
                 bytes.extend(chunk);
             }
         };
         expect(b"\x1b[>1u");
-        // F5, a local command, optional Shift+Tab for Preview, then send.
-        write!(writer, "\x1b[15~/quit{tab}{send}").unwrap();
+        writer.write_all(keys.as_bytes()).unwrap();
         writer.flush().unwrap();
         expect(b"\x1b[<1u");
         assert!(child.wait().unwrap().success());

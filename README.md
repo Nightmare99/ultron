@@ -113,7 +113,7 @@ For remote access, `ultron openai-login --manual --no-browser` accepts the compl
 | Follow a reply | Ultron reveals formatted text as it arrives. Press End to show all received text immediately. Use `/motion` to toggle animations or launch with `--no-motion`. |
 | View output | Your messages and Ultron’s replies support Markdown with headings, emphasis, lists, tables and highlighted code. Notifications render Markdown once in a padded gray panel with emoji removed. A colored edge and subtle tint distinguish info, success, warning and error levels. Info always uses cyan, even when you change the app accent. Customize the base gray under `/theme` → Notification bg. Each visible tool has a result preview, including empty searches and stopped jobs. F3 opens the longer activity log. `/logs` shows recent diagnostic entries. |
 | Continuous work | `/loop GOAL` starts repeated turns. Type `/loop off` to finish the current turn. Ctrl+C interrupts. |
-| Leave | Esc dismisses, Ctrl+C interrupts, Ctrl+D, `/q`, `/quit` and `/exit` quit. `/reload` relaunches the installed executable. |
+| Leave | Esc dismisses, Ctrl+C interrupts. Ctrl+Q or Ctrl+D quits to the shell from any screen. You can also use `/q`, `/quit` or `/exit`. `/reload` relaunches the installed executable. |
 
 ## Prompt caching
 
