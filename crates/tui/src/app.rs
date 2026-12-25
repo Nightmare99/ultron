@@ -162,6 +162,8 @@ pub struct App {
     pub elapsed: Instant,
     queue: VecDeque<Question>,
     tx: Sender,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Event>,
+    retiring: Option<tokio::task::JoinHandle<()>>,
     history: Vec<String>,
     hist: usize,
     unsent: String,
@@ -171,7 +173,8 @@ pub struct App {
     reload: bool,
     draft: (String, usize, Composer),
 }
-fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
+fn build_app(b: Backend, no_motion: bool) -> Result<App> {
+    let (tx, rx) = channel();
     let branch = Command::new("git")
         .args(["branch", "--show-current"])
         .output()
@@ -239,6 +242,8 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
         elapsed: Instant::now(),
         queue: Default::default(),
         tx,
+        rx,
+        retiring: None,
         hist: history.len(),
         title: session.name,
         unsent: String::new(),
@@ -250,8 +255,7 @@ fn build_app(b: Backend, no_motion: bool, tx: Sender) -> Result<App> {
     })
 }
 pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
-    let (tx, mut rx) = channel();
-    let mut a = build_app(b, no_motion, tx)?;
+    let mut a = build_app(b, no_motion)?;
     if settings {
         a.intro = false;
         a.preferences = Some(Default::default());
@@ -296,7 +300,7 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
         while !a.quit {
             dirty |= a.poll_updates();
             for _ in 0..512 {
-                if let Ok(e) = rx.try_recv() {
+                if let Ok(e) = a.rx.try_recv() {
                     a.event(e);
                     dirty = true
                 } else {
@@ -384,7 +388,7 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
     if let Some(task) = a.task.take() {
         task.abort();
     }
-    a.b.stop_agents();
+    a.b.interrupt();
     drop(capture);
     ratatui::restore();
     result?;
@@ -817,12 +821,16 @@ impl App {
         self.elapsed = Instant::now();
         self.streaming = false;
         self.log.push(("You".into(), text.clone()));
-        self.task = Some(tokio::spawn(super::run(
-            self.b.clone(),
-            text,
-            self.png.take(),
-            self.tx.clone(),
-        )));
+        let previous = self.retiring.take();
+        let run = super::run(self.b.clone(), text, self.png.take(), self.tx.clone());
+        self.task = Some(tokio::spawn(async move {
+            // Interrupted turns save a recovery record before releasing their
+            // session lock. Keep the UI responsive while that finishes.
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            run.await;
+        }));
     }
     fn refresh_context(&mut self) -> Result<()> {
         self.context = self
@@ -1398,10 +1406,52 @@ impl App {
         }
         Ok(())
     }
+    fn interrupt(&mut self) {
+        self.typing = None;
+        let running = self.task.is_some() || self.question.is_some();
+        if let Some(task) = self.task.take() {
+            task.abort();
+            self.retiring = Some(task);
+        }
+        let background = self.b.interrupt();
+        if !running && !background {
+            self.set(String::new());
+            self.png = None;
+            return;
+        }
+        // A cancelled producer can still have queued a question or Done.
+        // Never deliver those events to a fresh prompt.
+        (self.tx, self.rx) = channel();
+        self.compacting = None;
+        self.pending.clear();
+        self.accepting = false;
+        self.loop_goal = None;
+        self.panel = None;
+        self.review = None;
+        self.review_update = None;
+        self.library = None;
+        self.editor = None;
+        self.preferences = None;
+        self.scroll = 0;
+        self.queue.clear();
+        self.choices.clear();
+        if self.question.take().is_some() {
+            (self.input, self.cursor, self.composer) = std::mem::take(&mut self.draft);
+        }
+        if self.composer.preview() {
+            self.composer = Composer::Write;
+        }
+        self.note("Interrupted".into());
+    }
+
     fn key(&mut self, k: KeyEvent) -> Result<()> {
         let ctrl = k.modifiers.intersects(M::CONTROL | M::SUPER);
         let alt = k.modifiers.contains(M::ALT);
-        if k.code == K::End || (ctrl && k.code == K::Char('c')) {
+        if k.modifiers.contains(M::CONTROL) && k.code == K::Char('c') {
+            self.interrupt();
+            return Ok(());
+        }
+        if k.code == K::End {
             self.typing = None;
         }
         if ctrl && matches!(k.code, K::Char('d' | 'q')) {
@@ -1413,7 +1463,6 @@ impl App {
         }
         if let Some(q) = &mut self.question
             && let Some(c) = &q.choices
-            && !(ctrl && k.code == K::Char('c'))
         {
             let count = c.options.len() + usize::from(c.allow_other);
             match k.code {
@@ -1551,7 +1600,7 @@ impl App {
                 page,
             } = self.composer
                 && !matches!(k.code, K::F(_))
-                && !(ctrl && matches!(k.code, K::Enter | K::Char('c' | 'v')))
+                && !(ctrl && matches!(k.code, K::Enter | K::Char('v')))
             {
                 match k.code {
                     K::Home => *offset = 0,
@@ -1615,7 +1664,7 @@ impl App {
                 _ => {}
             }
         }
-        if self.panel.is_some() && !(ctrl && k.code == K::Char('c')) {
+        if self.panel.is_some() {
             match k.code {
                 K::Down => self.scroll += 1,
                 K::Up => self.scroll = self.scroll.saturating_sub(1),
@@ -1628,27 +1677,13 @@ impl App {
             }
             return Ok(());
         }
-        if ctrl && k.code == K::Char('c')
-            || k.code == K::Esc
-                && self.question.is_none()
-                && self.choices.is_empty()
-                && !self.composer.expanded()
+        if k.code == K::Esc
+            && self.question.is_none()
+            && self.choices.is_empty()
+            && !self.composer.expanded()
         {
-            if let Some(task) = self.task.take() {
-                task.abort();
-                self.streaming = false;
-                self.compacting = None;
-                self.b.stop_agents();
-                self.pending.clear();
-                self.b.take_pending();
-                self.accepting = false;
-                self.loop_goal = None;
-                self.panel = None;
-                if self.question.take().is_some() {
-                    (self.input, self.cursor, self.composer) = std::mem::take(&mut self.draft);
-                }
-                self.queue.clear();
-                self.note("Interrupted".into())
+            if self.task.is_some() {
+                self.interrupt();
             } else {
                 self.set(String::new());
                 self.png = None;
@@ -1824,7 +1859,7 @@ mod tests {
     fn fixture() -> (tempfile::TempDir, App) {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::new(tmp.path().into(), tmp.path().join("profile")).unwrap();
-        let a = build_app(Backend::open(store).unwrap(), true, channel().0).unwrap();
+        let a = build_app(Backend::open(store).unwrap(), true).unwrap();
         (tmp, a)
     }
     #[test]
@@ -2216,6 +2251,41 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn interrupt_rejects_late_events_and_restores_editable_input() {
+        let (_dir, mut a) = fixture();
+        a.task = Some(tokio::spawn(std::future::pending()));
+        a.insert("keep this draft");
+        a.composer = Composer::Preview { offset: 0, page: 1 };
+        a.loop_goal = Some("retry".into());
+        a.pending.push_back("queued".into());
+        a.b.queue_followup("queued".into());
+        let old = a.tx.clone();
+        old.send(Event::Done(Ok("late".into()))).unwrap();
+        let (reply, mut answer) = oneshot::channel();
+        a.event(Event::Question {
+            prompt: "Approve?".into(),
+            approval: true,
+            choices: None,
+            reply,
+        });
+        a.insert("unfinished answer");
+        a.key(KeyEvent::new(K::Char('c'), M::CONTROL)).unwrap();
+        assert!(a.task.is_none() && a.question.is_none() && a.loop_goal.is_none());
+        assert!(a.pending.is_empty() && a.b.take_pending().is_empty());
+        assert!(matches!(
+            answer.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert_eq!(a.composer, Composer::Write);
+        assert_eq!(a.input, "keep this draft");
+        assert!(old.send(Event::Text("cancelled".into())).is_err());
+        assert!(a.rx.try_recv().is_err());
+        press(&mut a, K::Char('!'));
+        assert_eq!(a.input, "keep this draft!");
+        assert_eq!(a.log.last().unwrap().1, "Interrupted");
+    }
+
     #[test]
     fn quit_shortcuts_take_priority_over_choices_and_interrupt_stays_in_app() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -2266,8 +2336,7 @@ mod tests {
         assert_eq!(a.title, "Parser cleanup");
         a.insert("/new");
         press(&mut a, K::Enter);
-        let mut a =
-            build_app(Backend::open(a.b.store.clone()).unwrap(), true, channel().0).unwrap();
+        let mut a = build_app(Backend::open(a.b.store.clone()).unwrap(), true).unwrap();
         a.insert("work in progress");
         press(&mut a, K::Up);
         assert_eq!(a.input, "/new");

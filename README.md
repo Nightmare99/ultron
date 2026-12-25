@@ -113,7 +113,8 @@ For remote access, `ultron openai-login --manual --no-browser` accepts the compl
 | Follow a reply | Ultron reveals formatted text as it arrives. Press End to show all received text immediately. Use `/motion` to toggle animations or launch with `--no-motion`. |
 | View output | Your messages and Ultron’s replies support Markdown with headings, emphasis, lists, tables and highlighted code. Notifications render Markdown once in a padded gray panel with emoji removed. A colored edge and subtle tint distinguish info, success, warning and error levels. Info always uses cyan, even when you change the app accent. Customize the base gray under `/theme` → Notification bg. Each visible tool has a result preview, including empty searches and stopped jobs. F3 opens the longer activity log. `/logs` shows recent diagnostic entries. |
 | Continuous work | `/loop GOAL` starts repeated turns. Type `/loop off` to finish the current turn. Ctrl+C interrupts. |
-| Leave | Esc dismisses, Ctrl+C interrupts. Ctrl+Q or Ctrl+D quits to the shell from any screen. You can also use `/q`, `/quit` or `/exit`. `/reload` relaunches the installed executable. |
+| Interrupt | Ctrl+C stops the turn, queued follow-ups, loop, specialists and background shells in the current session. It dismisses outstanding questions and restores your draft. Previously completed actions stay in place. |
+| Leave | Esc dismisses the current view. Ctrl+Q or Ctrl+D quits to the shell from any screen. You can also use `/q`, `/quit` or `/exit`. `/reload` relaunches the installed executable. |
 
 ## Prompt caching
 
@@ -195,7 +196,7 @@ tools: [read_file, grep_search, glob_search, outline_file]
 Trace affected callers. Report concrete breaking changes with file paths and line numbers.
 ```
 
-Use F2 or `/tasks` to see live specialist output, evidence and full results. The parent receives a shorter report limited to 800 words or 16,000 bytes. Interrupting a foreground call stops that specialist. Detached tasks remain available until stopped or the session ends. Use `/steer ID TEXT` to send instructions or `/stop ID` to stop one. Time limits start after the task leaves the queue. Token limits use reported usage and may overshoot by one response. Specialists can run in parallel. Worktree isolation requires a Git repository root and leaves a detached worktree in the Ultron state directory for review. Check `git worktree list` before removing a finished tree. The parent must integrate changes explicitly.
+Use F2 or `/tasks` to see live specialist output, evidence and full results. The parent receives a shorter report limited to 800 words or 16,000 bytes. Ctrl+C stops all specialists in this session, including detached ones. Use `/steer ID TEXT` to send instructions or `/stop ID` to stop one. Time limits start after the task leaves the queue. Token limits use reported usage and may overshoot by one response. Specialists can run in parallel. Worktree isolation requires a Git repository root and leaves a detached worktree in the Ultron state directory for review. Check `git worktree list` before removing a finished tree. The parent must integrate changes explicitly.
 
 ## Trust and limits
 

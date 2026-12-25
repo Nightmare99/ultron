@@ -55,10 +55,25 @@ impl Capture {
     }
 }
 
+type Input = Arc<Mutex<Box<dyn Write + Send>>>;
+
+// Pipe writes can block indefinitely when a program stops reading stdin.
+// Never hold the session jobs lock or occupy an async worker during a write.
+async fn write_input(stdin: Option<Input>, data: String) -> Result<()> {
+    let stdin = stdin.context("stdin closed")?;
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut w = stdin.lock().unwrap();
+        w.write_all(data.as_bytes())?;
+        w.flush()?;
+        Ok(())
+    })
+    .await?
+}
+
 pub(super) struct Job {
     pub owner: String,
     child: Box<dyn Child + Sync>,
-    stdin: Option<Box<dyn Write + Send>>,
+    stdin: Option<Input>,
     output: Arc<Mutex<Capture>>,
     readers: Vec<std::thread::JoinHandle<()>>,
     _master: Option<Box<dyn portable_pty::MasterPty + Send>>,
@@ -68,27 +83,37 @@ pub(super) struct Job {
 }
 impl Drop for Job {
     fn drop(&mut self) {
-        if self.status.is_none() {
+        if self.status.is_none() || self.readers.iter().any(|r| !r.is_finished()) {
             self.terminate();
             let _ = self.child.wait();
         }
     }
 }
+// Only call this for children started in their own process group.
+pub(super) fn terminate_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid.filter(|p| *p > 1 && *p <= i32::MAX as u32) {
+        use nix::{
+            sys::signal::{Signal, killpg},
+            unistd::Pid,
+        };
+        let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
+    }
+    #[cfg(windows)]
+    if let Some(pid) = pid.filter(|p| *p > 1) {
+        let _ = Command::new("taskkill.exe")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 impl Job {
     fn terminate(&mut self) {
         self.stop_requested = true;
-        #[cfg(unix)]
-        if let Some(pid) = self
-            .child
-            .process_id()
-            .filter(|p| *p > 1 && *p <= i32::MAX as u32)
-        {
-            use nix::{
-                sys::signal::{Signal, killpg},
-                unistd::Pid,
-            };
-            let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
-        }
+        terminate_group(self.child.process_id());
         let _ = self.child.kill();
     }
     fn launch(
@@ -140,7 +165,7 @@ impl Job {
                 cmd.env_remove(k);
             }
             let child = pair.slave.spawn_command(cmd)?;
-            let stdin = Some(pair.master.take_writer()?);
+            let stdin = Some(Arc::new(Mutex::new(pair.master.take_writer()?)));
             let readers = vec![capture(pair.master.try_clone_reader()?)];
             Ok(Self {
                 owner: String::new(),
@@ -177,7 +202,7 @@ impl Job {
             let stdin = child
                 .stdin
                 .take()
-                .map(|v| Box::new(v) as Box<dyn Write + Send>);
+                .map(|v| Arc::new(Mutex::new(Box::new(v) as Box<dyn Write + Send>)));
             Ok(Self {
                 owner: String::new(),
                 child: Box::new(child),
@@ -191,11 +216,12 @@ impl Job {
             })
         }
     }
-    fn input(&mut self, data: &str) -> Result<()> {
-        let w = self.stdin.as_mut().context("stdin closed")?;
-        w.write_all(data.as_bytes())?;
-        w.flush()?;
-        Ok(())
+    pub(super) fn interrupt(&mut self) -> bool {
+        if self.poll().unwrap_or(false) || self.stop_requested {
+            return false;
+        }
+        self.terminate();
+        true
     }
     fn poll(&mut self) -> Result<bool> {
         if self.status.is_none() {
@@ -319,12 +345,16 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
             name == "bash_background",
         )?;
         if let Some(input) = a["input"].as_str() {
-            job.input(input)?
+            write_input(job.stdin.clone(), input.to_owned()).await?
         }
         if name == "bash_background" {
             let key = id();
             job.owner = turn.id.clone();
-            jobs.lock().unwrap().insert(key.clone(), job);
+            {
+                let mut jobs = jobs.lock().unwrap();
+                ensure!(!turn.cancel.is_cancelled(), "Interrupted");
+                jobs.insert(key.clone(), job);
+            }
             if a["timeout"].is_number() {
                 let shared = Arc::downgrade(&turn.app.shared);
                 let name = key.clone();
@@ -365,6 +395,18 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
         if !turn.app.shell_approved() {
             turn.ask(format!("Send to {key}?\n{input:?}"), true).await?;
         }
+        let stdin = {
+            let mut map = jobs.lock().unwrap();
+            let job = map.get_mut(key).context("Unknown job")?;
+            job.poll()?;
+            ensure!(job.status.is_none(), "Job already finished");
+            job.stdin.clone()
+        };
+        let bytes = input.len();
+        write_input(stdin, input).await?;
+        let map = jobs.lock().unwrap();
+        let job = map.get(key).context("Unknown job")?;
+        return Ok(format!("Sent {bytes} bytes · {}", job.status_report(key)));
     }
     let start = std::time::Instant::now();
     loop {
@@ -374,15 +416,6 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
             job.poll()?;
             if name == "bash_status" {
                 return Ok(job.status_report(key));
-            }
-            if name == "bash_input" {
-                ensure!(job.status.is_none(), "Job already finished");
-                job.input(&input)?;
-                return Ok(format!(
-                    "Sent {} bytes · {}",
-                    input.len(),
-                    job.status_report(key)
-                ));
             }
             if name == "bash_output" {
                 let mut output = job.output.lock().unwrap();

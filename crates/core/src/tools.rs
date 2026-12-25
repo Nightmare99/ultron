@@ -305,7 +305,10 @@ async fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
     let mut out = String::new();
     match n {
         "list_directory" => {
-            for item in fs::read_dir(path)?.flatten() {
+            for (i, item) in fs::read_dir(path)?.flatten().enumerate() {
+                if i % 256 == 0 {
+                    tokio::task::yield_now().await;
+                }
                 out += &format!(
                     "{}{}\n",
                     item.file_name().to_string_lossy(),
@@ -343,7 +346,10 @@ async fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
                 .filter_entry(move |entry| {
                     !entry.path_is_symlink() && scope.check_protected(entry.path()).is_ok()
                 });
-            for entry in walker.build().flatten() {
+            for (i, entry) in walker.build().flatten().enumerate() {
+                if i % 64 == 0 {
+                    tokio::task::yield_now().await;
+                }
                 let p = entry.path();
                 if !entry.file_type().is_some_and(|kind| kind.is_file()) {
                     continue;
@@ -418,8 +424,9 @@ async fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
                 let bytes = fs::read(&path)?;
                 let selection = a["pages"].as_str().map(str::to_owned);
                 let images = n == "read_file" && a["include_images"] == true;
+                let cancel = t.cancel.clone();
                 let (text, previews) = tokio::task::spawn_blocking(move || {
-                    outline::pdf(bytes, selection.as_deref(), images)
+                    outline::pdf(bytes, selection.as_deref(), images, &cancel)
                 })
                 .await
                 .context("PDF reader failed")??;
@@ -496,6 +503,7 @@ async fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
             let (raw, update) = c.report(n, a["preview"] == true);
             out = raw;
             if !update.preview {
+                ensure!(!t.cancel.is_cancelled(), "Interrupted");
                 fs::create_dir_all(path.parent().context("Missing parent")?)?;
                 fs::write(&path, &after)?;
                 reads.insert(path, after);
@@ -1079,6 +1087,42 @@ mod tests {
             matches!(rx.try_recv(),Ok(Event::Result(_,s)) if s.starts_with("exit 0\n") && s.ends_with("end-of-report\n"))
         );
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interrupt_stops_prior_background_jobs_even_while_stdin_is_blocked() {
+        let (_dir, mut t) = fixture();
+        t.app.yolo = true;
+        let job = dispatch(&t, "bash_background", json!({"command":"sleep 12"}))
+            .await
+            .unwrap();
+        let id = job.strip_prefix("job_id: ").unwrap();
+        // Simulate a later turn filling the pipe of a non-reading job.
+        t.id = super::id();
+        let send = dispatch(
+            &t,
+            "bash_input",
+            json!({"job_id":id,"input":"a".repeat(2_000_000)}),
+        );
+        tokio::pin!(send);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut send)
+                .await
+                .is_err()
+        );
+        assert!(t.app.interrupt());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), send)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        let report = dispatch(&t, "bash_wait", json!({"job_id":id, "timeout":2}))
+            .await
+            .unwrap();
+        assert!(report.contains("stopped"), "{report}");
+        assert!(!t.app.interrupt());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn status_and_kill_report_actual_process_state() {

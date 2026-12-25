@@ -44,7 +44,7 @@ fn candidates(dir: &Path) -> Vec<PathBuf> {
 // List nested scopes without injecting unrelated projects' instructions.
 // The file tools independently check *every* ancestor, even for ignored,
 // newly created and unindexed directories.
-fn nested_scopes(store: Store) -> String {
+fn nested_scopes(store: Store, cancel: CancellationToken) -> String {
     let allowed = store.clone();
     let walker = ignore::WalkBuilder::new(&store.root)
         .require_git(false)
@@ -62,6 +62,9 @@ fn nested_scopes(store: Store) -> String {
         .build();
     let mut dirs = std::collections::BTreeSet::new();
     for entry in walker.flatten().take(50000) {
+        if cancel.is_cancelled() {
+            return String::new();
+        }
         if entry.depth() < 2
             || !entry.file_type().is_some_and(|t| t.is_file())
             || entry.file_name().to_str().and_then(priority).is_none()
@@ -197,7 +200,8 @@ impl Turn {
         }
         guides.discover(s, &s.root);
         let store = s.clone();
-        guides.nested = tokio::task::spawn_blocking(move || nested_scopes(store))
+        let cancel = self.cancel.clone();
+        guides.nested = tokio::task::spawn_blocking(move || nested_scopes(store, cancel))
             .await
             .unwrap_or_default();
         *self.guidance.lock().unwrap() = guides;

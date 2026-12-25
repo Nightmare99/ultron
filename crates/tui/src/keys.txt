@@ -5,7 +5,7 @@ Alt Enter  new line
 PgUp/Dn    scroll chat or question
 End        show the full reply so far
 Esc        dismiss or cancel
-Ctrl C     interrupt
+Ctrl C     interrupt all session work
 Ctrl Q/D   quit to shell
 Ctrl V     paste image or text
 F2 tasks   F3 history   F4 changes

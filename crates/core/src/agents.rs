@@ -109,9 +109,11 @@ pub(super) struct Run {
     state: watch::Receiver<String>,
     progress: Arc<Mutex<Progress>>,
     abort: tokio::task::AbortHandle,
+    cancel: CancellationToken,
 }
 impl Run {
     pub fn stop(&self) {
+        self.cancel.cancel();
         self.abort.abort();
     }
     pub fn report(&self, id: &str, full: bool) -> String {
@@ -299,6 +301,9 @@ pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
         let isolated = a["isolation"] == "worktree";
         let source = t.app.store.clone();
         child.app.shared = Default::default();
+        let cancel = child.cancel.clone();
+        let mut runs = runs.lock().unwrap();
+        ensure!(!t.cancel.is_cancelled(), "Interrupted");
         let handle = tokio::spawn(async move {
             let _cancel_on_drop = child.cancel.clone().drop_guard();
             let Ok(_slot) = slots.acquire().await else {
@@ -368,13 +373,14 @@ pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
                 child.app.session
             )));
         });
-        runs.lock().unwrap().insert(
+        runs.insert(
             key.clone(),
             Run {
                 title,
                 state,
                 progress,
                 abort: handle.abort_handle(),
+                cancel,
             },
         );
         if a["background"] == true {
@@ -455,6 +461,44 @@ mod tests {
 mod integration {
     use super::*;
     use crate::test_provider::*;
+
+    #[tokio::test]
+    async fn interrupt_drops_a_waiting_agent_and_leaves_the_session_usable() {
+        let (dir, app, server) = setup().await;
+        let agents = dir.path().join(".agents/agents");
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(
+            agents.join("review.md"),
+            "---\nname: wait-test\ndescription: Pause for input\n---\nWait.",
+        )
+        .unwrap();
+        let (tx, _rx) = channel();
+        let interrupt = async {
+            let (connection, _) = tokio::time::timeout(Duration::from_secs(5), server.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(app.interrupt());
+            drop(connection);
+        };
+        let (answer, _) = tokio::join!(
+            app.turn("/agent wait-test Hello".into(), None, tx.clone()),
+            interrupt
+        );
+        assert!(answer.unwrap_err().to_string().contains("Interrupted"));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while app.agents_running() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let (next, _) = tokio::join!(
+            app.turn("New prompt".into(), None, tx),
+            respond(&server, json!({"content":"Ready again."}), 200)
+        );
+        assert_eq!(next.unwrap(), "Ready again.");
+    }
 
     #[tokio::test]
     async fn custom_agent_uses_its_model_tools_and_returns_results_to_the_parent() {

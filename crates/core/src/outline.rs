@@ -129,6 +129,7 @@ pub(super) fn pdf(
     data: Vec<u8>,
     selection: Option<&str>,
     images: bool,
+    cancel: &CancellationToken,
 ) -> Result<(String, Vec<String>)> {
     use hayro::{hayro_syntax::Pdf, vello_cpu::color::palette::css::WHITE};
     let pages = match pdf_extract::extract_text_from_mem_by_pages(&data) {
@@ -170,6 +171,7 @@ pub(super) fn pdf(
     let mut attachments = vec![];
     let cache = hayro::RenderCache::new();
     for i in selected {
+        ensure!(!cancel.is_cancelled(), "Interrupted");
         text += &format!("Page {i}");
         if let Some(doc) = &pdf {
             let page = &doc.pages()[i - 1];
@@ -229,14 +231,19 @@ mod tests {
         doc.trailer.set("Root", catalog);
         let mut bytes = vec![];
         doc.save_to(&mut bytes).unwrap();
-        assert!(pdf(bytes.clone(), None, true).is_err());
-        assert!(pdf(bytes.clone(), Some("0"), true).is_err());
-        let (text, images) = pdf(bytes.clone(), Some("2,2"), true).unwrap();
+        assert!(pdf(bytes.clone(), None, true, &Default::default()).is_err());
+        assert!(pdf(bytes.clone(), Some("0"), true, &Default::default()).is_err());
+        let (text, images) = pdf(bytes.clone(), Some("2,2"), true, &Default::default()).unwrap();
         assert!(text.starts_with("Page 2"));
         assert_eq!(images.len(), 1);
         let image = image::load_from_memory(&STANDARD.decode(&images[0]).unwrap()).unwrap();
         assert_eq!((image.width(), image.height()), (1024, 512));
-        assert!(pdf(bytes, Some("1-3"), false).unwrap().1.is_empty());
+        assert!(
+            pdf(bytes, Some("1-3"), false, &Default::default())
+                .unwrap()
+                .1
+                .is_empty()
+        );
     }
     #[test]
     fn nested_symbols() {

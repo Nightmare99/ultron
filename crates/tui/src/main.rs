@@ -173,6 +173,7 @@ async fn main() -> Result<()> {
     }
     let mut manual = None;
     let task = if let Some(provider) = login(&cmd) {
+        let b = b.clone();
         let mut options = ultron_core::LoginOptions {
             no_browser: args.no_browser,
             manual: None,
@@ -187,13 +188,18 @@ async fn main() -> Result<()> {
             let _ = tx.send(Event::Done(result));
         })
     } else {
-        tokio::spawn(run(b, cmd, None, tx))
+        tokio::spawn(run(b.clone(), cmd, None, tx))
     };
     let mut showing_thinking = false;
     loop {
         let event = tokio::select! {
-        e=rx.recv()=>e.context("Agent closed")?,
-        _=tokio::signal::ctrl_c()=>{task.abort();bail!("Interrupted")}
+            e = rx.recv() => e.context("Agent closed")?,
+            _ = tokio::signal::ctrl_c() => {
+                task.abort();
+                b.interrupt();
+                let _ = task.await;
+                bail!("Interrupted")
+            }
         };
         if showing_thinking && !matches!(event, Event::Thinking(_)) {
             eprintln!();

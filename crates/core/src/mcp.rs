@@ -28,6 +28,13 @@ pub(super) enum Server {
         BoxStream<'static, Result<SseEvent>>,
     ),
 }
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Self::Pipe(child, _) = self {
+            jobs::terminate_group(child.id());
+        }
+    }
+}
 impl Server {
     async fn rpc(&mut self, method: &str, params: V) -> Result<V> {
         let mut body = json!({"jsonrpc":"2.0","method":method,"params":params});
@@ -161,6 +168,8 @@ impl Server {
                     }
                 }
             }
+            #[cfg(unix)]
+            cmd.process_group(0);
             let mut child = cmd
                 .current_dir(root)
                 .kill_on_drop(true)

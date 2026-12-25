@@ -17,6 +17,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 mod agents;
 pub use agents::AgentLimits;
 mod auth;
@@ -113,6 +114,7 @@ pub struct Backend {
 }
 #[derive(Default)]
 struct Shared {
+    interrupt: Mutex<CancellationToken>,
     pending: Mutex<Vec<String>>,
     context_tokens: Mutex<Option<u64>>,
     approved_shell: std::sync::atomic::AtomicBool,
@@ -131,7 +133,7 @@ struct Turn {
     evidence: Arc<Mutex<Vec<String>>>,
     images: Arc<Mutex<Vec<String>>>,
     guidance: Arc<Mutex<guidance::Guidance>>,
-    cancel: tokio_util::sync::CancellationToken,
+    cancel: CancellationToken,
 }
 impl Turn {
     fn followup_input(&self) -> Option<String> {
@@ -328,7 +330,7 @@ impl Backend {
         } else {
             self.session = id();
         }
-        self.stop_agents();
+        self.interrupt();
         self.shared = Default::default();
         Ok(())
     }
@@ -345,6 +347,21 @@ impl Backend {
     pub fn take_pending(&self) -> Vec<String> {
         std::mem::take(&mut *self.shared.pending.lock().unwrap())
     }
+    /// Interrupt the current session, including detached work from earlier
+    /// turns. Returns true if background work was active. Await the old
+    /// turn before starting another one on this session.
+    pub fn interrupt(&self) -> bool {
+        let token = std::mem::take(&mut *self.shared.interrupt.lock().unwrap());
+        token.cancel();
+        let mut background = self.agents_running();
+        self.stop_agents();
+        for job in self.shared.jobs.lock().unwrap().values_mut() {
+            background |= job.interrupt();
+        }
+        self.take_pending();
+        background
+    }
+
     pub fn stop_agents(&self) {
         for run in self.shared.runs.lock().unwrap().values() {
             run.stop();
@@ -395,6 +412,20 @@ impl Backend {
     }
     pub async fn turn(&self, input: String, image: Option<Vec<u8>>, tx: Sender) -> Result<String> {
         self.log("INFO", "turn started");
+        let cancel = self.shared.interrupt.lock().unwrap().child_token();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("Interrupted"),
+            result = self.run_turn(input, image, tx, cancel.clone()) => result,
+        }
+    }
+    async fn run_turn(
+        &self,
+        input: String,
+        image: Option<Vec<u8>>,
+        tx: Sender,
+        cancel: CancellationToken,
+    ) -> Result<String> {
         let t = Turn {
             app: self.clone(),
             tx,
@@ -404,7 +435,7 @@ impl Backend {
             evidence: Default::default(),
             images: Default::default(),
             guidance: Default::default(),
-            cancel: Default::default(),
+            cancel,
         };
         let _cancel_on_drop = t.cancel.clone().drop_guard();
         let _lease = self.store.turn_lock(&self.session)?;
