@@ -397,6 +397,10 @@ fn markdown(text: &str, width: u16, accent: Color, fg: Color) -> Formatted {
     lines
 }
 
+fn thinking_style(accent: Color, p: &Palette) -> Style {
+    Style::default().fg(blend(p.sub, accent, 0.45)).italic()
+}
+
 fn format_entry(name: &str, text: &str, width: u16, accent: Color, p: &Palette) -> Formatted {
     let mut lines = Formatted::default();
     if name == "› execute_shell" {
@@ -444,7 +448,8 @@ fn format_entry(name: &str, text: &str, width: u16, accent: Color, p: &Palette) 
         return lines;
     }
     if name == "Thinking" {
-        let ink = blend(p.sub, accent, 0.45);
+        let style = thinking_style(accent, p);
+        let ink = style.fg.unwrap_or(p.sub);
         let rail = blend(ink, BG, 0.20);
         let inner = width.saturating_sub(3).max(1);
         // Bound the live preview even when a provider streams a long trace.
@@ -470,7 +475,7 @@ fn format_entry(name: &str, text: &str, width: u16, accent: Color, p: &Palette) 
         }
         for line in &mut lines.lines {
             for span in &mut line.spans {
-                span.style.fg = Some(ink);
+                span.style = span.style.patch(style);
                 span.style.bg = None;
             }
             line.spans
@@ -945,8 +950,17 @@ pub fn render(f: &mut Frame, a: &mut App) {
                 } else {
                     // Keep complete tool output and thinking visible in the activity log.
                     let body = body.replace('\t', "    ");
-                    for line in std::iter::once(role.as_str()).chain(body.lines()) {
-                        lines.wrap(Line::from(line).fg(diff_color(line, &p)), inner as usize);
+                    lines.wrap(
+                        Line::from(role.as_str()).fg(diff_color(role, &p)),
+                        inner as usize,
+                    );
+                    for line in body.lines() {
+                        let style = if role == "Thinking" {
+                            thinking_style(accent, &p)
+                        } else {
+                            Style::default().fg(diff_color(line, &p))
+                        };
+                        lines.wrap(Line::styled(line, style), inner as usize);
                     }
                     lines.push(Line::default());
                 }

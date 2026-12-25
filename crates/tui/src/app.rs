@@ -2878,12 +2878,30 @@ mod tests {
             assert!(text.contains("Final note") && !text.contains("First"));
             assert!(text.contains("The answer") && !text.contains("**"));
             let y = rows.iter().position(|r| r.contains("Final note")).unwrap() as u16;
-            let color = b[(if width < 50 { 4 } else { 5 }, y)].fg;
+            let x = if width < 50 { 4 } else { 5 };
+            let color = b[(x, y)].fg;
+            use ratatui::style::Modifier;
+            assert!(
+                b[(x, y)]
+                    .modifier
+                    .contains(Modifier::ITALIC | Modifier::BOLD)
+            );
+            assert!(b[(x + 6, y)].modifier.contains(Modifier::ITALIC));
+            assert!(!b[(x - 3, y)].modifier.contains(Modifier::ITALIC));
+            let answer = rows.iter().position(|r| r.contains("The answer")).unwrap() as u16;
+            assert!(!b[(x, answer)].modifier.contains(Modifier::ITALIC));
             assert_ne!(color, view::SUB);
             assert_ne!(color, view::accent(&a.b.settings));
         }
         a.command("/transcript".into()).unwrap();
-        assert!(a.panel.unwrap().1.contains("First"));
+        assert!(a.panel.as_ref().unwrap().1.contains("First"));
+        let mut term = Terminal::new(TestBackend::new(80, 28)).unwrap();
+        term.draw(|f| view::render(f, &mut a)).unwrap();
+        let b = term.backend().buffer();
+        assert!(
+            b.content.iter().any(|cell| cell.symbol() == "F"
+                && cell.modifier.contains(ratatui::style::Modifier::ITALIC))
+        );
     }
     #[test]
     fn tool_activity_has_one_gap_and_a_visible_memory_receipt() {

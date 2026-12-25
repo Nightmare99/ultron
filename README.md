@@ -83,7 +83,7 @@ Accounts supports sign-in, model refresh and disconnect. Choose Models to select
 
 ### Thinking in the terminal
 
-When a provider sends readable thinking or a reasoning summary, Ultron streams it in a **Thinking** section tinted with a muted version of your theme accent. The latest five lines stay visible. Press **F3** to read the full text during the current session. Providers that expose only encrypted state or token counts show a working indicator. The display depends on the model, endpoint, account permissions and effort setting.
+When a provider sends readable thinking or a reasoning summary, Ultron streams it in a **Thinking** section. The body uses italics and a muted version of your theme accent, including in F3. The latest five lines stay visible. Press **F3** to read the full text during the current session. Providers that expose only encrypted state or token counts show a working indicator. The display depends on the model, endpoint, account permissions and effort setting.
 
 Ultron separates thinking from the answer, including on Copilot Claude tool calls. Signed reasoning data stays in the active provider exchange. Thinking previews are temporary and excluded from saved transcripts and forks. Single-prompt mode keeps stdout for the answer and shows thinking only on an interactive stderr.
 
