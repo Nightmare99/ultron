@@ -3,6 +3,9 @@
 use super::*;
 use reqwest::Url;
 use std::net::IpAddr;
+
+mod search;
+
 fn public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
@@ -24,7 +27,7 @@ fn public(ip: IpAddr) -> bool {
         }
     }
 }
-async fn get(mut url: Url) -> Result<(Url, String)> {
+async fn get(mut url: Url) -> Result<(Url, reqwest::StatusCode, String)> {
     for _ in 0..6 {
         ensure!(
             matches!(url.scheme(), "https" | "http")
@@ -72,12 +75,16 @@ async fn get(mut url: Url) -> Result<(Url, String)> {
             ensure!(bytes.len() + chunk.len() <= 5_000_000, "Page exceeds 5 MB");
             bytes.extend_from_slice(&chunk)
         }
-        return Ok((url, String::from_utf8_lossy(&bytes).into_owned()));
+        return Ok((
+            url,
+            res.status(),
+            String::from_utf8_lossy(&bytes).into_owned(),
+        ));
     }
     bail!("Too many redirects")
 }
-async fn read_page(url: Url, max: usize) -> Result<String> {
-    let (url, html) = get(url).await?;
+async fn read_page(url: Url, max: usize) -> Result<(Url, String)> {
+    let (url, _, html) = get(url).await?;
     let text = if html.contains('<') {
         let doc = scraper::Html::parse_document(&html);
         let main = doc
@@ -94,119 +101,31 @@ async fn read_page(url: Url, max: usize) -> Result<String> {
     } else {
         html
     };
-    Ok(format!("{url}\n{}", clip(text.trim(), max)))
-}
-fn results(html: &str, site: &str, query: &str, max: usize) -> Vec<(Url, String)> {
-    let doc = scraper::Html::parse_document(html);
-    let title = scraper::Selector::parse(".result__a").unwrap();
-    let description = scraper::Selector::parse(".result__snippet").unwrap();
-    let mut candidates = vec![];
-    let mut seen = std::collections::HashSet::new();
-    let terms = query.to_lowercase();
-    let base = Url::parse("https://html.duckduckgo.com/").unwrap();
-    for node in doc.select(&scraper::Selector::parse(".result").unwrap()) {
-        let Some(anchor) = node.select(&title).next() else {
-            continue;
-        };
-        let Ok(link) = base.join(anchor.value().attr("href").unwrap_or("")) else {
-            continue;
-        };
-        let mut url = link
-            .query_pairs()
-            .find(|(k, _)| k == "uddg")
-            .and_then(|(_, v)| Url::parse(&v).ok())
-            .unwrap_or(link);
-        let domain = url.host_str().unwrap_or("").to_owned();
-        if !site.is_empty() && domain != site && !domain.ends_with(&format!(".{site}")) {
-            continue;
-        }
-        url.set_fragment(None);
-        let pairs = url
-            .query_pairs()
-            .filter(|(k, _)| !k.starts_with("utm_") && !matches!(k.as_ref(), "fbclid" | "gclid"))
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect::<Vec<_>>();
-        url.set_query(None);
-        if !pairs.is_empty() {
-            url.query_pairs_mut().extend_pairs(pairs);
-        }
-        if !seen.insert(url.clone()) {
-            continue;
-        }
-        let label = anchor.text().collect::<String>();
-        let snippet = node
-            .select(&description)
-            .next()
-            .map(|n| n.text().collect::<String>())
-            .unwrap_or_default();
-        let text = format!("{label}\n{snippet}");
-        let lower = text.to_lowercase();
-        let score = terms
-            .split_whitespace()
-            .filter(|q| lower.split(|c: char| !c.is_alphanumeric()).any(|w| w == *q))
-            .count();
-        candidates.push((score, domain, url, text));
-    }
-    candidates.sort_by_key(|x| std::cmp::Reverse(x.0));
-    let mut counts = BTreeMap::new();
-    candidates
-        .into_iter()
-        .filter_map(|(_, domain, url, text)| {
-            let n = counts.entry(domain).or_insert(0);
-            *n += 1;
-            (!site.is_empty() || *n <= 3).then_some((url, text))
-        })
-        .take(max)
-        .collect()
+    Ok((url, clip(text.trim(), max)))
 }
 pub async fn run(n: &str, a: &V) -> Result<String> {
     if n == "web_read" {
-        return read_page(
+        let (url, body) = read_page(
             Url::parse(a["url"].as_str().context("Missing URL")?)?,
             a["max_length"].as_u64().unwrap_or(20000).clamp(1000, 50000) as usize,
         )
-        .await;
+        .await?;
+        return Ok(format!("{url}\n{body}"));
     }
-    let query = a["query"].as_str().context("Missing query")?;
-    let site = a["site"].as_str().unwrap_or("").to_lowercase();
-    ensure!(
-        site.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'),
-        "Specify a domain"
-    );
-    let q = if site.is_empty() {
-        query.into()
-    } else {
-        format!("{query} site:{site}")
-    };
-    let mut url = Url::parse("https://html.duckduckgo.com/html/")?;
-    url.query_pairs_mut().append_pair("q", &q);
-    if let Some(df) = a["recency"].as_str().filter(|s| !s.is_empty()) {
-        ensure!(matches!(df, "d" | "w" | "m" | "y"), "Use d, w, m or y");
-        url.query_pairs_mut().append_pair("df", df);
+    let rows = search::search(a).await?;
+    if rows.is_empty() {
+        return Ok("No matching pages found for this query and filters.".into());
     }
-    let (_, html) = get(url).await?;
-    let rows = results(
-        &html,
-        &site,
-        query,
-        a["max_results"].as_u64().unwrap_or(5).clamp(1, 10) as usize,
-    );
-    ensure!(
-        !rows.is_empty(),
-        "No results or search provider unavailable"
-    );
     let fetch = a["fetch_top"].as_u64().unwrap_or(0).min(3) as usize;
     let output = futures::future::join_all(rows.into_iter().enumerate().map(
         |(i, (url, text))| async move {
-            let detail = if i < fetch {
-                read_page(url.clone(), 4000)
-                    .await
-                    .unwrap_or_else(|e| format!("Read failed: {e}"))
-            } else {
-                String::new()
-            };
-            format!("{text}\n{url}\n{detail}")
+            if i >= fetch {
+                return format!("{text}\n{url}");
+            }
+            match read_page(url.clone(), 4000).await {
+                Ok((page_url, body)) => format!("{text}\n{page_url}\n{body}"),
+                Err(e) => format!("{text}\n{url}\nRead failed: {e}"),
+            }
         },
     ))
     .await;
@@ -216,17 +135,9 @@ pub async fn run(n: &str, a: &V) -> Result<String> {
 mod tests {
     use super::*;
     #[test]
-    fn local_urls_and_duplicate_hits() {
+    fn local_urls_are_private() {
         for ip in ["127.0.0.1", "169.254.169.254", "::1", "::ffff:192.168.1.2"] {
             assert!(!public(ip.parse().unwrap()))
         }
-        let html = [
-            "https://docs.example.org/path",
-            "https://docs.example.org/path?utm_source=a",
-            "https://fakeexample.org/",
-        ]
-        .map(|u| format!("<div class='result'><a class='result__a' href='{u}'>A</a></div>"))
-        .join("");
-        assert_eq!(results(&html, "example.org", "a", 10).len(), 1)
     }
 }

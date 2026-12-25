@@ -26,6 +26,7 @@ unicode-segmentation="1.14"
 similar="2"
 image={version="0.25", default-features=false, features=["png","jpeg","bmp","gif","webp"]}
 scraper="0.24"
+time={version="0.3",features=["local-offset"]}
 htmd="0.5"
 webbrowser="1"
 serde_yaml="0.9"

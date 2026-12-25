@@ -256,6 +256,15 @@ impl Turn {
             std::env::consts::ARCH,
             s.root.display()
         );
+        // The date changes once a day, after the stable prompt and catalogs.
+        // An explicit user-specified date still takes precedence over "today".
+        let today =
+            time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+        text += &format!(
+            "\nCurrent date: {} (UTC offset {}). Use this date to resolve relative dates such as today.",
+            today.date(),
+            today.offset()
+        );
         // Keep changing state behind the reusable instructions and catalogs.
         if !self
             .app

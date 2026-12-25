@@ -4729,6 +4729,7 @@ dependencies = [
  "sha2",
  "similar",
  "tempfile",
+ "time",
  "tokio",
  "tokio-util",
  "tree-sitter",
