@@ -9,6 +9,7 @@ pub(super) fn dock(
     bottom: u16,
     tone: Color,
     p: &Palette,
+    phase: Option<f32>,
 ) -> u16 {
     let width = f.area().width;
     let available = bottom.saturating_sub(6).max(2).min(bottom);
@@ -86,7 +87,8 @@ pub(super) fn dock(
         Rect::new(0, top, width, bottom - top),
     );
     for y in top..bottom {
-        draw(f, 0, y, 1, "▎", tone);
+        let color = phase.map_or(tone, |t| feedback::rail(tone, (y - top) as usize, count, t));
+        draw(f, 0, y, 1, "▎", color);
     }
     let prompt_max = prompt.len() - prompt_rows;
     // Page through the prompt first, then through a selection longer than

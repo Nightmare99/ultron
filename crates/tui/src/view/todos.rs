@@ -2,7 +2,14 @@
 use super::*;
 use ultron_core::Todo;
 
-pub(super) fn dock(f: &mut Frame, area: Rect, items: &[Todo], accent: Color, p: &Palette) -> u16 {
+pub(super) fn dock(
+    f: &mut Frame,
+    area: Rect,
+    items: &[Todo],
+    accent: Color,
+    p: &Palette,
+    progress: Option<f32>,
+) -> u16 {
     let count = items.len();
     if count == 0 || area.height == 0 {
         return 0;
@@ -20,8 +27,21 @@ pub(super) fn dock(f: &mut Frame, area: Rect, items: &[Todo], accent: Color, p: 
         Span::styled("TODOs  ", p.sub),
         Span::styled(format!("{done}/{count}"), accent).bold(),
     ]);
-    let Some(index) = focus else {
+    if focus.is_none() {
         title.push_span(Span::styled("  Complete", p.sub));
+    }
+    let hint = if expanded { "  /todos" } else { "" };
+    if (expanded || focus.is_none()) && title.width() + 12 + hint.width() <= area.width as usize {
+        // A fractional cell makes even single-step advances legible.
+        let filled = progress.unwrap_or(done as f32 / count as f32) * 10.0;
+        title.push_span("  ");
+        for i in 0..10 {
+            let amount = (filled - i as f32).clamp(0.0, 1.0);
+            title.push_span(Span::styled("━", blend(LINE, accent, amount)));
+        }
+        title.push_span(Span::styled(hint, p.sub));
+    }
+    let Some(index) = focus else {
         f.render_widget(title, Rect::new(area.x, y, area.width, 1));
         return height;
     };
@@ -57,12 +77,6 @@ pub(super) fn dock(f: &mut Frame, area: Rect, items: &[Todo], accent: Color, p: 
         title.spans.extend(label(&items[index], room).spans);
         f.render_widget(title, Rect::new(area.x, y, area.width, 1));
         return height;
-    }
-    if area.width >= 34 {
-        let filled = done * 10 / count;
-        title.push_span(Span::styled(format!("  {}", "━".repeat(filled)), accent));
-        title.push_span(Span::styled("━".repeat(10 - filled), LINE));
-        title.push_span(Span::styled("  /todos", p.sub));
     }
     f.render_widget(title, Rect::new(area.x, y, area.width, 1));
     let start = index.saturating_sub(1).min(count - cap);

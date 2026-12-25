@@ -2,6 +2,8 @@ mod copy;
 use copy::Formatted;
 pub(crate) use copy::{CopyRow, selection, wrap};
 pub(super) mod composer;
+mod feedback;
+pub(crate) use feedback::Feedback;
 mod question;
 mod todos;
 mod typing;
@@ -715,7 +717,14 @@ pub struct ChatCache {
     entries: Vec<(u64, Formatted)>,
     total: usize,
 }
-fn chat(f: &mut Frame, a: &mut App, r: Rect, accent: Color, p: &Palette) {
+fn chat(
+    f: &mut Frame,
+    a: &mut App,
+    r: Rect,
+    accent: Color,
+    p: &Palette,
+    notice: Option<(usize, f32)>,
+) {
     let streaming = a.streaming_active();
     use std::hash::BuildHasher;
     let cache = &mut a.cache;
@@ -778,7 +787,7 @@ fn chat(f: &mut Frame, a: &mut App, r: Rect, accent: Color, p: &Palette) {
     cache.total = total;
     let mut skip = limit - offset;
     let mut row = 0;
-    for (_, lines) in &cache.entries {
+    for (entry, (_, lines)) in cache.entries.iter().enumerate() {
         if skip >= lines.len() {
             skip -= lines.len();
             continue;
@@ -801,6 +810,15 @@ fn chat(f: &mut Frame, a: &mut App, r: Rect, accent: Color, p: &Palette) {
             }
             *target = Some(lines.copy_row(index, r.x, r.width));
             f.render_widget(line, Rect::new(r.x, r.y + row, r.width, 1));
+            // Tint only the rendered rail. The cached Markdown and copy rows
+            // remain valid for the entire notification.
+            if let Some((target, phase)) = notice
+                && target == entry
+                && index + 1 < lines.len()
+            {
+                let cell = &mut f.buffer_mut()[(r.x, r.y + row)];
+                cell.set_fg(feedback::rail(cell.fg, index, lines.len() - 1, phase));
+            }
             row += 1
         }
         skip = 0
@@ -909,6 +927,10 @@ fn context_meter(
 }
 
 pub fn render(f: &mut Frame, a: &mut App) {
+    render_at(f, a, std::time::Instant::now());
+}
+
+pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
     let full = f.area();
     let w = full.width;
     let h = full.height;
@@ -1106,6 +1128,7 @@ pub fn render(f: &mut Frame, a: &mut App) {
             if fixed { h - 2 } else { box_area.y },
             active,
             &p,
+            a.feedback.question_phase(now),
         )
     } else {
         box_area.y
@@ -1146,6 +1169,7 @@ pub fn render(f: &mut Frame, a: &mut App) {
                 &a.todos,
                 accent,
                 &p,
+                a.feedback.progress(now),
             );
         }
     }
@@ -1176,6 +1200,7 @@ pub fn render(f: &mut Frame, a: &mut App) {
                 }),
                 accent,
                 &p,
+                a.feedback.notice_phase(now),
             )
         }
     }

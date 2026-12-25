@@ -130,6 +130,8 @@ Ultron checks the estimated input size before each inference, including tool rou
 
 The footer shows remaining context with a draining circle, bar and percentage. Ultron uses the latest main request’s input and output, including cache reads. A tilde marks estimates. With no configured or discovered model limit, the meter tracks the history byte budget used by compaction. Open `/usage` for details.
 
+A new question, approval or notification briefly highlights its colored edge. When tasks finish, the TODO bar fills to the updated count. The text stays in place. Use `/motion`, `--no-motion` or `REDUCE_MOTION=1` to show these changes instantly.
+
 During compaction, one sweep moves left to right as Ultron summarizes segments and merges notes. Reduced motion keeps the indicator static. Older exchanges become bounded notes that are merged in order. The current task list is carried forward. If summarization fails, Ultron retains excerpts. The visible transcript stays intact.
 
 For vision-capable models, paste an image or ask Ultron to read a PNG, JPEG, WebP, BMP or GIF file up to 8 MB. The next request includes a resized preview up to 1,024 pixels on the long edge. A context rejection triggers one retry with a tighter budget and smaller previews. History keeps a text marker. Paste again or ask Ultron to reread the file for another visual inspection.

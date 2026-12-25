@@ -146,6 +146,7 @@ pub struct App {
     pub started: Instant,
     pub intro: bool,
     pub motion: bool,
+    pub feedback: view::Feedback,
     pub compacting: Option<(Instant, Compaction)>,
     reduced: bool,
     pub question: Option<Question>,
@@ -227,6 +228,7 @@ fn build_app(b: Backend, no_motion: bool) -> Result<App> {
         reduced,
         intro: motion,
         motion,
+        feedback: Default::default(),
         compacting: None,
         question: None,
         composer: Composer::Compact,
@@ -360,7 +362,9 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
                 dirty = true;
                 a.toast = None;
             }
+            let feedback = a.motion && a.feedback.active(Instant::now());
             if dirty
+                || feedback
                 || a.intro
                 || a.task.is_some()
                 || a.typing.as_ref().is_some_and(view::Typing::active)
@@ -371,7 +375,8 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
                 })?;
                 dirty = false
             }
-            let wait = if a.typing.as_ref().is_some_and(view::Typing::active) {
+            // Schedule one final frame even when the turn finishes during a transition.
+            let wait = if feedback || a.typing.as_ref().is_some_and(view::Typing::active) {
                 dirty = true;
                 15
             } else if a.intro {
@@ -382,18 +387,16 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
                 150
             };
             if event::poll(Duration::from_millis(wait))? {
-                dirty = true;
-                match event::read()? {
+                let input = event::read()?;
+                dirty |= !matches!(input, event::Event::Mouse(m) if m.kind == event::MouseEventKind::Moved);
+                match input {
                     event::Event::Key(k) if k.kind != KeyEventKind::Release => {
                         a.intro = false;
                         if let Err(e) = a.key(k) {
                             a.note(format!("{e:#}"))
                         }
                     }
-                    event::Event::Mouse(m) => {
-                        dirty = !matches!(m.kind, event::MouseEventKind::Moved);
-                        a.mouse(m)
-                    }
+                    event::Event::Mouse(m) => a.mouse(m),
                     event::Event::Paste(text) => {
                         if let Some(e) = &mut a.editor {
                             e.paste(&text);
@@ -712,6 +715,9 @@ impl App {
                 if let Ok(items) =
                     serde_json::from_str(&out).or_else(|_| self.b.store.todos(&self.b.session))
                 {
+                    if self.motion {
+                        self.feedback.plan(&self.todos, &items, Instant::now());
+                    }
                     self.todos = items;
                     if self
                         .panel
@@ -753,6 +759,8 @@ impl App {
             }
             Event::Notification(level, body) => {
                 self.streaming = false;
+                self.feedback.notice =
+                    (self.motion && self.scroll == 0).then(|| (self.log.len(), Instant::now()));
                 self.log.push((format!("Notification · {level:?}"), body));
             }
             Event::Notice(t) => {
@@ -788,6 +796,7 @@ impl App {
                     self.draft = (std::mem::take(&mut self.input), self.cursor, self.composer);
                     self.composer = Composer::Compact;
                     self.cursor = 0;
+                    self.feedback.question = self.motion.then(Instant::now);
                     self.question = Some(question)
                 }
             }
@@ -835,6 +844,7 @@ impl App {
         }
         self.scroll = 0;
         self.question = self.queue.pop_front();
+        self.feedback.question = (self.motion && self.question.is_some()).then(Instant::now);
         if self.question.is_none() {
             (self.input, self.cursor, self.composer) = std::mem::take(&mut self.draft);
         } else {
@@ -1203,6 +1213,7 @@ impl App {
                 self.context = self.b.context_usage(&Default::default());
                 self.updates.clear();
                 self.log.clear();
+                self.feedback = Default::default();
                 self.todos.clear();
                 self.tokens = 0;
                 self.input_tokens = 0;
@@ -1251,6 +1262,7 @@ impl App {
             "/motion" => {
                 anyhow::ensure!(!self.reduced, "Motion disabled for this session");
                 self.motion = !self.motion;
+                self.feedback = Default::default();
                 self.b.settings.motion = self.motion;
                 s.configure(&self.b.settings)?;
                 self.note(format!("Motion {}", if self.motion { "on" } else { "off" }))
@@ -1322,6 +1334,7 @@ impl App {
                 self.updates.clear();
                 self.todos = s.todos(&self.b.session).unwrap_or_default();
                 self.log = session.transcript;
+                self.feedback = Default::default();
                 self.scroll = 0;
                 self.tokens = 0;
                 self.input_tokens = 0;
@@ -1434,6 +1447,7 @@ impl App {
         Ok(())
     }
     fn interrupt(&mut self) {
+        self.feedback = Default::default();
         self.typing = None;
         let running = self.task.is_some() || self.question.is_some();
         if let Some(task) = self.task.take() {
@@ -1546,6 +1560,7 @@ impl App {
                     self.editor = None;
                     self.refresh_context()?;
                     self.motion = self.b.settings.motion && !self.reduced;
+                    self.feedback = Default::default();
                     self.logo = view::load_logo(&self.b.settings.logo).ok();
                     self.intro = self.preferences.is_none() && self.motion && self.log.is_empty();
                     self.started = Instant::now();
@@ -2434,6 +2449,68 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn feedback_changes_only_the_rails_and_meter_and_respects_reduced_motion() {
+        use ratatui::{Terminal, backend::TestBackend};
+        for motion in [false, true] {
+            let (_dir, mut a) = fixture();
+            a.motion = motion;
+            let mut term = Terminal::new(TestBackend::new(62, 26)).unwrap();
+            let mut render = |a: &mut App, now| {
+                term.draw(|f| view::render_at(f, a, now)).unwrap();
+                term.backend().buffer().clone()
+            };
+            let mut check = |a: &mut App, expected| {
+                let now = Instant::now();
+                assert_eq!(a.feedback.active(now), motion);
+                let start = render(a, now);
+                let mid = render(a, now + Duration::from_millis(90));
+                let end = render(a, now + Duration::from_millis(250));
+                let mut changed = false;
+                for ((before, during), after) in
+                    start.content.iter().zip(&mid.content).zip(&end.content)
+                {
+                    if before != after || during != after {
+                        changed = true;
+                        assert_eq!(before.symbol(), expected);
+                        assert_eq!(during.symbol(), expected);
+                        assert_eq!(after.symbol(), expected);
+                        assert_eq!(before.bg, after.bg);
+                    }
+                }
+                assert_eq!(changed, motion);
+            };
+            a.event(Event::Notification(
+                ultron_core::Level::Info,
+                "**Ready**".into(),
+            ));
+            check(&mut a, "▎");
+            a.feedback = Default::default();
+            a.event(Event::Result(
+                "todo_write".into(),
+                json!([
+                    {"status":"completed","content":"One"},
+                    {"status":"pending","content":"Two"}
+                ])
+                .to_string(),
+            ));
+            check(&mut a, "━");
+            a.feedback = Default::default();
+            for approval in [false, true] {
+                let (reply, _rx) = oneshot::channel();
+                a.event(Event::Question {
+                    prompt: "Proceed?".into(),
+                    approval,
+                    choices: None,
+                    reply,
+                });
+                check(&mut a, "▎");
+                a.answer("no".into());
+                assert!(!a.feedback.active(Instant::now()));
+            }
+        }
     }
 
     #[test]
