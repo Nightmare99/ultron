@@ -118,7 +118,7 @@ pub(super) fn render(f: &mut Frame, a: &mut App, accent: Color, p: &Palette) {
     let mw = meter.width() as u16;
     let help = shortcuts(w - 2, hints);
     draw(f, 1, h - 1, w - 2, help, p.sub);
-    if help.width() + mw as usize + 4 <= w as usize {
+    if a.b.has_model() && help.width() + mw as usize + 4 <= w as usize {
         f.render_widget(meter, Rect::new(w - mw - 1, h - 1, mw, 1));
     }
 }

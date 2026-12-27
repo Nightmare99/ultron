@@ -162,6 +162,7 @@ pub struct App {
     pub loop_goal: Option<String>,
     pub pending: VecDeque<String>,
     accepting: bool,
+    account_task: bool,
     pub elapsed: Instant,
     queue: VecDeque<Question>,
     tx: Sender,
@@ -243,6 +244,7 @@ fn build_app(b: Backend, no_motion: bool) -> Result<App> {
         loop_goal: None,
         pending: Default::default(),
         accepting: false,
+        account_task: false,
         elapsed: Instant::now(),
         queue: Default::default(),
         tx,
@@ -430,7 +432,9 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
         if a.b.store.session(&a.b.session).is_ok() {
             c.args(["--resume", &a.b.session]);
         }
-        c.args(["--model", &a.b.model]);
+        if a.b.has_model() {
+            c.args(["--model", &a.b.model]);
+        }
         if a.b.yolo {
             c.arg("--yolo");
         }
@@ -804,6 +808,7 @@ impl App {
                 self.compacting = None;
                 self.task = None;
                 self.accepting = false;
+                let account_task = std::mem::take(&mut self.account_task);
                 let pending = self.b.take_pending();
                 self.pending.clear();
                 let _ = self.refresh_context();
@@ -818,8 +823,11 @@ impl App {
                         {
                             self.panel("MCP servers", body.into());
                         }
-                        if t.starts_with("Connected ") || t.starts_with("Refreshed ") {
-                            self.note(t)
+                        if account_task {
+                            self.note(t);
+                            if !self.b.has_model() {
+                                self.editor = Some(Editor::models(&self.b));
+                            }
                         }
                         if !pending.is_empty() {
                             self.launch(pending.join("\n\n"))
@@ -853,13 +861,22 @@ impl App {
     }
     fn launch(&mut self, text: String) {
         self.typing = None;
-        self.accepting = !text.starts_with('/');
+        self.account_task = super::login(&text).is_some() || text.starts_with("/refresh ");
+        self.accepting = !self.account_task && !text.starts_with('/');
         self.scroll = 0;
         self.elapsed = Instant::now();
         self.streaming = false;
         self.log.push(("You".into(), text.clone()));
         let previous = self.retiring.take();
-        let run = super::run(self.b.clone(), text, self.png.take(), self.tx.clone());
+        let image = if self.account_task {
+            // Login instructions must be visible, including when setup was
+            // opened from the Markdown preview. Keep the whole pending draft.
+            self.composer = Composer::Compact;
+            None
+        } else {
+            self.png.take()
+        };
+        let run = super::run(self.b.clone(), text, image, self.tx.clone());
         self.task = Some(tokio::spawn(async move {
             // Interrupted turns save a recovery record before releasing their
             // session lock. Keep the UI responsive while that finishes.
@@ -1013,6 +1030,7 @@ impl App {
                         )
                     })
                     .collect(),
+                "/effort" if !self.b.has_model() => vec![],
                 "/effort" => self
                     .b
                     .store
@@ -1195,6 +1213,16 @@ impl App {
         ));
         Ok(())
     }
+    fn needs_model(&self, text: &str) -> bool {
+        let (cmd, arg) = text.split_once(' ').unwrap_or((text, ""));
+        match cmd {
+            "/compact" => true,
+            "/workflow" => !arg.is_empty(),
+            "/loop" => !matches!(arg, "" | "off"),
+            "/agent" => !arg.is_empty() && self.b.store.entry("agents", arg).is_err(),
+            _ => !cmd.starts_with('/') && super::login(text).is_none(),
+        }
+    }
     fn command(&mut self, text: String) -> Result<()> {
         self.typing = None;
         let (cmd, arg) = text.split_once(' ').unwrap_or((&text, ""));
@@ -1235,6 +1263,7 @@ impl App {
 
             "/updates" => self.check_updates(true),
             "/config" | "/settings" => self.preferences = Some(Default::default()),
+            "/effort" if !self.b.has_model() => self.editor = Some(Editor::models(&self.b)),
             "/model" | "/models" if arg.is_empty() => self.editor = Some(Editor::models(&self.b)),
             "/model" if matches!(arg, "add" | "edit") => {
                 let mut e = Editor::models(&self.b);
@@ -1466,6 +1495,7 @@ impl App {
         self.compacting = None;
         self.pending.clear();
         self.accepting = false;
+        self.account_task = false;
         self.loop_goal = None;
         self.panel = None;
         self.review = None;
@@ -1565,10 +1595,10 @@ impl App {
                     self.intro = self.preferences.is_none() && self.motion && self.log.is_empty();
                     self.started = Instant::now();
                 }
-                Action::Refresh(provider) => {
+                Action::Launch(command) => {
                     self.editor = None;
                     self.preferences = None;
-                    self.launch(format!("/refresh {provider}"))
+                    self.launch(command)
                 }
                 Action::Stay => {}
             }
@@ -1862,6 +1892,12 @@ impl App {
                 {
                     text = choice.clone()
                 }
+                if !self.b.has_model() && self.needs_model(&text) {
+                    // Keep the original input, cursor, composer and attachment.
+                    // The user decides when to send after selecting a provider.
+                    self.editor = Some(Editor::models(&self.b));
+                    return Ok(());
+                }
                 if text.is_empty() {
                     return Ok(());
                 }
@@ -1901,7 +1937,9 @@ mod tests {
     fn fixture() -> (tempfile::TempDir, App) {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::new(tmp.path().into(), tmp.path().join("profile")).unwrap();
-        let a = build_app(Backend::open(store).unwrap(), true).unwrap();
+        let mut backend = Backend::open(store).unwrap();
+        backend.model.clear(); // Tests opt in explicitly, regardless of ULTRON_MODEL.
+        let a = build_app(backend, true).unwrap();
         (tmp, a)
     }
     #[test]
@@ -2146,15 +2184,115 @@ mod tests {
     #[test]
     fn picker_changes_model_and_persists() {
         let (_dir, mut a) = fixture();
+        let catalog = a.b.store.home.join("chatgpt-models.json");
+        std::fs::write(catalog, r#"["chatgpt:first","chatgpt:second"]"#).unwrap();
+        a.command("/model chatgpt:first".into()).unwrap();
         a.command("/model".into()).unwrap();
-        a.key(KeyEvent::new(K::Down, M::NONE)).unwrap();
-        let list = a.b.models();
-        let model = list
-            [(list.iter().position(|m| m == &a.b.model).unwrap() + 1).min(list.len() - 1)]
-        .clone();
-        a.key(KeyEvent::new(K::Enter, M::NONE)).unwrap();
-        assert_eq!(a.b.store.settings().unwrap().model, model);
+        press(&mut a, K::Down);
+        press(&mut a, K::Enter);
+        assert_eq!(a.b.store.settings().unwrap().model, "chatgpt:second");
+        assert_eq!(a.b.models(), ["chatgpt:first", "chatgpt:second"]);
     }
+
+    #[test]
+    fn setup_preserves_an_unsent_draft_and_never_auto_submits() {
+        let (_dir, mut a) = fixture();
+        assert!(a.b.models().is_empty());
+        assert!(screen(&mut a, 80, 30).contains("No model selected"));
+        a.insert("Investigate **parser**");
+        a.png = Some(vec![1, 2]);
+        press(&mut a, K::Left);
+        let cursor = a.cursor;
+        press(&mut a, K::F(5));
+        press(&mut a, K::Tab);
+        a.key(KeyEvent::new(K::Enter, M::CONTROL)).unwrap();
+        for (w, h) in [(22, 7), (34, 48), (95, 25)] {
+            let setup = screen(&mut a, w, h);
+            for label in [
+                "No models configured",
+                "ChatGPT",
+                "GitHub Copilot",
+                "Antigravity",
+                "Add a model",
+                "Esc",
+            ] {
+                assert!(setup.contains(label), "{setup}");
+            }
+        }
+        press(&mut a, K::Esc);
+        assert!(a.composer.preview());
+        assert_eq!(a.cursor, cursor);
+        press(&mut a, K::F(7));
+        press(&mut a, K::End);
+        press(&mut a, K::Enter);
+        press(&mut a, K::Tab);
+        a.editor.as_mut().unwrap().paste("fixture");
+        press(&mut a, K::Enter);
+        assert!(a.editor.is_none());
+        assert!(a.composer.preview());
+        assert_eq!(a.input, "Investigate **parser**");
+        assert_eq!(a.png, Some(vec![1, 2]));
+        assert!(a.task.is_none() && a.log.is_empty() && a.history.is_empty());
+        assert_eq!(a.b.models(), ["openai:fixture"]);
+        assert_eq!(a.b.store.settings().unwrap().model, "openai:fixture");
+    }
+
+    #[test]
+    fn setup_offers_login_and_first_success_prompts_for_a_model() {
+        let (_dir, mut a) = fixture();
+        press(&mut a, K::Enter);
+        let editor = a.editor.as_mut().unwrap();
+        for provider in crate::config::PROVIDERS {
+            let action = editor.key(&mut a.b, KeyEvent::new(K::Enter, M::NONE));
+            assert!(matches!(action, Action::Launch(cmd) if cmd == provider.2));
+            editor.key(&mut a.b, KeyEvent::new(K::Down, M::NONE));
+        }
+        a.editor = None;
+        a.account_task = true;
+        a.insert("Unsent text");
+        std::fs::write(
+            a.b.store.home.join("copilot-models.json"),
+            r#"["copilot:fixture"]"#,
+        )
+        .unwrap();
+        a.event(Event::Done(Ok("Connected copilot".into())));
+        assert!(!a.b.has_model());
+        assert!(screen(&mut a, 80, 30).contains("copilot:fixture"));
+        press(&mut a, K::Enter);
+        assert_eq!(a.b.target(), "copilot:fixture");
+        assert_eq!(a.input, "Unsent text");
+        assert!(a.task.is_none());
+        a.account_task = true;
+        a.event(Event::Done(Ok("Refreshed copilot".into())));
+        assert!(a.editor.is_none());
+    }
+
+    #[test]
+    fn deleting_the_last_alias_returns_to_setup_without_a_phantom_target() {
+        let (_dir, mut a) = fixture();
+        a.command("/model add".into()).unwrap();
+        press(&mut a, K::Tab);
+        a.editor.as_mut().unwrap().paste("fixture");
+        press(&mut a, K::Tab);
+        a.editor.as_mut().unwrap().paste("work");
+        press(&mut a, K::Enter);
+        assert_eq!(a.b.models(), ["work"]);
+        press(&mut a, K::F(7));
+        a.editor.as_mut().unwrap().paste("xyz");
+        assert!(screen(&mut a, 80, 24).contains("No matches"));
+        press(&mut a, K::Enter);
+        assert!(a.editor.is_some());
+        press(&mut a, K::Esc);
+        press(&mut a, K::Char('d'));
+        press(&mut a, K::Char('y'));
+        assert!(!a.b.has_model());
+        assert!(a.b.models().is_empty());
+        assert!(a.b.store.settings().unwrap().model.is_empty());
+        a.command("/effort high".into()).unwrap();
+        assert!(screen(&mut a, 80, 24).contains("No models configured"));
+        assert!(a.b.settings.effort.is_empty());
+    }
+
     #[test]
     fn approval_keeps_existing_draft_and_defaults_to_no() {
         let (_dir, mut a) = fixture();

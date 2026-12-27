@@ -39,18 +39,10 @@ pub struct Settings {
 }
 impl Default for Settings {
     fn default() -> Self {
-        let model = std::env::var("ULTRON_MODEL").unwrap_or_else(|_| {
-            if std::env::var_os("ANTHROPIC_API_KEY").is_some() {
-                "anthropic:claude-sonnet-4-6"
-            } else {
-                "openai:gpt-4.1"
-            }
-            .into()
-        });
         Self {
             logging: Default::default(),
             subagents: Default::default(),
-            model,
+            model: String::new(),
             models: Default::default(),
             effort: Default::default(),
             max_turns: 80,
@@ -215,17 +207,16 @@ impl Store {
         effort::levels(target, &self.model_info(target))
     }
     pub fn models(&self) -> Vec<String> {
-        let mut names = [
-            "openai:gpt-4.1",
-            "anthropic:claude-sonnet-4-6",
-            "ollama:qwen3-coder",
-        ]
-        .map(String::from)
-        .to_vec();
+        let mut names = Vec::new();
         for p in ["chatgpt", "copilot", "antigravity"] {
             names.extend(
                 read::<Vec<String>>(&self.home.join(format!("{p}-models.json")))
-                    .unwrap_or_default(),
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|name| {
+                        name.split_once(':')
+                            .is_some_and(|(provider, id)| provider == p && !id.trim().is_empty())
+                    }),
             )
         }
         names
@@ -235,6 +226,18 @@ impl Store {
             matches!(p, "chatgpt" | "copilot" | "antigravity"),
             "Unknown account"
         );
+        let mut settings = self.settings()?;
+        let target = settings
+            .models
+            .get(&settings.model)
+            .unwrap_or(&settings.model);
+        if target
+            .split_once(':')
+            .is_some_and(|(provider, _)| provider == p)
+        {
+            settings.model.clear();
+            self.configure(&settings)?;
+        }
         for suffix in [".json", "-models.json"] {
             let path = self.home.join(format!("{p}{suffix}"));
             if path.exists() {
@@ -487,6 +490,57 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn an_unconfigured_turn_is_rejected_before_creating_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().into(), temp.path().join("profile")).unwrap();
+        assert!(store.settings().unwrap().model.is_empty());
+        assert!(store.models().is_empty());
+        let mut backend = Backend::open(store).unwrap();
+        backend.model.clear();
+        assert!(backend.models().is_empty());
+        let (tx, mut rx) = channel();
+        let result = backend.turn("draft".into(), None, tx).await.unwrap_err();
+        assert!(result.to_string().contains("No model selected"));
+        assert!(rx.try_recv().is_err());
+        assert!(backend.store.sessions().unwrap().is_empty());
+        assert!(backend.store.command_history().unwrap().is_empty());
+    }
+
+    #[test]
+    fn catalogs_include_only_named_models_and_logout_clears_the_active_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().into(), temp.path().join("profile")).unwrap();
+        write(
+            &store.home.join("copilot-models.json"),
+            &["copilot:a", "copilot:a", "copilot:", " ", "copilot:b"],
+        )
+        .unwrap();
+        let mut settings = Settings {
+            model: "copilot:a".into(),
+            ..Default::default()
+        };
+        settings
+            .models
+            .insert("local".into(), "ollama:qwen3-coder".into());
+        settings.models.insert("bad".into(), "".into());
+        settings
+            .options
+            .insert("openai:gpt-4.1".into(), Default::default());
+        store.configure(&settings).unwrap();
+        let mut b = Backend::open(store).unwrap();
+        assert_eq!(
+            b.models(),
+            ["copilot:a", "copilot:b", "local", "openai:gpt-4.1"]
+        );
+        b.logout("chatgpt").unwrap();
+        assert_eq!(b.target(), "copilot:a");
+        b.logout("copilot").unwrap();
+        assert!(!b.has_model());
+        assert!(b.store.settings().unwrap().model.is_empty());
+        assert_eq!(b.models(), ["local", "openai:gpt-4.1"]);
+    }
+
     #[test]
     fn selective_undo_checks_order_and_preserves_unrelated_paths() {
         let temp = tempfile::tempdir().unwrap();

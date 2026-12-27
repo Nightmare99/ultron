@@ -125,10 +125,12 @@ async fn main() -> Result<()> {
         b.model = model
     }
     if let Some(p) = args.provider {
-        b.model = format!(
-            "{p}:{}",
-            b.model.split_once(':').map_or(b.model.as_str(), |(_, m)| m)
-        )
+        anyhow::ensure!(
+            b.has_model(),
+            "Specify a model with -m when using --provider without a default."
+        );
+        let target = b.target();
+        b.model = format!("{p}:{}", target.split_once(':').map_or(target, |(_, m)| m));
     }
     b.yolo = args.yolo;
     let cmd = args.prompt.join(" ");
@@ -155,10 +157,17 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         "models" => {
-            println!("{}", b.models().join("\n"));
+            let models = b.models();
+            if models.is_empty() {
+                eprintln!(
+                    "No models configured. Open ultron and press F7 to sign in or add a model."
+                );
+            } else {
+                println!("{}", models.join("\n"));
+            }
             return Ok(());
         }
-        _ if cmd.starts_with("logout ") => return b.store.logout(cmd[7..].trim()),
+        _ if cmd.starts_with("logout ") => return b.logout(cmd[7..].trim()),
         _ => {}
     }
     let cmd = if cmd.starts_with("agent ") || cmd.starts_with("skill ") {
@@ -169,6 +178,10 @@ async fn main() -> Result<()> {
     let (tx, mut rx) = channel();
     let connecting = login(&cmd).is_some();
     if !connecting {
+        anyhow::ensure!(
+            b.has_model(),
+            "No model selected. Open ultron and press F7 to sign in or add a model, or pass -m provider:model."
+        );
         b.store.remember_command(&cmd)?;
     }
     let mut manual = None;

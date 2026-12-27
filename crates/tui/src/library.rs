@@ -143,7 +143,11 @@ impl Library {
                     .unwrap_or_else(|| "default".into());
                 details += &format!(
                     "\n\nModel   {}\nTools   {tools}",
-                    entry.meta["model"].as_str().unwrap_or(&b.model)
+                    entry.meta["model"].as_str().unwrap_or(if b.has_model() {
+                        &b.model
+                    } else {
+                        "inherit"
+                    })
                 );
             }
             for (i, s) in details.lines().enumerate() {

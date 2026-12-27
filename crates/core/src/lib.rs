@@ -320,10 +320,25 @@ impl Turn {
         })
     }
 }
+fn valid_target(target: &str) -> bool {
+    match target.split_once(':') {
+        Some((provider, id)) => !provider.trim().is_empty() && !id.trim().is_empty(),
+        None => !target.trim().is_empty(),
+    }
+}
+
 impl Backend {
     pub fn open(store: Store) -> Result<Self> {
         let settings = store.settings()?;
-        let model = settings.model.clone();
+        // Keep the environment fallback separate from the saved profile.
+        let model = if settings.model.trim().is_empty() {
+            std::env::var("ULTRON_MODEL")
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        } else {
+            settings.model.clone()
+        };
         Ok(Self {
             store,
             settings,
@@ -379,6 +394,12 @@ impl Backend {
     pub fn target(&self) -> &str {
         self.settings.models.get(&self.model).unwrap_or(&self.model)
     }
+    /// A model can be supplied for just this run or selected in the profile.
+    /// Credentials are checked by the provider when a request is made.
+    pub fn has_model(&self) -> bool {
+        !self.model.trim().is_empty() && valid_target(self.target())
+    }
+
     pub fn options(&self) -> ModelOptions {
         self.settings
             .options
@@ -390,11 +411,29 @@ impl Backend {
         let mut names = self.store.models();
         names.extend(self.settings.models.keys().cloned());
         names.extend(self.settings.options.keys().cloned());
+        names.push(self.settings.model.clone());
         names.push(self.model.clone());
+        names.retain(|name| {
+            !name.trim().is_empty() && valid_target(self.settings.models.get(name).unwrap_or(name))
+        });
         names.sort();
         names.dedup();
         names
     }
+    /// Disconnect an account without switching the conversation to another provider.
+    pub fn logout(&mut self, provider: &str) -> Result<()> {
+        self.store.logout(provider)?;
+        if self
+            .target()
+            .split_once(':')
+            .is_some_and(|(p, _)| p == provider)
+        {
+            self.model.clear();
+        }
+        self.settings = self.store.settings()?;
+        Ok(())
+    }
+
     pub fn agents(&self) -> String {
         self.shared
             .runs
@@ -420,6 +459,10 @@ impl Backend {
         auth::login(&self.store, provider, tx, options).await
     }
     pub async fn turn(&self, input: String, image: Option<Vec<u8>>, tx: Sender) -> Result<String> {
+        ensure!(
+            self.has_model(),
+            "No model selected. Choose a model before starting a turn."
+        );
         self.log("INFO", "turn started");
         let cancel = self.shared.interrupt.lock().unwrap().child_token();
         tokio::select! {

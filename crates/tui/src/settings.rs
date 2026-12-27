@@ -1,5 +1,5 @@
 //! Terminal settings, with drafts that are saved only on confirmation.
-use crate::config::Section;
+use crate::config::{PROVIDERS as ACCOUNTS, Section};
 use crate::view::{
     FG, GOOD, RED, SUB, SURFACE, accent, center_rows, color, dialog_bounds, dialog_hint, draw,
     shortcuts,
@@ -49,7 +49,7 @@ enum Mode {
 pub enum Action {
     Close,
     Changed,
-    Refresh(String),
+    Launch(String),
     Stay,
 }
 pub struct Editor {
@@ -206,6 +206,9 @@ impl Editor {
     }
     pub fn paste(&mut self, text: &str) {
         let clean = text.trim().replace(['\n', '\r'], "");
+        if self.setup() {
+            return;
+        }
         if self.mode == Mode::List {
             self.filter.get_or_insert_default().push_str(&clean);
             self.search()
@@ -254,22 +257,19 @@ impl Editor {
             }
             Mode::Delete => {
                 let key = self.items.get(self.selected).context("Select a model")?;
+                let discovered = b.store.models().contains(key);
                 ensure!(
                     s.models.contains_key(key)
                         || s.options.contains_key(key)
-                        || s.effort.contains_key(key),
+                        || s.effort.contains_key(key)
+                        || (&s.model == key && !discovered),
                     "No local settings to delete"
                 );
                 s.models.remove(key);
                 s.options.remove(key);
                 s.effort.remove(key);
-                if &s.model == key {
-                    s.model = b
-                        .settings
-                        .models
-                        .get(key)
-                        .cloned()
-                        .unwrap_or_else(|| key.clone())
+                if &s.model == key && !discovered {
+                    s.model.clear();
                 }
             }
             Mode::List => {
@@ -346,8 +346,8 @@ impl Editor {
                 }
                 if let Some(old) = &self.original
                     && *old != key
-                    && s.models.remove(old).is_some()
                 {
+                    s.models.remove(old);
                     s.options.remove(old);
                     s.effort.remove(old);
                 }
@@ -390,6 +390,22 @@ impl Editor {
             self.mode = Mode::List;
             return Ok(Action::Stay);
         }
+        if self.setup() {
+            match key {
+                K::Esc => return Ok(Action::Close),
+                K::Up | K::BackTab => self.selected = self.selected.saturating_sub(1),
+                K::Down | K::Tab => self.selected = (self.selected + 1).min(ACCOUNTS.len()),
+                K::Home => self.selected = 0,
+                K::End => self.selected = ACCOUNTS.len(),
+                K::Enter if self.selected < ACCOUNTS.len() => {
+                    return Ok(Action::Launch(ACCOUNTS[self.selected].2.into()));
+                }
+                K::Enter | K::Char('a') => self.edit(b, true),
+                K::Char('t') => *self = Self::appearance(b),
+                _ => {}
+            }
+            return Ok(Action::Stay);
+        }
         if self.mode == Mode::List {
             if self.filter.is_some() {
                 match key {
@@ -411,6 +427,9 @@ impl Editor {
                     _ => {}
                 }
             }
+            if self.items.is_empty() {
+                return Ok(Action::Stay);
+            }
             match key {
                 K::Esc => return Ok(Action::Close),
                 K::Char('/') => self.filter = Some(String::new()),
@@ -418,7 +437,7 @@ impl Editor {
                 K::Char('a') => self.edit(b, true),
                 K::Char('e') => self.edit(b, false),
                 K::Char('t') => *self = Self::appearance(b),
-                K::Char('d') if !self.items.is_empty() => self.mode = Mode::Delete,
+                K::Char('d') => self.mode = Mode::Delete,
                 K::Char('r') => {
                     let name = self
                         .items
@@ -430,7 +449,7 @@ impl Editor {
                         matches!(provider, "chatgpt" | "copilot" | "antigravity"),
                         "Select a connected account model"
                     );
-                    return Ok(Action::Refresh(provider.into()));
+                    return Ok(Action::Launch(format!("/refresh {provider}")));
                 }
                 K::Home => self.selected = 0,
                 K::End => self.selected = self.items.len().saturating_sub(1),
@@ -501,8 +520,90 @@ impl Editor {
         }
         Ok(Action::Stay)
     }
+    fn setup(&self) -> bool {
+        self.mode == Mode::List && self.all.is_empty()
+    }
+
+    // Keep the four actions visible even at the minimum terminal size.
+    fn render_setup(&self, f: &mut Frame, c: Color) {
+        let area = center_rows(dialog_bounds(f.area(), 56), 11);
+        let (x, y, w) = (area.x, area.y, area.width);
+        let room = w - 2;
+        draw(f, x + 1, y, room, "No models configured", c);
+        let spacious = area.height >= 10;
+        if spacious {
+            draw(
+                f,
+                x + 1,
+                y + 1,
+                room,
+                shortcuts(
+                    room,
+                    &[
+                        "Sign in to discover models, or add one manually.",
+                        "Sign in or add a model.",
+                        "Choose a provider.",
+                    ],
+                ),
+                SUB,
+            );
+        }
+        let first = y + if spacious { 3 } else { 1 };
+        for i in 0..=ACCOUNTS.len() {
+            let row = first + i as u16;
+            let active = self.selected == i;
+            if active {
+                f.render_widget(Block::default().bg(SURFACE), Rect::new(x, row, w, 1));
+                draw(f, x, row, 1, "▎", c);
+            }
+            let (label, hint) = match ACCOUNTS.get(i) {
+                Some(("antigravity", _, _)) => ("Google Antigravity", "Unofficial"),
+                Some((_, name, _)) => (*name, "Sign in"),
+                None => ("Add a model", "Ollama or API key"),
+            };
+            draw(f, x + 2, row, w - 2, label, if active { c } else { FG });
+            if w >= 41 {
+                draw(
+                    f,
+                    area.right() - hint.width() as u16 - 2,
+                    row,
+                    hint.width() as u16,
+                    hint,
+                    SUB,
+                );
+            }
+        }
+        if w < 41 && area.height >= 8 {
+            let detail = match ACCOUNTS.get(self.selected) {
+                Some(("antigravity", _, _)) => "Unofficial login",
+                None => "Ollama or API key",
+                _ => "Browser sign-in",
+            };
+            draw(f, x + 1, area.bottom() - 3, room, detail, SUB);
+        }
+        draw(
+            f,
+            x + 1,
+            area.bottom() - 1,
+            room,
+            shortcuts(
+                room,
+                &[
+                    "↑↓ choose   Enter open   a add model   Esc back",
+                    "↑↓ choose   ↵ open   a add   Esc",
+                    "↵ open  a add  Esc",
+                ],
+            ),
+            c,
+        );
+    }
+
     pub fn render(&self, f: &mut Frame, b: &Backend) {
         let c = accent(&b.settings);
+        if self.setup() {
+            self.render_setup(f, c);
+            return;
+        }
         let list = matches!(self.mode, Mode::List | Mode::Delete);
         let title = match self.mode {
             Mode::List | Mode::Delete => "Models",
@@ -539,7 +640,13 @@ impl Editor {
             self.filter
                 .as_ref()
                 .map(|q| format!("Search   {q}▏"))
-                .unwrap_or_else(|| format!("●  {}     / filter     t appearance", b.model))
+                .unwrap_or_else(|| {
+                    if b.has_model() {
+                        format!("●  {}     / filter     t appearance", b.model)
+                    } else {
+                        "Choose a model to start    / filter".into()
+                    }
+                })
         } else if let Mode::Form(s) = self.mode {
             s.hint(self.field).into()
         } else if self.mode == Mode::Appearance {

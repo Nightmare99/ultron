@@ -294,7 +294,12 @@ fn welcome(f: &mut Frame, a: &App, r: Rect, accent: Color) {
             f,
             r,
             y + 2,
-            if r.width > 48 {
+            if !a.b.has_model() {
+                shortcuts(
+                    r.width,
+                    &["F7   Models     /help   Shortcuts", "F7   Models"],
+                )
+            } else if r.width > 48 {
                 "/model   choose a model     /help   shortcuts"
             } else {
                 "/model    /help"
@@ -1031,7 +1036,14 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
     } else {
         format!("{left}   ·   {}", a.title)
     };
-    let model = if let Some(e) = a.b.settings.effort.get(&a.b.model) {
+    let model = if !a.b.has_model() {
+        if width >= 40 {
+            "No model selected"
+        } else {
+            "No model"
+        }
+        .into()
+    } else if let Some(e) = a.b.settings.effort.get(&a.b.model) {
         format!("{}  ·  {e}", a.b.model)
     } else {
         a.b.model.clone()
@@ -1114,6 +1126,11 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
                 "Image attached · add a prompt…"
             } else if a.task.is_some() {
                 "Working…"
+            } else if !a.b.has_model() {
+                shortcuts(
+                    width - 6,
+                    &["Draft a prompt or type / for commands…", "Draft a prompt…"],
+                )
             } else {
                 "Ask Ultron to build, fix, or explain…"
             };
@@ -1279,6 +1296,16 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
         "PgDn  return to latest".into()
     } else if a.png.is_some() {
         "◈  PNG attached".into()
+    } else if !a.b.has_model() {
+        shortcuts(
+            width - 2,
+            &[
+                "↵ choose model    / commands    F8 settings",
+                "↵ choose model   / commands",
+                "↵ choose model",
+            ],
+        )
+        .into()
     } else if width >= 113 {
         "↵ send    / commands    F5 compose    F7 models    F8 settings".into()
     } else if width >= 86 {
@@ -1291,19 +1318,23 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
     if a.question.is_some() {
         draw(f, x + 1, h - 1, width - 2, &footer, p.sub);
     } else {
-        let meter = context_meter(
-            a.context,
-            match width {
-                90.. => 32,
-                64.. => 23,
-                38.. => 12,
-                _ => 7,
-            },
-            accent,
-            p.sub,
-        );
+        let meter = if a.b.has_model() {
+            context_meter(
+                a.context,
+                match width {
+                    90.. => 32,
+                    64.. => 23,
+                    38.. => 12,
+                    _ => 7,
+                },
+                accent,
+                p.sub,
+            )
+        } else {
+            Line::default()
+        };
         let mw = meter.width() as u16;
-        let room = width.saturating_sub(mw + 4);
+        let room = width.saturating_sub(if mw == 0 { 2 } else { mw + 4 });
         let status = if a.b.yolo {
             "YOLO".to_owned()
         } else if a.b.shell_approved() {
@@ -1329,7 +1360,9 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
             );
         }
         draw(f, x + 1, h - 1, help_width, &footer, p.sub);
-        f.render_widget(meter, Rect::new(x + width - mw - 1, h - 1, mw, 1));
+        if mw > 0 {
+            f.render_widget(meter, Rect::new(x + width - mw - 1, h - 1, mw, 1));
+        }
     }
     if !picking {
         f.set_cursor_position((

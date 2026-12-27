@@ -63,7 +63,7 @@ const MENU: &[(Section, &str, &str)] = &[
         "Diagnostic level, file size and retention",
     ),
 ];
-const PROVIDERS: [(&str, &str, &str); 3] = [
+pub(super) const PROVIDERS: [(&str, &str, &str); 3] = [
     ("chatgpt", "OpenAI · ChatGPT", "/openai-login"),
     ("copilot", "GitHub Copilot", "/copilot-login"),
     (
@@ -313,6 +313,7 @@ impl Preferences {
                     (
                         (*label).into(),
                         match section {
+                            Models if !b.has_model() => "Choose a model".into(),
                             Models => b.model.clone(),
                             Accounts => format!(
                                 "{} connected",
@@ -405,7 +406,7 @@ impl Preferences {
             let mut s = b.store.settings()?;
             match section {
                 Accounts => {
-                    b.store.logout(PROVIDERS[self.row].0)?;
+                    b.logout(PROVIDERS[self.row].0)?;
                     return Ok(Action::Stay);
                 }
                 Servers => {

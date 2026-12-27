@@ -30,7 +30,7 @@ Turn startup checks off in **F8 → Updates** or set `ULTRON_NO_UPDATE_CHECK=1`.
 
 Open `ultron config` for terminal settings.
 
-Connect an account or set a provider key, then launch Ultron from the project you want it to work on. The launch screen accepts input immediately. Any key ends the animation. Use `--no-motion` or set `REDUCE_MOTION=1` for a static start.
+Start `ultron` in your project. On first launch, press **Enter** or **F7** to sign in or add a model. You can start writing immediately. Setup keeps your draft and any attached image until you send the prompt yourself. Any key ends the startup animation. Use `--no-motion` or set `REDUCE_MOTION=1` for a static start.
 
 ```sh
 ultron openai-login
@@ -89,7 +89,11 @@ Ultron separates thinking from the answer, including on Copilot Claude tool call
 
 ### Configuring models without leaving the terminal
 
-Open **F7** or `/model`. Press `/` to filter, Enter to select, `a` to add, `e` to edit or `d` to remove local settings. Press `r` on an account model to refresh its catalog. You can also run `/refresh chatgpt`, `/refresh copilot` or `/refresh antigravity`. The CLI equivalent is `ultron refresh chatgpt`.
+Open **F7** or `/model`. An empty picker offers sign-in with ChatGPT, GitHub Copilot or Google Antigravity. Press `a` to enter an Ollama or API model manually. After your first sign-in, select one of the discovered models. Ultron saves that choice. Deleting the last local model or signing out of the active account clears the selection.
+
+Ultron starts without a built-in model. An API key alone leaves the choice of model to you. Use `-m provider:model` for a single run or set `ULTRON_MODEL` as a fallback when there is no saved selection. `ultron models` lists the available names. With an empty list it prints setup help on stderr and leaves stdout empty.
+
+In the model list, press `/` to filter, Enter to select, `a` to add, `e` to edit or `d` to remove local settings. Press `r` on an account model to refresh its catalog. You can also run `/refresh chatgpt`, `/refresh copilot` or `/refresh antigravity`. The CLI equivalent is `ultron refresh chatgpt`.
 
 Move between fields with Tab or ↑ and ↓. Use ← and → for enumerated values. Ctrl+U clears a text field. Enter saves and selects the model. Esc backs out. The form supports provider, model ID, optional alias, effort, API base URL, environment variable name for the key, context and output limits, timeout, temperature and the Copilot endpoint. Account logins use their own host and credentials. ChatGPT controls output limits and sampling.
 
