@@ -64,10 +64,7 @@ pub(super) fn render(f: &mut Frame, a: &mut App, accent: Color, p: &Palette) {
             f.render_widget(line, Rect::new(3, top + i as u16, width, 1));
         }
     } else {
-        let input = rows(&a.input, width as usize);
-        let pre = rows(&a.input[..a.cursor], width as usize);
-        let column = pre.last().unwrap().width() as u16;
-        let row = pre.len() - 1 + usize::from(column == width);
+        let (input, row, column) = draft_rows(&a.input, a.cursor, width as usize);
         let skip = (row + 1).saturating_sub(cap);
         for (i, line) in input.iter().skip(skip).take(cap).enumerate() {
             draw(f, 3, top + i as u16, width, line, p.fg);
@@ -82,7 +79,7 @@ pub(super) fn render(f: &mut Frame, a: &mut App, accent: Color, p: &Palette) {
         if a.input.is_empty() {
             draw(f, 4, top, width - 1, "Write a message in Markdown…", p.sub);
         }
-        f.set_cursor_position((3 + column % width, top + (row - skip) as u16));
+        f.set_cursor_position((3 + column, top + (row - skip) as u16));
     }
     if status.width() + 23 <= w as usize {
         f.render_widget(

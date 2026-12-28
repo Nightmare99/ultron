@@ -25,6 +25,15 @@ const MODEL_FIELDS: &[&str] = &[
     "Temperature",
     "Copilot API",
 ];
+const PALETTE_KEYS: &[&str] = &[
+    "text",
+    "secondary",
+    "thinking",
+    "panel",
+    "added",
+    "removed",
+    "notification",
+];
 const LOOK_FIELDS: &[&str] = &[
     "Accent",
     "Logo color",
@@ -33,6 +42,7 @@ const LOOK_FIELDS: &[&str] = &[
     "Motion",
     "Text",
     "Secondary text",
+    "Thinking",
     "Panel",
     "Additions",
     "Deletions",
@@ -116,16 +126,9 @@ impl Editor {
             if s.motion { "on" } else { "off" }.into(),
         ];
         e.values.extend(
-            [
-                "text",
-                "secondary",
-                "panel",
-                "added",
-                "removed",
-                "notification",
-            ]
-            .iter()
-            .map(|k| s.palette.get(*k).cloned().unwrap_or_default()),
+            PALETTE_KEYS
+                .iter()
+                .map(|k| s.palette.get(*k).cloned().unwrap_or_default()),
         );
         e.end();
         e
@@ -236,17 +239,7 @@ impl Editor {
                 s.logo = v[2].clone();
                 s.banner = (!v[3].is_empty()).then(|| v[3].clone());
                 s.motion = v[4] == "on";
-                for (k, value) in [
-                    "text",
-                    "secondary",
-                    "panel",
-                    "added",
-                    "removed",
-                    "notification",
-                ]
-                .iter()
-                .zip(&v[5..])
-                {
+                for (k, value) in PALETTE_KEYS.iter().zip(&v[5..]) {
                     if value.is_empty() {
                         s.palette.remove(*k);
                     } else {
@@ -370,7 +363,30 @@ impl Editor {
         b.settings = s;
         Ok(Action::Changed)
     }
-    pub fn key(&mut self, b: &mut Backend, k: KeyEvent) -> Action {
+    pub fn live_paste(&self) -> bool {
+        matches!(self.mode, Mode::List | Mode::Appearance)
+    }
+    pub fn key(&mut self, b: &mut Backend, k: KeyEvent, busy: bool) -> Action {
+        if busy && self.mode != Mode::Appearance {
+            let browse = matches!(
+                k.code,
+                K::Esc
+                    | K::Up
+                    | K::Down
+                    | K::PageUp
+                    | K::PageDown
+                    | K::Tab
+                    | K::BackTab
+                    | K::Home
+                    | K::End
+            );
+            let inspect = self.mode == Mode::List
+                && (matches!(k.code, K::Char('/' | 'e' | 't'))
+                    || self.filter.is_some() && matches!(k.code, K::Char(_) | K::Backspace));
+            if !browse && !inspect {
+                return Action::Stay;
+            }
+        }
         self.error.clear();
         match self.handle(b, k) {
             Ok(a) => a,
@@ -525,7 +541,7 @@ impl Editor {
     }
 
     // Keep the four actions visible even at the minimum terminal size.
-    fn render_setup(&self, f: &mut Frame, c: Color) {
+    fn render_setup(&self, f: &mut Frame, c: Color, busy: bool) {
         let area = center_rows(dialog_bounds(f.area(), 56), 11);
         let (x, y, w) = (area.x, area.y, area.width);
         let room = w - 2;
@@ -581,6 +597,10 @@ impl Editor {
             };
             draw(f, x + 1, area.bottom() - 3, room, detail, SUB);
         }
+        if busy {
+            crate::view::running_hint(f, x + 1, area.bottom() - 1, room, false);
+            return;
+        }
         draw(
             f,
             x + 1,
@@ -598,10 +618,10 @@ impl Editor {
         );
     }
 
-    pub fn render(&self, f: &mut Frame, b: &Backend) {
+    pub fn render(&self, f: &mut Frame, b: &Backend, busy: bool) {
         let c = accent(&b.settings);
         if self.setup() {
-            self.render_setup(f, c);
+            self.render_setup(f, c, busy);
             return;
         }
         let list = matches!(self.mode, Mode::List | Mode::Delete);
@@ -609,6 +629,7 @@ impl Editor {
             Mode::List | Mode::Delete => "Models",
             Mode::Form(s) => s.title(),
             Mode::Appearance => "Appearance",
+            Mode::Model if busy => "Model details",
             Mode::Model if self.original.is_some() => "Edit model",
             _ => "Add model",
         };
@@ -649,6 +670,8 @@ impl Editor {
                 })
         } else if let Mode::Form(s) = self.mode {
             s.hint(self.field).into()
+        } else if self.mode == Mode::Appearance && LOOK_FIELDS[self.field] == "Thinking" {
+            "Theme or #RRGGBB. Clear to follow the muted accent.".into()
         } else if self.mode == Mode::Appearance {
             "Color name or #RRGGBB. Logo accepts face, off or /path/to.png.".into()
         } else {
@@ -713,7 +736,7 @@ impl Editor {
                 }
                 let display = if self.mode == Mode::Form(Section::Servers)
                     && i == 5
-                    && !active
+                    && (!active || busy)
                     && val != "{}"
                 {
                     "••••••"
@@ -728,7 +751,7 @@ impl Editor {
                     FG
                 };
                 draw(f, x + label_width, y, w - label_width, display, tone);
-                if active && !self.fixed() {
+                if active && !self.fixed() && (!busy || self.mode == Mode::Appearance) {
                     f.set_cursor_position((
                         x + label_width + val[first..self.cursor].width() as u16,
                         y,
@@ -779,6 +802,10 @@ impl Editor {
             },
             if self.error.is_empty() { SUB } else { RED },
         );
+        if busy && self.mode != Mode::Appearance {
+            crate::view::running_hint(f, x + 1, area.bottom() - 1, w - 2, list);
+            return;
+        }
         draw(
             f,
             x + 1,

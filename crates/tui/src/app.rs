@@ -399,9 +399,17 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
                         }
                     }
                     event::Event::Mouse(m) => a.mouse(m),
+                    // A streaming frame can observe the new PTY size before the
+                    // terminal finishes reflowing the old screen. Repaint on the
+                    // actual resize event even if auto-resize already ran.
+                    event::Event::Resize(w, h) => {
+                        terminal.resize(ratatui::layout::Rect::new(0, 0, w, h))?;
+                    }
                     event::Event::Paste(text) => {
                         if let Some(e) = &mut a.editor {
-                            e.paste(&text);
+                            if a.task.is_none() || e.live_paste() {
+                                e.paste(&text);
+                            }
                             continue;
                         }
                         if let Some(lib) = &mut a.library {
@@ -564,7 +572,7 @@ impl App {
                 0,
                 area.height - 1,
                 area.width,
-                &format!("{message:<48}"),
+                &format!(" {message:width$}", width = area.width as usize),
                 view::accent(&self.b.settings),
             )
         }
@@ -610,11 +618,16 @@ impl App {
             editor.key(
                 &mut self.b,
                 KeyEvent::new(if up { K::Up } else { K::Down }, M::NONE),
+                self.task.is_some(),
             );
         } else if let Some(lib) = &mut self.library {
             lib.key(&self.b, if up { K::Up } else { K::Down });
         } else if let Some(p) = &mut self.preferences {
-            p.key(&mut self.b, if up { K::Up } else { K::Down });
+            p.key(
+                &mut self.b,
+                if up { K::Up } else { K::Down },
+                self.task.is_some(),
+            );
         } else if let Some(q) = &mut self.question
             && let Some(c) = &q.choices
         {
@@ -887,6 +900,9 @@ impl App {
         }));
     }
     fn refresh_context(&mut self) -> Result<()> {
+        if self.task.is_some() {
+            return Ok(());
+        }
         let session = self.b.store.load_or_new(&self.b.session)?;
         self.context = self.b.context_usage(&session);
         self.title = session.name;
@@ -1223,6 +1239,19 @@ impl App {
             _ => !cmd.starts_with('/') && super::login(text).is_none(),
         }
     }
+    fn live_command(text: &str) -> bool {
+        let (cmd, arg) = text.split_once(' ').unwrap_or((text, ""));
+        match cmd {
+            "/tasks" | "/todos" | "/agents" | "/skills" | "/steer" | "/stop" | "/logs"
+            | "/usage" | "/updates" | "/changes" | "/settings" | "/config" | "/help"
+            | "/transcript" | "/memories" | "/theme" | "/motion" | "/history" => true,
+            "/model" => matches!(arg, "" | "edit"),
+            "/models" | "/appearance" | "/effort" | "/resume" | "/restore" | "/agent"
+            | "/workflow" | "/import" => arg.is_empty(),
+            "/loop" => arg == "off",
+            _ => false,
+        }
+    }
     fn command(&mut self, text: String) -> Result<()> {
         self.typing = None;
         let (cmd, arg) = text.split_once(' ').unwrap_or((&text, ""));
@@ -1412,7 +1441,12 @@ impl App {
                 } else {
                     "Context (tokens)"
                 };
-                self.panel("Usage",format!("{kind}  {} / {}   ·   {}% free\nAutomatic compaction at {}% used\n\nSince opening this conversation\nInput   {}\nOutput  {}\nTotal   {}\n\nCache reads    {}\nCache writes   {}\n\nCache counts are included in input when reported by the provider.",c.used,c.capacity,c.remaining_percent(),c.compact_percent,self.input_tokens,self.tokens-self.input_tokens,self.tokens,self.cache_read,self.cache_written))
+                let hint = if c.history_bytes && self.b.target().starts_with("copilot:") {
+                    "\nRun /refresh copilot to check for model limits."
+                } else {
+                    ""
+                };
+                self.panel("Usage",format!("{kind}  {} / {}   ·   {}% free\nAuto-compact before the next request at {}% used{hint}\n\nSince opening this conversation\nInput   {}\nOutput  {}\nTotal   {}\n\nCache reads    {}\nCache writes   {}\n\nCache counts are included in input when reported by the provider.",c.used,c.capacity,c.remaining_percent(),c.compact_percent,self.input_tokens,self.tokens-self.input_tokens,self.tokens,self.cache_read,self.cache_written))
             }
             "/logs" => self.panel("Logs", self.b.logs()?),
             "/transcript" => self.panel(
@@ -1584,7 +1618,7 @@ impl App {
     }
     fn edit_input(&mut self, mut k: KeyEvent, ctrl: bool, alt: bool) -> Result<()> {
         if let Some(e) = &mut self.editor {
-            match e.key(&mut self.b, k) {
+            match e.key(&mut self.b, k, self.task.is_some()) {
                 Action::Close => self.editor = None,
                 Action::Changed => {
                     self.editor = None;
@@ -1592,7 +1626,10 @@ impl App {
                     self.motion = self.b.settings.motion && !self.reduced;
                     self.feedback = Default::default();
                     self.logo = view::load_logo(&self.b.settings.logo).ok();
-                    self.intro = self.preferences.is_none() && self.motion && self.log.is_empty();
+                    self.intro = self.task.is_none()
+                        && self.preferences.is_none()
+                        && self.motion
+                        && self.log.is_empty();
                     self.started = Instant::now();
                 }
                 Action::Launch(command) => {
@@ -1633,7 +1670,7 @@ impl App {
             return Ok(());
         }
         if let Some(p) = &mut self.preferences {
-            match p.key(&mut self.b, k.code) {
+            match p.key(&mut self.b, k.code, self.task.is_some()) {
                 config::Action::Stay => {}
                 config::Action::Edit(editor) => self.editor = Some(editor),
                 config::Action::Close => {
@@ -1647,11 +1684,11 @@ impl App {
             }
             return Ok(());
         }
-        if k.code == K::F(8) && self.task.is_none() && self.question.is_none() {
+        if k.code == K::F(8) && self.question.is_none() {
             self.preferences = Some(Default::default());
             return Ok(());
         }
-        if k.code == K::F(7) && self.task.is_none() && self.question.is_none() {
+        if k.code == K::F(7) && self.question.is_none() {
             self.editor = Some(Editor::models(&self.b));
             return Ok(());
         }
@@ -1843,45 +1880,6 @@ impl App {
                     self.answer(self.input.clone());
                     return Ok(());
                 }
-                if self.task.is_some() {
-                    let text = self.input.trim().to_string();
-                    if text.split_whitespace().next() == Some("/fork") {
-                        self.toast = Some((
-                            Instant::now(),
-                            "Finish or interrupt the turn before forking".into(),
-                        ));
-                    } else if matches!(
-                        text.split_whitespace().next(),
-                        Some(
-                            "/tasks"
-                                | "/todos"
-                                | "/agents"
-                                | "/skills"
-                                | "/steer"
-                                | "/stop"
-                                | "/logs"
-                                | "/usage"
-                                | "/updates"
-                                | "/changes"
-                        )
-                    ) || text == "/loop off"
-                    {
-                        self.set(String::new());
-                        self.record_input(&text)?;
-                        self.command(text)?;
-                    } else if self.accepting
-                        && !text.is_empty()
-                        && !text.starts_with(['/', '$'])
-                        && self.png.is_none()
-                    {
-                        self.record_input(&text)?;
-                        self.pending.push_back(text.clone());
-                        self.b.queue_followup(text);
-                        self.set(String::new());
-                        self.composer = Composer::Compact;
-                    }
-                    return Ok(());
-                }
                 let mut text = self.input.trim().to_string();
                 if !self.composer.expanded()
                     && let Some((choice, _)) = self.choices.get(self.selected)
@@ -1891,6 +1889,28 @@ impl App {
                         || !self.input.starts_with("/model "))
                 {
                     text = choice.clone()
+                }
+                if self.task.is_some() {
+                    if text.is_empty() {
+                        return Ok(());
+                    }
+                    if self.accepting && !text.starts_with(['/', '$']) && self.png.is_none() {
+                        self.record_input(&text)?;
+                        self.pending.push_back(text.clone());
+                        self.b.queue_followup(text);
+                        self.set(String::new());
+                        self.composer = Composer::Compact;
+                        return Ok(());
+                    }
+                    if !Self::live_command(&text) {
+                        let message = if text.split_whitespace().next() == Some("/fork") {
+                            "Finish or interrupt the turn before forking"
+                        } else {
+                            "Run active · Ctrl+C to interrupt"
+                        };
+                        self.toast = Some((Instant::now(), message.into()));
+                        return Ok(());
+                    }
                 }
                 if !self.b.has_model() && self.needs_model(&text) {
                     // Keep the original input, cursor, composer and attachment.
@@ -2181,6 +2201,96 @@ mod tests {
             terminal.draw(|f| view::render(f, &mut a)).unwrap();
         }
     }
+    #[tokio::test]
+    async fn active_run_allows_browsing_and_appearance_without_replacing_the_task() {
+        let (_dir, mut a) = fixture();
+        a.command("/model ollama:fixture".into()).unwrap();
+        a.b.settings
+            .models
+            .insert("other".into(), "ollama:test".into());
+        a.b.store.configure(&a.b.settings).unwrap();
+        let task = tokio::spawn(std::future::pending());
+        let id = task.id();
+        a.task = Some(task);
+        a.accepting = true;
+        a.context.used = 8765;
+        a.insert("Keep this draft");
+        press(&mut a, K::F(7));
+        press(&mut a, K::Down);
+        for k in [K::Enter, K::Char('r'), K::Char('d'), K::Char('y')] {
+            press(&mut a, k);
+            assert!(screen(&mut a, 64, 18).contains("read only"));
+        }
+        assert_eq!(a.b.model, "ollama:fixture");
+        press(&mut a, K::Char('e'));
+        assert!(screen(&mut a, 46, 21).contains("Model details"));
+        a.key(KeyEvent::new(K::Char('s'), M::CONTROL)).unwrap();
+        press(&mut a, K::Esc);
+        press(&mut a, K::Esc);
+        press(&mut a, K::F(8));
+        assert!(screen(&mut a, 34, 24).contains("Read only"));
+        press(&mut a, K::Down);
+        press(&mut a, K::Enter);
+        for key in [K::Enter, K::Char('r'), K::Char('d'), K::Char('y')] {
+            press(&mut a, key);
+            assert_eq!(a.task.as_ref().unwrap().id(), id);
+        }
+        press(&mut a, K::Esc);
+        press(&mut a, K::Down);
+        press(&mut a, K::Enter);
+        for _ in 0..7 {
+            press(&mut a, K::Tab);
+        }
+        assert!(screen(&mut a, 74, 29).contains("Thinking"));
+        a.editor.as_mut().unwrap().paste("#c3a9ed");
+        press(&mut a, K::Enter);
+        assert_eq!(a.b.store.settings().unwrap().palette["thinking"], "#c3a9ed");
+        for _ in 0..3 {
+            press(&mut a, K::Down);
+        }
+        press(&mut a, K::Enter);
+        press(&mut a, K::Char(' '));
+        assert!(a.b.store.settings().unwrap().disabled_tools.is_empty());
+        press(&mut a, K::Esc);
+        press(&mut a, K::Esc);
+        assert_eq!(a.input, "Keep this draft");
+        assert_eq!(a.context.used, 8765);
+        press(&mut a, K::Enter);
+        assert_eq!(a.pending.front().unwrap(), "Keep this draft");
+        a.insert("/sett");
+        press(&mut a, K::Enter);
+        assert!(a.preferences.is_some());
+        press(&mut a, K::Esc);
+        for cmd in [
+            "/model other",
+            "/compact",
+            "/fork copy",
+            "/refresh copilot",
+            "/new",
+            "/effort high",
+            "/mcp",
+            "/undo",
+        ] {
+            a.toast = None;
+            a.set(cmd.into());
+            press(&mut a, K::Enter);
+            assert!(a.toast.is_some(), "{cmd}");
+            assert_eq!(a.input, cmd);
+            assert_eq!(a.task.as_ref().unwrap().id(), id);
+        }
+        a.set("/transcript".into());
+        press(&mut a, K::Enter);
+        assert!(a.panel.is_some());
+        press(&mut a, K::Esc);
+        press(&mut a, K::F(7));
+        press(&mut a, K::Down);
+        a.task.as_ref().unwrap().abort();
+        a.b.take_pending();
+        a.event(Event::Done(Ok("done".into())));
+        press(&mut a, K::Enter);
+        assert_eq!(a.b.model, "other");
+    }
+
     #[test]
     fn picker_changes_model_and_persists() {
         let (_dir, mut a) = fixture();
@@ -2243,9 +2353,9 @@ mod tests {
         press(&mut a, K::Enter);
         let editor = a.editor.as_mut().unwrap();
         for provider in crate::config::PROVIDERS {
-            let action = editor.key(&mut a.b, KeyEvent::new(K::Enter, M::NONE));
+            let action = editor.key(&mut a.b, KeyEvent::new(K::Enter, M::NONE), false);
             assert!(matches!(action, Action::Launch(cmd) if cmd == provider.2));
-            editor.key(&mut a.b, KeyEvent::new(K::Down, M::NONE));
+            editor.key(&mut a.b, KeyEvent::new(K::Down, M::NONE), false);
         }
         a.editor = None;
         a.account_task = true;
@@ -3066,11 +3176,11 @@ mod tests {
         assert!(a.history.is_empty());
     }
     #[test]
-    fn thinking_stream_is_separate_and_long_previews_keep_the_latest_lines() {
+    fn thinking_preview_keeps_the_opening_and_activity_keeps_the_full_stream() {
         use ratatui::{Terminal, backend::TestBackend};
         let (_dir, mut a) = fixture();
         a.event(Event::Thinking(
-            "First\nSecond\nThird\nFourth\nFifth\n".into(),
+            "**First** step\nSecond\nThird\nFourth\nFifth\n".into(),
         ));
         a.event(Event::Thinking("**Final** note".into()));
         a.event(Event::Text("The ".into()));
@@ -3090,9 +3200,13 @@ mod tests {
                 text.contains("Thinking") && text.contains("F3 full text"),
                 "{text}"
             );
-            assert!(text.contains("Final note") && !text.contains("First"));
+            assert!(
+                text.contains("First step")
+                    && text.contains("Fifth…")
+                    && !text.contains("Final note")
+            );
             assert!(text.contains("The answer") && !text.contains("**"));
-            let y = rows.iter().position(|r| r.contains("Final note")).unwrap() as u16;
+            let y = rows.iter().position(|r| r.contains("First step")).unwrap() as u16;
             let x = if width < 50 { 4 } else { 5 };
             let color = b[(x, y)].fg;
             use ratatui::style::Modifier;
@@ -3108,15 +3222,24 @@ mod tests {
             assert_ne!(color, view::SUB);
             assert_ne!(color, view::accent(&a.b.settings));
         }
+        a.b.settings
+            .palette
+            .insert("thinking".into(), "#c3a9ed".into());
+        let colored = |cell: &ratatui::buffer::Cell| {
+            cell.symbol() == "F"
+                && cell.modifier.contains(ratatui::style::Modifier::ITALIC)
+                && cell.fg == ratatui::style::Color::Rgb(195, 169, 237)
+        };
+        let mut term = Terminal::new(TestBackend::new(80, 28)).unwrap();
+        term.draw(|f| view::render(f, &mut a)).unwrap();
+        assert!(term.backend().buffer().content.iter().any(colored));
         a.command("/transcript".into()).unwrap();
         assert!(a.panel.as_ref().unwrap().1.contains("First"));
+        assert!(a.panel.as_ref().unwrap().1.contains("**Final** note"));
         let mut term = Terminal::new(TestBackend::new(80, 28)).unwrap();
         term.draw(|f| view::render(f, &mut a)).unwrap();
         let b = term.backend().buffer();
-        assert!(
-            b.content.iter().any(|cell| cell.symbol() == "F"
-                && cell.modifier.contains(ratatui::style::Modifier::ITALIC))
-        );
+        assert!(b.content.iter().any(colored));
     }
     #[test]
     fn tool_activity_has_one_gap_and_a_visible_memory_receipt() {

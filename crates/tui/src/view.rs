@@ -51,6 +51,7 @@ struct Palette {
     sub: Color,
     panel: Color,
     notification: Color,
+    thinking: Option<Color>,
     good: Color,
     red: Color,
 }
@@ -61,6 +62,7 @@ impl Palette {
         Self {
             fg: get("text", FG),
             sub: get("secondary", SUB),
+            thinking: s.palette.get("thinking").and_then(|v| color(v)),
             panel: get("panel", SURFACE),
             notification: get("notification", Color::Rgb(32, 32, 32)),
             good: get("added", GOOD),
@@ -125,6 +127,31 @@ pub(super) fn shortcuts<'a>(width: u16, variants: &[&'a str]) -> &'a str {
         .copied()
         .find(|s| s.width() <= width as usize)
         .unwrap_or("Esc")
+}
+
+pub(super) fn running_hint(f: &mut Frame, x: u16, y: u16, width: u16, inspect: bool) {
+    let full = if inspect {
+        "Running · read only    / filter    e inspect    Esc back"
+    } else {
+        "Running · read only    ↑↓ browse    Esc back"
+    };
+    draw(
+        f,
+        x,
+        y,
+        width,
+        shortcuts(
+            width,
+            &[
+                full,
+                "Running · read only   Esc back",
+                "Running · read only",
+                "Read only · Esc",
+                "Read only",
+            ],
+        ),
+        Color::Rgb(235, 188, 101),
+    );
 }
 
 pub(super) fn dialog_hint(f: &mut Frame, area: Rect, text: &str, color: Color) {
@@ -309,23 +336,53 @@ fn welcome(f: &mut Frame, a: &App, r: Rect, accent: Color) {
     }
 }
 
-fn rows(text: &str, width: usize) -> Vec<String> {
+// Cursor offsets are bytes into the original draft. Looking only at the prefix
+// would put the caret on the wrong row when the rest of a word wraps.
+fn draft_rows(text: &str, cursor: usize, width: usize) -> (Vec<&str>, usize, u16) {
+    use unicode_segmentation::UnicodeSegmentation;
     let mut lines = vec![];
-    let mut line = String::new();
-    let mut x = 0;
-    for c in text.chars() {
-        let n = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-        if c == '\n' || x + n > width {
-            lines.push(std::mem::take(&mut line));
-            x = 0
+    let mut caret = (0, 0);
+    let mut offset = 0;
+    for logical in text.split('\n') {
+        let mut start = 0;
+        let mut last_space = 0;
+        let mut cells = 0;
+        let mut push = |start: usize, end: usize| {
+            if (offset + start..=offset + end).contains(&cursor) {
+                caret = (lines.len(), text[offset + start..cursor].width() as u16);
+            }
+            lines.push(&logical[start..end]);
+        };
+        for (i, cluster) in logical.grapheme_indices(true) {
+            let n = cluster.width();
+            let space = cluster.trim().is_empty();
+            if cells + n > width && i > start {
+                let mut cut = if !space && last_space > start {
+                    last_space
+                } else {
+                    i
+                };
+                // An unbroken token longer than a row must split. Never
+                // separate the code points of a single visible character.
+                if logical[cut..i].width() + n > width {
+                    cut = i;
+                }
+                push(start, cut);
+                start = cut;
+                cells = logical[start..i].width();
+            }
+            cells += n;
+            if space {
+                last_space = i + cluster.len();
+            }
         }
-        if c != '\n' {
-            line.push(c);
-            x += n
-        }
+        push(start, logical.len());
+        offset += logical.len() + 1;
     }
-    lines.push(line);
-    lines
+    if caret.1 as usize >= width {
+        caret = (caret.0 + 1, 0);
+    }
+    (lines, caret.0, caret.1)
 }
 #[derive(Clone)]
 pub(super) struct Markdown(pub(super) Color);
@@ -405,7 +462,9 @@ fn markdown(text: &str, width: u16, accent: Color, fg: Color) -> Formatted {
 }
 
 fn thinking_style(accent: Color, p: &Palette) -> Style {
-    Style::default().fg(blend(p.sub, accent, 0.45)).italic()
+    Style::default()
+        .fg(p.thinking.unwrap_or_else(|| blend(p.sub, accent, 0.45)))
+        .italic()
 }
 
 fn format_entry(name: &str, text: &str, width: u16, accent: Color, p: &Palette) -> Formatted {
@@ -459,11 +518,17 @@ fn format_entry(name: &str, text: &str, width: u16, accent: Color, p: &Palette) 
         let ink = style.fg.unwrap_or(p.sub);
         let rail = blend(ink, BG, 0.20);
         let inner = width.saturating_sub(3).max(1);
-        // Bound the live preview even when a provider streams a long trace.
-        let start = text.ceil_char_boundary(text.len().saturating_sub(4096));
-        let clean = text[start..].trim().replace('\t', "    ");
+        // Keep the opening stable while new deltas arrive. F3 reads the
+        // original log, so even a single huge line only needs a short prefix.
+        const ROWS: usize = 5;
+        let text = text.trim();
+        let end = text.floor_char_boundary(text.len().min(4096));
+        let clean = text[..end].replace('\t', "    ");
         let options = tui_markdown::Options::new(Markdown(rail)).table_width(inner);
         for row in clean.lines() {
+            if lines.len() > ROWS {
+                break;
+            }
             if row.trim().is_empty() {
                 lines.push(Line::default());
                 continue;
@@ -472,13 +537,33 @@ fn format_entry(name: &str, text: &str, width: u16, accent: Color, p: &Palette) 
                 lines.wrap(line, inner as usize);
             }
         }
-        let hidden = lines.len().saturating_sub(5);
         let mut header = Line::from(vec![
             Span::styled("╭  ", rail),
             Span::styled("Thinking", ink).bold(),
         ]);
-        if hidden > 0 || start > 0 {
-            header.push_span(Span::styled("   ·   F3 full text", p.sub));
+        if lines.len() > ROWS || end < text.len() {
+            use unicode_segmentation::UnicodeSegmentation;
+            let hint = if width >= 30 {
+                "   ·   F3 full text"
+            } else {
+                " · F3"
+            };
+            header.push_span(Span::styled(hint, p.sub));
+            lines.truncate(ROWS);
+            if let Some(last) = lines.lines.last_mut() {
+                // Leave one cell for the ellipsis without dropping styling.
+                while last.width() >= inner as usize {
+                    let span = last.spans.last_mut().unwrap();
+                    let content = span.content.to_mut();
+                    if let Some((i, _)) = content.grapheme_indices(true).next_back() {
+                        content.truncate(i);
+                    }
+                    if content.is_empty() {
+                        last.spans.pop();
+                    }
+                }
+                last.push_span("…");
+            }
         }
         for line in &mut lines.lines {
             for span in &mut line.spans {
@@ -488,7 +573,7 @@ fn format_entry(name: &str, text: &str, width: u16, accent: Color, p: &Palette) 
             line.spans
                 .insert(0, Span::styled("│  ", blend(p.panel, rail, 0.55)));
         }
-        lines.header(header, hidden);
+        lines.header(header);
         lines.omit_gutter(3);
         lines.push(Line::default());
         return lines;
@@ -588,7 +673,7 @@ fn format_entry(name: &str, text: &str, width: u16, accent: Color, p: &Palette) 
         }
     }
     if notice {
-        lines.header(Line::default(), 0);
+        lines.header(Line::default());
         lines.omit_gutter(2);
         lines.push(Line::default());
         for line in &mut lines.lines {
@@ -906,7 +991,16 @@ fn context_meter(
         65..=94 => "◕",
         _ => "●",
     };
-    if width >= 32 {
+    if c.history_bytes && width < 32 {
+        let label = if width >= 23 {
+            "history  "
+        } else if width >= 12 {
+            "hist "
+        } else {
+            "H"
+        };
+        parts.push(Span::styled(label, sub));
+    } else if width >= 32 {
         parts.push(Span::styled(
             if c.history_bytes {
                 "history  "
@@ -917,7 +1011,7 @@ fn context_meter(
         ));
     }
     parts.push(Span::styled(ring, tone));
-    if width >= 23 {
+    if width >= 23 && (!c.history_bytes || width >= 32) {
         let filled = ((left as usize + 5) / 10)
             .clamp(usize::from(left > 0), if left < 100 { 9 } else { 10 });
         parts.push(Span::styled(format!(" {}", "━".repeat(filled)), tone));
@@ -925,7 +1019,7 @@ fn context_meter(
     }
     let approx = if c.estimated { "~" } else { "" };
     parts.push(Span::styled(format!(" {approx}{left:>3}%"), tone));
-    if width >= 12 {
+    if width >= 12 && (!c.history_bytes || width >= 23) {
         parts.push(Span::styled(" free", sub));
     }
     Line::from(parts)
@@ -949,7 +1043,7 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
         return;
     }
     if let Some(editor) = &a.editor {
-        editor.render(f, &a.b);
+        editor.render(f, &a.b, a.task.is_some());
         return;
     }
     if let Some(lib) = &mut a.library {
@@ -957,7 +1051,7 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
         return;
     }
     if let Some(p) = &a.preferences {
-        p.render(f, &a.b);
+        p.render(f, &a.b, a.task.is_some());
         return;
     }
     if let Some((title, text)) = &a.panel {
@@ -1068,18 +1162,14 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
         draw(f, x, 0, width, &message, accent);
     }
     let available = (width - 6) as usize;
-    let input = rows(&a.input, available);
-    let mut pre = rows(&a.input[..a.cursor], available);
-    if pre.last().unwrap().width() == available {
-        pre.push(String::new())
-    }
+    let (input, row, column) = draft_rows(&a.input, a.cursor, available);
     let max_rows = if a.question.is_some() {
         (h / 5).clamp(1, 4)
     } else {
         (h / 3).clamp(1, 6)
     };
-    let num = input.len().max(pre.len()).min(max_rows as usize) as u16;
-    let skip = pre.len().saturating_sub(num as usize);
+    let num = input.len().max(row + 1).min(max_rows as usize) as u16;
+    let skip = (row + 1).saturating_sub(num as usize);
     let y = h - num - 3;
     let box_area = Rect::new(x, y - 1, width, num + 2);
     let fixed = a
@@ -1365,16 +1455,34 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
         }
     }
     if !picking {
-        f.set_cursor_position((
-            x + 4 + pre.last().unwrap().width() as u16,
-            y + (pre.len() - skip - 1) as u16,
-        ));
+        f.set_cursor_position((x + 4 + column, y + (row - skip) as u16));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn draft_moves_whole_words_with_their_caret() {
+        let text = "Try reconnecting";
+        let (rows, row, col) = draft_rows(text, 7, 13);
+        assert_eq!(rows, ["Try ", "reconnecting"]);
+        assert_eq!((row, col), (1, 3));
+        assert_eq!(draft_rows(text, 4, 13).1, 1);
+        assert_eq!(draft_rows(text, 3, 13).1, 0);
+        assert_eq!(draft_rows(text, text.len(), 12), (rows, 2, 0));
+        let text = "A  界界\n\ne\u{301}👩‍💻ab";
+        assert_eq!(
+            draft_rows(text, text.len(), 4),
+            (vec!["A  ", "界界", "", "e\u{301}👩‍💻a", "b"], 4, 1)
+        );
+        let text = "a abcdefghijk";
+        let (rows, row, col) = draft_rows(text, 11, 5);
+        assert_eq!(rows.concat(), text);
+        assert_eq!((row, col), (2, 4));
+        assert!(rows.iter().all(|s| s.width() <= 5));
+    }
+
     #[test]
     fn gauge_drains_and_fits_narrow_widths() {
         for used in [0, 1, 33, 80, 99, 100, 108] {
@@ -1386,6 +1494,18 @@ mod tests {
                 compact_percent: 80,
             };
             for width in [7, 12, 23, 32] {
+                let fallback = context_meter(
+                    ultron_core::ContextUsage {
+                        history_bytes: true,
+                        estimated: false,
+                        ..c
+                    },
+                    width,
+                    CYAN,
+                    SUB,
+                );
+                assert!(fallback.width() <= width as usize, "{fallback}");
+                assert!(fallback.to_string().to_lowercase().starts_with('h'));
                 let line = context_meter(c, width, CYAN, SUB);
                 assert!(line.width() <= width as usize, "{line}");
                 assert!(
@@ -1511,6 +1631,19 @@ mod tests {
         }
         assert_eq!(buf[(0, area.height - 1)].bg, BG);
     }
+    #[test]
+    fn thinking_clips_only_after_five_rendered_rows_and_keeps_the_start() {
+        let p = Palette::new(&Default::default());
+        let text = format!("Opening {} end", "界".repeat(3000));
+        let preview = format_entry("Thinking", &text, 23, CYAN, &p);
+        assert_eq!(preview.len(), 7);
+        assert!(preview[1].to_string().contains("Opening"));
+        assert!(preview[5].to_string().ends_with('…'));
+        assert!(preview.iter().all(|line| line.width() <= 23));
+        let complete = format_entry("Thinking", "a\nb\nc\nd\ne", 23, CYAN, &p);
+        assert!(!complete.iter().any(|row| row.to_string().contains('…')));
+    }
+
     #[test]
     fn notification_parses_code_links_and_emphasis() {
         let lines = format_entry(

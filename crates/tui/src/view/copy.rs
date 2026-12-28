@@ -36,9 +36,13 @@ impl Formatted {
         self.lines.push(line);
         self.breaks.push((Join::Hard, 0));
     }
-    pub(super) fn header(&mut self, line: Line<'static>, skip: usize) {
-        self.lines.splice(..skip, [line]);
-        self.breaks.splice(..skip, [(Join::Hard, 0)]);
+    pub(super) fn header(&mut self, line: Line<'static>) {
+        self.lines.insert(0, line);
+        self.breaks.insert(0, (Join::Hard, 0));
+    }
+    pub(super) fn truncate(&mut self, len: usize) {
+        self.lines.truncate(len);
+        self.breaks.truncate(len);
     }
     pub(super) fn extend(&mut self, other: Self) {
         self.lines.extend(other.lines);
@@ -70,7 +74,7 @@ impl Formatted {
 pub(super) fn draft(
     copy: &mut [Option<CopyRow>],
     text: &str,
-    rows: &[String],
+    rows: &[&str],
     skip: usize,
     area: Rect,
 ) {

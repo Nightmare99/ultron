@@ -121,8 +121,8 @@ impl Section {
         match self {
             Agent => [
                 "Maximum model rounds per request",
-                "Size threshold when the model window is unknown",
-                "50–99% of the model window",
+                "Full history budget in bytes for unknown windows",
+                "50–99% of the window or history budget",
                 "1–20 turns, subject to available space",
             ][field],
             Specialists => "Limits apply to new subagents.",
@@ -377,7 +377,30 @@ impl Preferences {
             _ => unreachable!(),
         }
     }
-    pub fn key(&mut self, b: &mut Backend, k: K) -> Action {
+    pub fn key(&mut self, b: &mut Backend, k: K, busy: bool) -> Action {
+        if busy
+            && self.inside
+            && !matches!(
+                k,
+                K::Esc
+                    | K::Left
+                    | K::Home
+                    | K::End
+                    | K::Up
+                    | K::Down
+                    | K::Tab
+                    | K::BackTab
+                    | K::PageUp
+                    | K::PageDown
+            )
+        {
+            // Shell and server forms are also useful as read-only inspectors.
+            if !matches!(MENU[self.menu].0, Shell | Servers)
+                || !matches!(k, K::Enter | K::Char('e'))
+            {
+                return Action::Stay;
+            }
+        }
         self.error.clear();
         match self.handle(b, k) {
             Ok(a) => a,
@@ -495,7 +518,7 @@ impl Preferences {
         }
         Ok(Action::Stay)
     }
-    pub fn render(&self, f: &mut Frame, b: &Backend) {
+    pub fn render(&self, f: &mut Frame, b: &Backend, busy: bool) {
         let c = accent(&b.settings);
         let items = self.items(b);
         let (section, label, hint) = MENU[self.menu];
@@ -535,7 +558,18 @@ impl Preferences {
             );
         }
         if items.is_empty() {
-            draw(f, x + 2, top + 2, w - 3, "a   Add first entry", SUB)
+            draw(
+                f,
+                x + 2,
+                top + 2,
+                w - 3,
+                if busy {
+                    "No entries"
+                } else {
+                    "a   Add first entry"
+                },
+                SUB,
+            )
         }
         for (i, (key, val)) in items.iter().enumerate().skip(start).take(cap) {
             let active = i == index;
@@ -610,13 +644,25 @@ impl Preferences {
                 w - 3,
                 hint_rows as u16,
             ),
-            if self.error.is_empty() {
+            if busy && self.inside {
+                if matches!(section, Shell | Servers) && !items.is_empty() {
+                    "Enter inspects the selected entry"
+                } else {
+                    "Changes unlock when the run ends"
+                }
+            } else if busy && !matches!(section, Appearance | Updates) {
+                "Read only during this run"
+            } else if self.error.is_empty() {
                 hint
             } else {
                 &self.error
             },
             if self.error.is_empty() { SUB } else { RED },
         );
+        if busy && self.inside {
+            crate::view::running_hint(f, x + 2, area.bottom() - 1, w - 3, false);
+            return;
+        }
         draw(
             f,
             x + 2,

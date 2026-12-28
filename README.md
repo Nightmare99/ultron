@@ -81,9 +81,15 @@ Accounts supports sign-in, model refresh and disconnect. Choose Models to select
 
 **Account integrations are experimental.** They follow Clanker's client protocols. Provider-side access rules, supported models, headers and streaming formats can change. The Google integration is unofficial. Clanker's login notice reports account bans. Supply `ANTIGRAVITY_CLIENT_SECRET` for the installed OAuth client and set `ANTIGRAVITY_CLIENT_ID` if you use a different registration. When a checkout of Clanker sits beside Ultron at build time, the local build reuses Clanker’s public installed-app registration. Standalone builds require the environment variable. Ultron keeps personal logins separate. Login discovers models and stores the account locally. Remove a cached login with `ultron logout chatgpt`, `ultron logout copilot` or `ultron logout antigravity`. Disconnecting clears local data only.
 
+Before streaming starts, Ultron retries connection failures, timeouts, rate limits and temporary provider errors up to twice. An unexplained Copilot HTTP 400 gets one retry. Validation failures return immediately. The retry repeats the same model request, including any signed Claude tool state. Completed tools stay completed. Ctrl+C interrupts the wait.
+
 ### Thinking in the terminal
 
-When a provider sends readable thinking or a reasoning summary, Ultron streams it in a **Thinking** section. The body uses italics and a muted version of your theme accent, including in F3. The latest five lines stay visible. Press **F3** to read the full text during the current session. Providers that expose only encrypted state or token counts show a working indicator. The display depends on the model, endpoint, account permissions and effort setting.
+When a provider sends readable thinking or a reasoning summary, Ultron streams it in a **Thinking** section. The first five wrapped lines stay visible. An ellipsis marks longer previews. Press **F3** to read the full text during the current session.
+
+Thinking uses italics and a muted version of your theme accent. Set **F8 → Appearance → Thinking** to a theme name or `#RRGGBB` to choose a separate color for both chat and F3. Clear the field with Ctrl+U to restore the default.
+
+Providers that expose only encrypted state or token counts show a working indicator. The display depends on the model, endpoint, account permissions and effort setting.
 
 Ultron separates thinking from the answer, including on Copilot Claude tool calls. Signed reasoning data stays in the active provider exchange. Thinking previews are temporary and excluded from saved transcripts and forks. Single-prompt mode keeps stdout for the answer and shows thinking only on an interactive stderr.
 
@@ -106,7 +112,7 @@ For remote access, `ultron openai-login --manual --no-browser` accepts the compl
 | Action | Controls |
 | --- | --- |
 | Discover commands | Type `/`, use arrows, Tab to complete and Enter to choose. F1 opens help. |
-| Compose | Enter sends. Alt+Enter inserts a line. F5 opens the expanded composer. Click **Write** or **Preview**, or press Tab to switch. During autocomplete, Tab completes and Shift+Tab previews. Scroll the rendered Markdown with the arrow keys, Page Up/Down, Home/End or the mouse wheel. Esc returns to Write. Send from either tab with Ctrl+Enter or Ctrl+J. If your terminal sends the same key for Enter and Ctrl+Enter, use Ctrl+J. Ctrl+V reads the system clipboard, including PNG image input. |
+| Compose | Both input views wrap at word boundaries and preserve line breaks. Enter sends. Alt+Enter inserts a line. F5 opens the expanded composer. Click **Write** or **Preview**, or press Tab to switch. During autocomplete, Tab completes and Shift+Tab previews. Scroll the rendered Markdown with the arrow keys, Page Up/Down, Home/End or the mouse wheel. Esc returns to Write. Send from either tab with Ctrl+Enter or Ctrl+J. If your terminal sends the same key for Enter and Ctrl+Enter, use Ctrl+J. Ctrl+V reads the system clipboard, including PNG image input. |
 | Navigate | Mouse wheel and Page Up or Page Down scroll inside the active view. Drag to copy rendered text. Ultron rejoins lines wrapped to fit the terminal and preserves explicit line breaks and code indentation. F3 shows activity, F2 shows specialists, F4 shows file changes and F6 shows memory. |
 | Follow the plan | TODOs stay above the input with the active task and a completion count. Short windows show a single line. Questions, approvals and autocomplete take priority. Open `/todos` for the complete session plan, including during a turn. The plan returns when you resume that session. |
 | Inspect shell output | Chat shows one command line and up to three result lines. Press F3 for the command and captured output, including up to the last 64 KiB from the process. Shell approvals still show the full command with paging. |
@@ -114,6 +120,7 @@ For remote access, `ultron openai-login --manual --no-browser` accepts the compl
 | Manage context | `/compact`, `/history`, `/restore`, `/clear` or `/import`. Import reads local Clanker, Codex, Claude Code, Copilot CLI or OpenCode conversations for the workspace. It imports prose and omits tool payloads. |
 | Work with memory | `/remember TEXT`, `/remember global TEXT`, `/memories QUERY`, `/revise ID TEXT`, `/forget ID`. A successful save shows the memory title, scope and ID. Search titles and contents with F6 or `/memories QUERY`. All keywords must match, in any order. The agent can save comma-separated tags, filter by tag, and limit recall and list results. Revisions preserve prior values locally until the memory is deleted. Removing a memory leaves earlier conversation records intact. Memories default to the workspace. |
 | Adjust behavior | `/effort`, `/theme`, `/motion`, `/config`, `/mcp`, `/workflow`, `/skills`. Effort support depends on the selected model. |
+| Browse during a run | Open F7 to inspect models or F8 for settings. Appearance and update preferences remain editable. Other settings become editable again when the run ends. You can open help, activity, memory, usage, skills and changes during a turn. A blocked command stays in the input. |
 | Send follow-ups | Submit text during a running turn. Ultron queues it until the next model call or starts another turn when the current reply finishes. |
 | Answer a question | Questions appear beside the composer. ↑ and ↓ select, Space toggles multiple selections, Enter confirms and Esc cancels when allowed. Type directly for a custom answer when available. Page Up and Page Down reveal longer questions and options. Your draft returns afterward. Shell approval defaults to No. |
 | Follow a reply | Ultron reveals formatted text as it arrives. Press End to show all received text immediately. Use `/motion` to toggle animations or launch with `--no-motion`. |
@@ -130,9 +137,11 @@ Ultron keeps the operating prompt and tool order stable. Workspace information, 
 
 ## Context and images
 
-Ultron checks the estimated input size before each inference, including tool rounds. Under **Settings → Conversation**, set the trigger percentage (80% by default), the fallback history size for an unknown model window and how many recent turns to keep (four by default, space permitting). You can set an explicit model input limit in F7. `/compact` runs the same process on demand.
+Before each request, including tool rounds, Ultron checks the estimated input size and the previous main response’s token usage for the same model. Under **Settings → Conversation**, set the trigger percentage (80% by default), the fallback history size for an unknown model window and how many recent turns to keep (four by default, space permitting). You can set an explicit model input limit in F7. `/compact` runs the same process on demand.
 
-The footer shows remaining context with a draining circle, bar and percentage. Ultron uses the latest main request’s input and output, including cache reads. A tilde marks estimates. With no configured or discovered model limit, the meter tracks the history byte budget used by compaction. Open `/usage` for details.
+The footer shows how much of the full window remains. At the default trigger of 80% used, about 20% remains. A long response can cross the trigger before the next request. Ultron counts input and output, including cache reads. A tilde marks estimates. When the model limit is unknown, the same percentage applies to the history byte budget. The meter then says **history**, **hist** or **H**. Open `/usage` for the exact counts and trigger.
+
+For an existing Copilot account, run `/refresh copilot` once to load context limits from the model catalog. If the provider specifies a smaller prompt limit, Ultron can compact earlier while the meter continues to show the full window.
 
 A new question, approval or notification briefly highlights its colored edge. When tasks finish, the TODO bar fills to the updated count. The text stays in place. Use `/motion`, `--no-motion` or `REDUCE_MOTION=1` to show these changes instantly.
 
