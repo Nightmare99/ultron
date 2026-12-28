@@ -81,7 +81,7 @@ Accounts supports sign-in, model refresh and disconnect. Choose Models to select
 
 **Account integrations are experimental.** They follow Clanker's client protocols. Provider-side access rules, supported models, headers and streaming formats can change. The Google integration is unofficial. Clanker's login notice reports account bans. Supply `ANTIGRAVITY_CLIENT_SECRET` for the installed OAuth client and set `ANTIGRAVITY_CLIENT_ID` if you use a different registration. When a checkout of Clanker sits beside Ultron at build time, the local build reuses Clanker’s public installed-app registration. Standalone builds require the environment variable. Ultron keeps personal logins separate. Login discovers models and stores the account locally. Remove a cached login with `ultron logout chatgpt`, `ultron logout copilot` or `ultron logout antigravity`. Disconnecting clears local data only.
 
-Before streaming starts, Ultron retries connection failures, timeouts, rate limits and temporary provider errors up to twice. An unexplained Copilot HTTP 400 gets one retry. Validation failures return immediately. Ultron retains the signed Claude tool state and never repeats completed tools. On a Copilot vision request, an unexplained rejection can retry with smaller image previews. Ctrl+C interrupts the wait.
+Before streaming starts, Ultron retries connection failures, timeouts, rate limits and temporary provider errors up to twice. An unexplained Copilot HTTP 400 gets one retry. For a long conversation, Ultron first compresses older exchanges and reduces any image previews. Validation failures return immediately. Ultron retains the signed Claude tool state and never repeats completed tools. On a Copilot vision request, an unexplained rejection can retry with smaller image previews. Ctrl+C interrupts the wait.
 
 ### Thinking in the terminal
 
@@ -147,7 +147,7 @@ Ultron keeps the operating prompt and tool order stable. Workspace information, 
 
 ## Context and images
 
-Before each request, including tool rounds, Ultron checks the estimated input size and the previous main response’s token usage for the same model. Under **Settings → Conversation**, set the trigger percentage (80% by default), the fallback history size for an unknown model window and how many recent turns to keep (four by default, space permitting). You can set an explicit model input limit in F7. `/compact` runs the same process on demand.
+Before each request, Ultron checks both the estimated request size and the previous response’s token usage for the same model plus new input. This accounts for incoming tool results, images and additional guidance. The size estimate also includes signed reasoning that must accompany tool calls. Under **Settings → Conversation**, set the trigger percentage (80% by default), the fallback history size for an unknown model window and how many recent turns to keep (four by default, space permitting). You can set an explicit model input limit in F7. `/compact` runs the same process on demand.
 
 The footer shows how much of the full window remains. At the default trigger of 80% used, about 20% remains. A long response can cross the trigger before the next request. Ultron counts input and output, including cache reads. A tilde marks estimates. When the model limit is unknown, the same percentage applies to the history byte budget. The meter then says **history**, **hist** or **H**. Open `/usage` for the exact counts and trigger.
 

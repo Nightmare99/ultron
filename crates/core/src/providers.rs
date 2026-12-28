@@ -92,41 +92,68 @@ impl Model {
     }
     async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse<()>> {
         let images = std::mem::take(&mut *self.turn.images.lock().unwrap());
+        // Take follow-ups once, before budgeting. Keep them out of Rig's saved
+        // prefix and replay the exact same input on a rejected handshake.
+        let followup = if let Some(p) = &self.turn.progress {
+            let mut progress = p.lock().unwrap();
+            progress.check()?;
+            progress.preview.clear();
+            progress.instructions()
+        } else if !request.tools.is_empty() {
+            self.turn.followup_input()
+        } else {
+            None
+        }
+        .map(Message::user);
         let mut r = request.clone();
-        self.prepare_request(&mut r, &images, false).await?;
+        self.prepare_request(&mut r, &images, followup.as_ref(), false)
+            .await?;
         match self.send(r, false).await {
-            Err(e) if compaction::overflow(&e.to_string()) => {
+            Err(e) if e.is::<retry::LongRequest>() || compaction::overflow(&e.to_string()) => {
                 if self.turn.progress.is_none() {
-                    self.turn.emit(Event::Notice(
-                        "Context limit reached. Retrying with a smaller request…".into(),
-                    ));
+                    let notice = if e.is::<retry::LongRequest>() {
+                        "Copilot rejected a long request (400). Retrying with less history…"
+                    } else {
+                        "Context limit reached. Retrying with a smaller request…"
+                    };
+                    self.turn.emit(Event::Notice(notice.into()));
                 }
                 let mut retry = request;
-                self.prepare_request(&mut retry, &images, true).await?;
+                self.prepare_request(&mut retry, &images, followup.as_ref(), true)
+                    .await?;
                 self.send(retry, false).await
             }
             result => result,
         }
     }
+
+    // Signed reasoning is added after Rig builds the history. Measure only
+    // the rounds still present, without putting private state into summaries.
+    pub(super) fn replay_size(&self, history: &[Message]) -> usize {
+        let replay = self.replay.lock().unwrap();
+        history
+            .iter()
+            .filter_map(|m| {
+                let Message::Assistant { content, .. } = m else {
+                    return None;
+                };
+                content.iter().find_map(|part| match part {
+                    AssistantContent::ToolCall(call) => replay.get(&call.id),
+                    _ => None,
+                })
+            })
+            .map(|r| {
+                r.fields.values().map(String::len).sum::<usize>()
+                    + r.blocks.iter().map(|b| b.to_string().len()).sum::<usize>()
+            })
+            .sum()
+    }
+
     pub(super) async fn send(
         &self,
         mut r: CompletionRequest,
         summary: bool,
     ) -> Result<CompletionResponse<()>> {
-        if !summary && let Some(p) = &self.turn.progress {
-            let mut progress = p.lock().unwrap();
-            progress.check()?;
-            progress.preview.clear();
-            if let Some(instructions) = progress.instructions() {
-                r.chat_history.push(Message::user(instructions));
-            }
-        }
-        if self.turn.progress.is_none()
-            && !r.tools.is_empty()
-            && let Some(msg) = self.turn.followup_input()
-        {
-            r.chat_history.push(Message::user(msg));
-        }
         let app = &self.turn.app;
         let p = self.provider.as_str();
         let options = app.options();
@@ -325,11 +352,11 @@ impl Model {
         }
         self.turn
             .emit(Event::Usage(response.input, response.output));
-        if !summary && self.turn.progress.is_none() && response.input > 0 {
+        if !summary && response.input > 0 {
             let total = response.input.saturating_add(response.output);
             *app.shared.context_tokens.lock().unwrap() = Some(total);
             let usage = app.measure_context(Some(total), 0, 0);
-            if !usage.history_bytes {
+            if self.turn.progress.is_none() && !usage.history_bytes {
                 self.turn.emit(Event::Context(usage));
             }
         }

@@ -30,6 +30,16 @@ fn image_urls(wire: Wire, body: &mut V) -> impl Iterator<Item = &mut V> {
         .filter(|url| url.as_str().is_some_and(|s| s.starts_with(PNG_PREFIX)))
 }
 
+// Signal a single rebuild to the completion loop, before any SSE or tool work.
+#[derive(Debug)]
+pub(super) struct LongRequest;
+impl std::fmt::Display for LongRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Copilot rejected a long request (400 Bad Request)")
+    }
+}
+impl std::error::Error for LongRequest {}
+
 const PNG_PREFIX: &str = "data:image/png;base64,";
 
 fn shrink_previews(wire: Wire, body: &mut V) -> Result<bool> {
@@ -54,7 +64,9 @@ fn retries(provider: &str, status: u16, reason: &str) -> u8 {
     if status != 400 || compaction::overflow(reason) {
         return 0;
     }
-    let reason = reason.replace(['_', '-'], " ");
+    let reason = reason
+        .replace(['_', '-'], " ")
+        .replace("invalid request error", "");
     let has = |words: &[&str]| words.iter().any(|word| reason.contains(word));
     if has(&[
         "temporarily",
@@ -235,6 +247,17 @@ impl Model {
                         continue;
                     }
                     let mut limit = retries(&self.provider, code, &lower);
+                    // A generic Copilot 400 carries no reliable cause. For a
+                    // long conversation spend its one retry on a smaller
+                    // checkpoint and previews, never the identical payload.
+                    if !summary && limit == 1 {
+                        let checkpoint = self.checkpoint.lock().unwrap();
+                        if checkpoint.reduced {
+                            limit = 0;
+                        } else if checkpoint.reducible {
+                            return Err(LongRequest.into());
+                        }
+                    }
                     let image_size_error = lower.contains("image")
                         && ["too large", "exceed", "dimensions", "size limit"]
                             .iter()
@@ -386,6 +409,43 @@ mod tests {
             json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":image}]}]});
         assert!(shrink_previews(Responses, &mut input).unwrap());
         assert_ne!(input["input"][0]["content"][0]["image_url"], image);
+    }
+
+    #[tokio::test]
+    async fn long_copilot_400_requests_one_rebuild_then_surfaces_a_second_rejection() {
+        let (_dir, mut app, listener) = setup().await;
+        app.model = "copilot:claude-sonnet-5.6".into();
+        let (tx, _rx) = channel();
+        let model = copilot_model(app, tx);
+        let mut request = model
+            .completion_request(Message::user("Continue"))
+            .messages(vec![
+                Message::user("x".repeat(35000)),
+                Message::assistant("OK"),
+            ])
+            .build();
+        model
+            .prepare_request(&mut request, &[], None, false)
+            .await
+            .unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        for second in [false, true] {
+            model.checkpoint.lock().unwrap().reduced = second;
+            let req = reqwest::Client::new()
+                .post(&url)
+                .timeout(Duration::from_secs(2));
+            let (result, _) = tokio::join!(
+                model.open_stream(req, json!({}), Chat, &V::Null, false),
+                respond(
+                    &listener,
+                    json!({"error":{"message":"Bad Request","type":"invalid_request_error"}}),
+                    400
+                )
+            );
+            let error = result.unwrap_err();
+            assert_eq!(error.is::<LongRequest>(), !second);
+            assert!(error.to_string().contains("400"));
+        }
     }
 
     #[tokio::test]

@@ -157,23 +157,29 @@ impl Backend {
         fixed: usize,
     ) -> ContextUsage {
         let mut percent = self.settings.compact_percent.clamp(50, 99) as u8;
-        let window = self
-            .options()
+        let options = self.options();
+        let info = self.store.model_info(self.target());
+        let limit = |key: &str| info[key].as_u64().filter(|n| *n > 0);
+        let input = limit("max_input_tokens").or_else(|| limit("input_token_limit"));
+        let window = options
             .max_input_tokens
             .filter(|n| *n > 0)
             .map(|n| n as u64)
-            .or_else(|| {
-                let info = self.store.model_info(self.target());
-                let limit = |key: &str| info[key].as_u64().filter(|n| *n > 0);
-                let input = limit("max_input_tokens").or_else(|| limit("input_token_limit"));
-                let window = limit("context_window").or(input)?;
-                // Copilot can accept fewer prompt tokens than the full window.
-                if let Some(cap) = input.filter(|n| *n < window) {
-                    percent = percent.min((cap.saturating_mul(100) / window).max(1) as u8);
-                }
-                Some(window)
-            });
+            .or_else(|| limit("context_window"))
+            .or(input);
         if let Some(capacity) = window {
+            // A local window override cannot raise the provider's prompt cap.
+            // Reserve a configured output allowance inside a shared window.
+            let mut cap = input.unwrap_or(capacity);
+            if let Some(output) = options
+                .max_tokens
+                .filter(|_| limit("context_window").is_some())
+            {
+                cap = cap.min(capacity.saturating_sub(output));
+            }
+            if cap < capacity {
+                percent = percent.min((cap.saturating_mul(100) / capacity).max(1) as u8);
+            }
             ContextUsage {
                 used: reported.unwrap_or_else(|| history.saturating_add(fixed).div_ceil(3) as u64),
                 capacity,
@@ -206,6 +212,9 @@ impl Backend {
 #[derive(Default)]
 pub(super) struct Checkpoint {
     seen: usize,
+    fixed: usize,
+    pub(super) reducible: bool,
+    pub(super) reduced: bool,
     history: Vec<Message>,
 }
 impl Checkpoint {
@@ -216,16 +225,20 @@ impl Checkpoint {
     }
 }
 pub(super) fn overflow(error: &str) -> bool {
-    let s = error.to_ascii_lowercase();
+    let s = error.to_ascii_lowercase().replace(['_', '-'], " ");
     [
-        "context_length_exceeded",
+        "max prompt tokens",
+        "prompt token limit",
+        "prompt too long",
+        "input too long",
+        "input token limit",
+        "maximum prompt length",
         "context window",
         "context length",
         "request too large",
         "too many tokens",
         "prompt is too long",
         "input is too long",
-        "request_too_large",
         "payload too large",
         "request entity too large",
         "maximum context",
@@ -236,6 +249,9 @@ pub(super) fn overflow(error: &str) -> bool {
 }
 
 impl providers::Model {
+    fn history_size(&self, history: &[Message]) -> usize {
+        size(history).saturating_add(self.replay_size(history))
+    }
     async fn summarize_part(&self, prompt: &str, segment: &str) -> Result<String> {
         let request = self
             .completion_request(Message::user(segment))
@@ -367,7 +383,7 @@ impl providers::Model {
             .filter(|(_, m)| user_input(m))
             .take(keep)
         {
-            if i == 0 || size(&h[i..]) > tail_limit {
+            if i == 0 || self.history_size(&h[i..]) > tail_limit {
                 break;
             }
             cut = i;
@@ -381,6 +397,13 @@ impl providers::Model {
                     cut -= 1
                 }
             }
+            // Leave space for the assistant's complete signed call and a
+            // continuation note before dividing the rest among the results.
+            let tail_limit = if matches!(h[cut], Message::Assistant { .. }) {
+                tail_limit.min(budget.saturating_sub(self.history_size(&h[cut..=cut]) + 1024))
+            } else {
+                tail_limit
+            };
             let results = h[cut..]
                 .iter()
                 .map(|m| match m {
@@ -407,7 +430,7 @@ impl providers::Model {
         if cut == 0 {
             return Ok(String::new());
         }
-        let room = budget.saturating_sub(size(&h[cut..]) + 256);
+        let room = budget.saturating_sub(self.history_size(&h[cut..]) + 256);
         ensure!(
             room >= 128,
             "Insufficient context for the latest input. Shorten the prompt or increase the model's input limit."
@@ -433,6 +456,7 @@ impl providers::Model {
         &self,
         r: &mut CompletionRequest,
         attachments: &[String],
+        followup: Option<&Message>,
         retry: bool,
     ) -> Result<()> {
         let (mut system, mut history): (Vec<_>, Vec<_>) = r
@@ -445,23 +469,23 @@ impl providers::Model {
             system.push(Message::system(guidance));
         }
         let seen = history.len();
-        self.checkpoint.lock().unwrap().apply(&mut history);
+        let previous_fixed = {
+            let checkpoint = self.checkpoint.lock().unwrap();
+            checkpoint.apply(&mut history);
+            (checkpoint.seen > 0).then_some(checkpoint.fixed)
+        };
         clean(&mut history);
         let fixed = size(&system)
+            + followup.map_or(0, |m| size(std::slice::from_ref(m)))
             + serde_json::to_vec(&r.tools)?.len()
             + r.preamble.as_ref().map_or(0, String::len);
         let app = &self.turn.app;
-        let before = size(&history);
+        let before = self.history_size(&history);
         let budget = app.measure_context(None, before, fixed);
         let available = budget.available(fixed);
         let mut room = available;
-        // Consume only the main conversation's last measured usage. The byte
-        // estimate can undercount dense code, tool results and cached tokens.
-        let reported = if self.turn.progress.is_none() {
-            app.shared.context_tokens.lock().unwrap().take()
-        } else {
-            None
-        };
+        // Each child has its own Shared and cannot consume the parent reading.
+        let reported = app.shared.context_tokens.lock().unwrap().take();
         let mut pictures = Vec::new();
         for data in attachments {
             let small = retry || room < 14000 || available < attachments.len() * 6144 + 2048;
@@ -483,27 +507,60 @@ impl providers::Model {
             ));
         }
         let image_bytes = available.saturating_sub(room);
-        if retry {
-            room = room.min((before / 2).max(2048));
+        // The previous completion count includes its assistant message, but
+        // not subsequent tool results, user text, new guidance or fresh images.
+        let projected = reported.filter(|_| !budget.history_bytes).map(|tokens| {
+            let start = history
+                .iter()
+                .rposition(|m| matches!(m, Message::Assistant { .. }))
+                .map_or(0, |i| i + 1);
+            let added = size(&history[start..])
+                + image_bytes
+                + fixed.saturating_sub(previous_fixed.unwrap_or(fixed));
+            tokens.saturating_add(added.div_ceil(3) as u64)
+        });
+        let measured_full = projected.is_some_and(|n| n >= budget.threshold() as u64);
+        if retry || measured_full {
+            // A provider measurement can be much higher than the byte estimate.
+            // Actually reduce the retained tail, even with several recent turns.
+            // Never truncate the user's latest prompt to meet this soft target.
+            let required = history
+                .last()
+                .filter(|m| user_input(m))
+                .or_else(|| {
+                    history
+                        .iter()
+                        .rev()
+                        .find(|m| matches!(m, Message::Assistant { .. }))
+                })
+                .map_or(0, |m| self.history_size(std::slice::from_ref(m)) + 2048);
+            room = room.min((before / 2).max(required));
         }
-        let measured_full =
-            !budget.history_bytes && reported.is_some_and(|n| n >= budget.threshold() as u64);
-        if before >= room || measured_full {
+        let compact = before >= room || measured_full;
+        if compact {
             self.compact(&mut history, room, false).await?;
-            ensure!(
-                size(&history) <= room,
-                "The current request exceeds the estimated input budget. Shorten the prompt or adjust the model input limit."
-            );
         }
+        let after = if compact {
+            self.history_size(&history)
+        } else {
+            before
+        };
+        ensure!(
+            after <= room,
+            "The current request exceeds the estimated input budget. Shorten the prompt or adjust the model input limit."
+        );
         if self.turn.progress.is_none() {
-            self.turn.emit(Event::Context(app.measure_context(
-                None,
-                size(&history),
-                fixed.saturating_add(image_bytes),
-            )));
+            let mut usage = app.measure_context(None, after, fixed.saturating_add(image_bytes));
+            if !compact && let Some(n) = projected {
+                usage.used = usage.used.max(n);
+            }
+            self.turn.emit(Event::Context(usage));
         }
         *self.checkpoint.lock().unwrap() = Checkpoint {
             seen,
+            fixed,
+            reduced: retry,
+            reducible: history.len() > 1 && after >= 32 * 1024,
             history: history.clone(),
         };
         system.extend(history);
@@ -512,6 +569,7 @@ impl providers::Model {
                 content: OneOrMany::many(pictures)?,
             });
         }
+        system.extend(followup.cloned());
         r.chat_history = OneOrMany::many(system)?;
         Ok(())
     }
@@ -596,6 +654,85 @@ mod tests {
         mock.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn projection_reserves_new_images_before_the_reported_count_hits_the_trigger() {
+        let (_dir, mut b, server) = setup().await;
+        b.settings
+            .options
+            .get_mut(&b.model)
+            .unwrap()
+            .max_input_tokens = Some(100000);
+        b.settings.compact_percent = 60;
+        let mut s = b.store.load_or_new(&b.session).unwrap();
+        s.model = b.model.clone();
+        s.context_tokens = Some(59000);
+        s.history = vec![Message::user("Prior request"), Message::assistant("Ready")];
+        b.store.save(&s).unwrap();
+        let mut image = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(128, 64)
+            .write_to(&mut image, image::ImageFormat::Png)
+            .unwrap();
+        let mock = async {
+            let summary = respond(&server, json!({"content":"Prior notes"}), 200).await;
+            assert!(summary["tools"].is_null() && !summary.to_string().contains("base64"));
+            let main = respond(&server, json!({"content":"Done"}), 200).await;
+            assert!(
+                main.to_string().contains("Prior notes") && main.to_string().contains("image_url")
+            );
+        };
+        let (tx, _rx) = channel();
+        let (reply, ()) = tokio::join!(
+            b.turn("Inspect this".into(), Some(image.into_inner()), tx),
+            mock
+        );
+        assert_eq!(reply.unwrap(), "Done");
+    }
+
+    #[tokio::test]
+    async fn oversized_prompt_code_reduces_history_and_keeps_the_active_signed_exchange() {
+        let (_dir, b, server) = setup().await;
+        let mut s = b.store.load_or_new(&b.session).unwrap();
+        s.history = vec![
+            Message::user("Old material".repeat(3800)),
+            Message::assistant("Ready"),
+        ];
+        b.store.save(&s).unwrap();
+        let (tx, mut rx) = channel();
+        let mock = async {
+            let mut first = call("check", "todo_read", json!({}));
+            first["reasoning_opaque"] = json!("private-signature");
+            respond(&server, first, 200).await;
+            let rejected = respond(
+                &server,
+                json!({"error":{"code":"model_max_prompt_tokens_exceeded"}}),
+                400,
+            )
+            .await;
+            let summary = respond(&server, json!({"content":"Retained notes"}), 200).await;
+            assert!(
+                summary["tools"].is_null() && !summary.to_string().contains("private-signature")
+            );
+            let reduced = respond(&server, json!({"content":"Done"}), 200).await;
+            let messages = reduced["messages"].as_array().unwrap();
+            assert!(reduced.to_string().len() < rejected.to_string().len());
+            assert_eq!(
+                messages[messages.len() - 2]["reasoning_opaque"],
+                "private-signature"
+            );
+            assert_eq!(messages[messages.len() - 2]["tool_calls"][0]["id"], "check");
+            assert_eq!(messages.last().unwrap()["tool_call_id"], "check");
+        };
+        let (reply, ()) = tokio::join!(b.turn("Check my plan".into(), None, tx), mock);
+        assert_eq!(reply.unwrap(), "Done");
+        let mut calls = 0;
+        while let Ok(e) = rx.try_recv() {
+            calls += usize::from(matches!(e, Event::Tool(..)));
+        }
+        assert_eq!(calls, 1);
+        let history = json!(b.store.session(&b.session).unwrap().history).to_string();
+        assert!(history.contains("Retained notes") && !history.contains("private-signature"));
+    }
+
     #[test]
     fn chunks_bound_bytes_and_keep_both_ends() {
         let text = format!("begin{}end", "界".repeat(500));
@@ -604,6 +741,8 @@ mod tests {
         assert!(packed[0].starts_with("begin") && packed[0].ends_with("end"));
         assert!(packed.iter().all(|p| p.len() <= 256));
         assert!(overflow("context_length_exceeded"));
+        assert!(overflow("model_max_prompt_tokens_exceeded"));
+        assert!(overflow("prompt too long"));
         assert!(!overflow("401 unauthorized"));
     }
 
