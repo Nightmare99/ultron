@@ -59,6 +59,12 @@ Use `queue_followup` to send instructions while the model is busy. `Event::Follo
 
 The provider adapter consumes SSE while fulfilling Rig's completion request. Rig handles tool selection and multi-turn history. Native tool calls, results and images are converted at the protocol boundary. Provider-specific replay data for the active round stays separate from user-visible text.
 
+## Account limits
+
+Call `store.account_quota(provider).await` for a connected `chatgpt`, `copilot` or `antigravity` login. The independent requests use existing account credentials and never invoke the selected model. Keep their lifetime separate from `Backend::turn` and drop them when the view closes. These experimental endpoints can return different fields for different plans.
+
+`AccountQuota` contains the optional plan and a list of `QuotaLimit` readings. `remaining_percent` is on a 0–100 scale. The optional `remaining` and `total` fields are in the units named by the label. Missing readings and unlimited allowances are distinct from an exhausted allowance. `resets_at` is a UTC Unix timestamp in seconds. Refresh before assuming a reset has taken effect. Failed reads return a displayable error without provider payloads or credentials.
+
 ## Progress and guidance
 
 Render `Event::Notification(level, markdown)` once. System notices remain separate. `Event::Compaction` carries segment and merge counts followed by the number of messages summarized and retained. Keep the progress display transient and reset it on cancellation or error.

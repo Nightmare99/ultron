@@ -5,6 +5,7 @@ pub(super) mod composer;
 mod feedback;
 pub(crate) use feedback::Feedback;
 mod question;
+pub(crate) mod quota;
 mod todos;
 mod typing;
 use crate::app::App;
@@ -1040,6 +1041,10 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
     f.render_widget(Block::default().bg(BG).fg(p.fg), full);
     if w < 22 || h < 7 {
         draw(f, 0, 0, w, "Resize for Ultron", accent);
+        return;
+    }
+    if let Some(limits) = &mut a.quota {
+        limits.render(f, accent, &p, a.motion);
         return;
     }
     if let Some(editor) = &a.editor {

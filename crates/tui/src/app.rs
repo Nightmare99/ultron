@@ -55,6 +55,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("new", "Start a new conversation"),
     ("logs", "View diagnostic logs"),
     ("usage", "View token and prompt cache usage"),
+    ("quota", "Account limits, credits and reset times · F10"),
     ("mcp", "Test MCP servers and list tools"),
     ("updates", "Check for a new Ultron release"),
     ("config", "Open settings"),
@@ -129,6 +130,7 @@ pub struct App {
     pub typing: Option<view::Typing>,
     pub library: Option<library::Library>,
     pub preferences: Option<config::Preferences>,
+    pub quota: Option<view::quota::Dashboard>,
     pub editor: Option<Editor>,
     pub updates: std::collections::BTreeMap<usize, ultron_core::FileUpdate>,
     pub review_update: Option<ultron_core::FileUpdate>,
@@ -211,6 +213,7 @@ fn build_app(b: Backend, no_motion: bool) -> Result<App> {
         typing: None,
         library: None,
         preferences: None,
+        quota: None,
         editor: None,
         updates: Default::default(),
         review_update: None,
@@ -324,6 +327,9 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
         let mut dirty = true;
         while !a.quit {
             dirty |= a.poll_updates();
+            if let Some(quota) = &mut a.quota {
+                dirty |= quota.poll(&a.b.store);
+            }
             for _ in 0..512 {
                 if let Ok(e) = a.rx.try_recv() {
                     a.event(e);
@@ -365,8 +371,13 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
                 a.toast = None;
             }
             let feedback = a.motion && a.feedback.active(Instant::now());
+            let limits = a.motion
+                && a.quota
+                    .as_ref()
+                    .is_some_and(view::quota::Dashboard::animating);
             if dirty
                 || feedback
+                || limits
                 || a.intro
                 || a.task.is_some()
                 || a.typing.as_ref().is_some_and(view::Typing::active)
@@ -381,7 +392,8 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
             let wait = if feedback || a.typing.as_ref().is_some_and(view::Typing::active) {
                 dirty = true;
                 15
-            } else if a.intro {
+            } else if limits || a.intro {
+                dirty = true;
                 30
             } else if a.task.is_some() {
                 45
@@ -406,6 +418,9 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
                         terminal.resize(ratatui::layout::Rect::new(0, 0, w, h))?;
                     }
                     event::Event::Paste(text) => {
+                        if a.quota.is_some() {
+                            continue;
+                        }
                         if let Some(e) = &mut a.editor {
                             if a.task.is_none() || e.live_paste() {
                                 e.paste(&text);
@@ -581,6 +596,14 @@ impl App {
         use event::MouseButton::Left;
         use event::MouseEventKind::*;
         let pt = (event.row, event.column);
+        if let Some(q) = &mut self.quota {
+            match event.kind {
+                ScrollUp => q.key(K::Up, &self.b.store),
+                ScrollDown => q.key(K::Down, &self.b.store),
+                _ => {}
+            }
+            return;
+        }
         match event.kind {
             Down(Left) => {
                 if self.composer.expanded()
@@ -802,6 +825,7 @@ impl App {
                     checked: vec![],
                 };
                 self.panel = None;
+                self.quota = None;
                 self.library = None;
                 self.preferences = None;
                 self.editor = None;
@@ -1243,7 +1267,7 @@ impl App {
         let (cmd, arg) = text.split_once(' ').unwrap_or((text, ""));
         match cmd {
             "/tasks" | "/todos" | "/agents" | "/skills" | "/steer" | "/stop" | "/logs"
-            | "/usage" | "/updates" | "/changes" | "/settings" | "/config" | "/help"
+            | "/usage" | "/quota" | "/updates" | "/changes" | "/settings" | "/config" | "/help"
             | "/transcript" | "/memories" | "/theme" | "/motion" | "/history" => true,
             "/model" => matches!(arg, "" | "edit"),
             "/models" | "/appearance" | "/effort" | "/resume" | "/restore" | "/agent"
@@ -1432,6 +1456,7 @@ impl App {
                 }))
             }
 
+            "/quota" => self.quota = Some(view::quota::Dashboard::open(&self.b)),
             "/usage" => {
                 let c = self.context;
                 let kind = if c.history_bytes {
@@ -1446,7 +1471,7 @@ impl App {
                 } else {
                     ""
                 };
-                self.panel("Usage",format!("{kind}  {} / {}   ·   {}% free\nAuto-compact before the next request at {}% used{hint}\n\nSince opening this conversation\nInput   {}\nOutput  {}\nTotal   {}\n\nCache reads    {}\nCache writes   {}\n\nCache counts are included in input when reported by the provider.",c.used,c.capacity,c.remaining_percent(),c.compact_percent,self.input_tokens,self.tokens-self.input_tokens,self.tokens,self.cache_read,self.cache_written))
+                self.panel("Usage",format!("{kind}  {} / {}   ·   {}% free\nAuto-compact before the next request at {}% used{hint}\n\nSince opening this conversation\nInput   {}\nOutput  {}\nTotal   {}\n\nCache reads    {}\nCache writes   {}\n\nCache counts are included in input when reported by the provider.\n\nF10   Account limits and credits",c.used,c.capacity,c.remaining_percent(),c.compact_percent,self.input_tokens,self.tokens-self.input_tokens,self.tokens,self.cache_read,self.cache_written))
             }
             "/logs" => self.panel("Logs", self.b.logs()?),
             "/transcript" => self.panel(
@@ -1511,6 +1536,7 @@ impl App {
     }
     fn interrupt(&mut self) {
         self.feedback = Default::default();
+        self.quota = None;
         self.typing = None;
         let running = self.task.is_some() || self.question.is_some();
         if let Some(task) = self.task.take() {
@@ -1564,6 +1590,21 @@ impl App {
             return Ok(());
         }
         if self.question.is_some() && matches!(k.code, K::F(_)) {
+            return Ok(());
+        }
+        if let Some(limits) = &mut self.quota {
+            match k.code {
+                K::Esc | K::F(10) => self.quota = None,
+                K::F(8) => {
+                    self.quota = None;
+                    self.preferences = Some(config::Preferences::accounts());
+                }
+                key => limits.key(key, &self.b.store),
+            }
+            return Ok(());
+        }
+        if k.code == K::F(10) && self.editor.is_none() && self.library.is_none() {
+            self.quota = Some(view::quota::Dashboard::open(&self.b));
             return Ok(());
         }
         if let Some(q) = &mut self.question
@@ -2201,6 +2242,36 @@ mod tests {
             terminal.draw(|f| view::render(f, &mut a)).unwrap();
         }
     }
+    #[tokio::test]
+    async fn quota_is_independent_of_active_work_and_yields_to_questions() {
+        let (_dir, mut a) = fixture();
+        a.task = Some(tokio::spawn(std::future::pending()));
+        a.b.model = "ollama:test".into();
+        a.insert("Keep my draft");
+        press(&mut a, K::F(10));
+        assert!(screen(&mut a, 74, 24).contains("No connected accounts"));
+        press(&mut a, K::F(8));
+        assert!(screen(&mut a, 74, 24).contains("Settings   /   Accounts"));
+        press(&mut a, K::Esc);
+        press(&mut a, K::Esc);
+        assert_eq!(a.input, "Keep my draft");
+        a.set("/quota".into());
+        press(&mut a, K::Enter);
+        assert!(a.quota.is_some() && a.task.is_some());
+        press(&mut a, K::Char('r'));
+        press(&mut a, K::End);
+        assert!(screen(&mut a, 22, 7).contains("F8 accounts"));
+        let (reply, _rx) = oneshot::channel();
+        a.event(Event::Question {
+            prompt: "Approve?".into(),
+            approval: true,
+            choices: None,
+            reply,
+        });
+        assert!(a.quota.is_none() && a.question.is_some());
+        a.interrupt();
+    }
+
     #[tokio::test]
     async fn active_run_allows_browsing_and_appearance_without_replacing_the_task() {
         let (_dir, mut a) = fixture();

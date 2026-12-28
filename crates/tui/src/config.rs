@@ -36,7 +36,7 @@ const MENU: &[(Section, &str, &str)] = &[
     (
         Accounts,
         "Accounts",
-        "Sign in, refresh models or disconnect",
+        "Sign in, refresh or disconnect · F10 account limits",
     ),
     (Appearance, "Appearance", "Colors, logo, title and motion"),
     (Agent, "Conversation", "Turn limits and context compaction"),
@@ -75,7 +75,7 @@ pub(super) const PROVIDERS: [(&str, &str, &str); 3] = [
 fn on(v: bool) -> String {
     if v { "on" } else { "off" }.into()
 }
-fn connected(b: &Backend, key: &str) -> bool {
+pub(super) fn connected(b: &Backend, key: &str) -> bool {
     b.store.home.join(format!("{key}.json")).is_file()
 }
 fn number(v: &str, label: &str, min: usize, max: usize) -> Result<usize> {
@@ -304,6 +304,13 @@ pub struct Preferences {
     error: String,
 }
 impl Preferences {
+    pub fn accounts() -> Self {
+        Self {
+            menu: MENU.iter().position(|(s, _, _)| *s == Accounts).unwrap(),
+            inside: true,
+            ..Default::default()
+        }
+    }
     fn items(&self, b: &Backend) -> Vec<(String, String)> {
         let s = &b.settings;
         if !self.inside {
@@ -650,6 +657,8 @@ impl Preferences {
                 } else {
                     "Changes unlock when the run ends"
                 }
+            } else if section == Accounts && self.error.is_empty() {
+                "F10 shows account limits and credits"
             } else if busy && !matches!(section, Appearance | Updates) {
                 "Read only during this run"
             } else if self.error.is_empty() {

@@ -81,7 +81,7 @@ Accounts supports sign-in, model refresh and disconnect. Choose Models to select
 
 **Account integrations are experimental.** They follow Clanker's client protocols. Provider-side access rules, supported models, headers and streaming formats can change. The Google integration is unofficial. Clanker's login notice reports account bans. Supply `ANTIGRAVITY_CLIENT_SECRET` for the installed OAuth client and set `ANTIGRAVITY_CLIENT_ID` if you use a different registration. When a checkout of Clanker sits beside Ultron at build time, the local build reuses Clanker’s public installed-app registration. Standalone builds require the environment variable. Ultron keeps personal logins separate. Login discovers models and stores the account locally. Remove a cached login with `ultron logout chatgpt`, `ultron logout copilot` or `ultron logout antigravity`. Disconnecting clears local data only.
 
-Before streaming starts, Ultron retries connection failures, timeouts, rate limits and temporary provider errors up to twice. An unexplained Copilot HTTP 400 gets one retry. Validation failures return immediately. The retry repeats the same model request, including any signed Claude tool state. Completed tools stay completed. Ctrl+C interrupts the wait.
+Before streaming starts, Ultron retries connection failures, timeouts, rate limits and temporary provider errors up to twice. An unexplained Copilot HTTP 400 gets one retry. Validation failures return immediately. Ultron retains the signed Claude tool state and never repeats completed tools. On a Copilot vision request, an unexplained rejection can retry with smaller image previews. Ctrl+C interrupts the wait.
 
 ### Thinking in the terminal
 
@@ -128,6 +128,16 @@ For remote access, `ultron openai-login --manual --no-browser` accepts the compl
 | Continuous work | `/loop GOAL` starts repeated turns. Type `/loop off` to finish the current turn. Ctrl+C interrupts. |
 | Interrupt | Ctrl+C stops the turn, queued follow-ups, loop, specialists and background shells in the current session. It dismisses outstanding questions and restores your draft. Previously completed actions stay in place. |
 | Leave | Esc dismisses the current view. Ctrl+Q or Ctrl+D quits to the shell from any screen. You can also use `/q`, `/quit` or `/exit`. `/reload` relaunches the installed executable. |
+
+## Account limits
+
+Open **F10** or `/quota` to see the remaining allowance across connected subscriptions. The filled dot marks the provider for your selected model. Each bar shows the percentage **left**. Reset times count down from the provider’s timestamp. An elapsed reset stays marked as due until the provider confirms the new balance.
+
+- **ChatGPT** shows reported [Codex usage windows](https://chatgpt.com/codex/settings/usage), including five-hour and weekly limits when available, plus separate credits and additional limits.
+- **GitHub Copilot** shows [AI credits](https://docs.github.com/en/copilot/concepts/billing-and-usage/individuals/billing) or premium requests according to the account’s billing mode. It also shows chat and completion allowances when reported.
+- **Antigravity** shows [model group limits](https://antigravity.google/docs/plans) by window. When only a model listing is available, the view shows per-model readings without assigning a duration.
+
+Press **r** to refresh, **F8** for Accounts or **Esc** to return. The open view refreshes every minute. Requests run independently of chat and stop when you close the view. Failed refreshes mark the last good reading as stale. The readings stay in memory for this view and never enter chat history. API keys and local models do not provide subscription balances here. Use `/usage` for session token counts.
 
 ## Prompt caching
 

@@ -15,6 +15,7 @@ Shift Tab  preview while completing a command or skill
 Ctrl+Enter or Ctrl+J   send from either composer tab
 F7 models   F8 settings   /theme appearance
 F9 skills   Tab switch to agents
+F10 quota   r refresh account limits and credits
 $          complete a skill name, then add optional text
 Ctrl R     search earlier inputs
 Alt ↑ ↓    recall while a menu is open

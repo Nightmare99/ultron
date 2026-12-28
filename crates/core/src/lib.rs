@@ -22,7 +22,10 @@ mod agents;
 pub use agents::AgentLimits;
 mod auth;
 mod effort;
-pub use auth::LoginOptions;
+pub use auth::{
+    LoginOptions,
+    quotas::{AccountQuota, QuotaLimit},
+};
 mod imports;
 mod jobs;
 mod logging;
