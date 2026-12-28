@@ -61,6 +61,10 @@ impl ToolDyn for Tool {
                     command.unwrap_or(&summary).to_owned(),
                 ));
             }
+            if visible && let Some(p) = &t.progress {
+                p.lock().unwrap().current_tool =
+                    Some(format!("{} {}", self.name(), summary).trim_end().to_owned());
+            }
             let prefix = command.map(|cmd| jobs::report_prefix(a["name"].as_str().unwrap_or(cmd)));
             let operation = async {
                 ensure!(!t.tx.is_closed(), "Cancelled");

@@ -223,7 +223,18 @@ tools: [read_file, grep_search, glob_search, outline_file]
 Trace affected callers. Report concrete breaking changes with file paths and line numbers.
 ```
 
-Use F2 or `/tasks` to see live specialist output, evidence and full results. The parent receives a shorter report limited to 800 words or 16,000 bytes. Ctrl+C stops all specialists in this session, including detached ones. Use `/steer ID TEXT` to send instructions or `/stop ID` to stop one. Time limits start after the task leaves the queue. Token limits use reported usage and may overshoot by one response. Specialists can run in parallel. Worktree isolation requires a Git repository root and leaves a detached worktree in the Ultron state directory for review. Check `git worktree list` before removing a finished tree. The parent must integrate changes explicitly.
+Open **F2** or `/tasks` to follow subagents in this conversation. The monitor opens on an active run. Wide terminals show the run list beside the selected task. Narrow terminals show one run at a time. With no runs, press Enter to browse available agents.
+
+| Key | In the subagent monitor |
+| --- | --- |
+| ↑ ↓ | Select a run. New arrivals keep your selection in place. |
+| Tab | Switch between the overview with live output or a Markdown report and the full list of tool calls, newest first. |
+| Page Up / Down, Home / End | Scroll the selected view. The mouse wheel works too. |
+| s | Queue instructions for the next model call. Enter sends, Esc cancels. |
+| x, then y | Stop only the selected run. Esc cancels. |
+| Esc or F2 | Return to the chat draft. |
+
+The parent receives a shorter report limited to 800 words or 16,000 bytes. Ctrl+C stops all specialists in this session, including detached ones. Use `/steer ID TEXT` to send instructions or `/stop ID` to stop one. Time limits start after the task leaves the queue. Token limits use reported usage and may overshoot by one response. Specialists can run in parallel. Worktree isolation requires a Git repository root and leaves a detached worktree in the Ultron state directory for review. Check `git worktree list` before removing a finished tree. The parent must integrate changes explicitly.
 
 ## Trust and limits
 

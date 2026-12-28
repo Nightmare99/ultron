@@ -55,7 +55,9 @@ Call `store.fork(&agent.session, optional_name)` between turns, then `agent.rese
 
 For Clanker imports, `store.imports("clanker")` lists workspace snapshot IDs and titles, newest first. Pass the selected ID to `store.import("clanker", id)` to persist a new profile session and return its transcript. Call `agent.reset(Some(session.id))` to continue with the current Ultron model. Importing makes no provider requests.
 
-Use `queue_followup` to send instructions while the model is busy. `Event::FollowUp` marks consumption. On completion, use `take_pending` to check for late arrivals. `Backend::agents`, `steer` and `stop_agent` provide specialist controls. `Backend::refresh_models` updates an account without signing in again.
+Use `queue_followup` to send instructions while the model is busy. `Event::FollowUp` marks consumption. On completion, use `take_pending` to check for late arrivals. `Backend::refresh_models` updates an account without signing in again.
+
+Use `Backend::agent_runs()` for a snapshot of session runs in reverse submission order. Track the selected `AgentRun` by `id`. The snapshot includes status, task, model, elapsed seconds, token usage and limits, pending instructions, the current tool, chronological activity summaries and a bounded streaming preview. The final report, workspace and change paths are available when the worker returns. Poll while the monitor is open, including when a detached worker outlives the main turn. For active runs, call `steer(id, text)` to queue instructions or `stop_agent(id)` to cancel a single job. `Backend::agents()` still provides the text report for tools.
 
 The provider adapter consumes SSE while fulfilling Rig's completion request. Rig handles tool selection and multi-turn history. Native tool calls, results and images are converted at the protocol boundary. Provider-specific replay data for the active round stays separate from user-visible text.
 

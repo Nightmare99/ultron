@@ -19,7 +19,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 mod agents;
-pub use agents::AgentLimits;
+pub use agents::{AgentActivity, AgentLimits, AgentRun, AgentStatus};
 mod auth;
 mod effort;
 pub use auth::{

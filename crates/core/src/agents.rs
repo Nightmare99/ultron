@@ -32,6 +32,57 @@ impl AgentLimits {
         self
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    TimedOut,
+    Cancelled,
+}
+impl AgentStatus {
+    pub fn active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentActivity {
+    pub seconds: u64,
+    pub tool: String,
+    pub input: String,
+    pub result: String,
+    pub failed: bool,
+}
+impl std::fmt::Display for AgentActivity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {} → {}", self.tool, self.input, self.result)
+    }
+}
+
+/// One session-local run. The preview is transient and the final report is
+/// unabridged. Tool entries contain short summaries, never a second transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentRun {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub task: String,
+    pub status: AgentStatus,
+    pub seconds: u64,
+    pub timeout_seconds: u64,
+    pub tokens: u64,
+    pub max_tokens: u64,
+    pub current_tool: Option<String>,
+    pub pending: Vec<String>,
+    pub activity: Vec<AgentActivity>,
+    pub preview: String,
+    pub report: String,
+    pub workspace: Option<PathBuf>,
+    pub changes: Vec<String>,
+}
+
 #[derive(Default)]
 pub(super) struct Progress {
     limits: AgentLimits,
@@ -39,7 +90,8 @@ pub(super) struct Progress {
     elapsed: Option<Duration>,
     pending: Vec<String>,
     applied: Vec<String>,
-    history: Vec<String>,
+    history: Vec<AgentActivity>,
+    pub(super) current_tool: Option<String>,
     pub(super) preview: String,
     tokens: u64,
     failure: Option<(String, usize)>,
@@ -64,22 +116,36 @@ impl Progress {
         }
         Ok(())
     }
+    fn seconds(&self) -> u64 {
+        self.elapsed
+            .or_else(|| self.start.map(|s| s.elapsed()))
+            .unwrap_or_default()
+            .as_secs()
+    }
     pub fn record(&mut self, tool: &str, args: &str, out: &str) {
+        self.current_tool = None;
         let result = out.lines().next().unwrap_or_default();
-        let entry = format!("{tool} {} → {}", clip(args, 180), clip(result, 200));
-        self.failure = if out.starts_with("Error:")
-            || (tool == "execute_shell" && !result.ends_with("exit 0"))
-        {
+        let failed =
+            out.starts_with("Error:") || (tool == "execute_shell" && !result.ends_with("exit 0"));
+        let activity = AgentActivity {
+            seconds: self.seconds(),
+            tool: tool.to_owned(),
+            input: clip(args, 180),
+            result: clip(result, 200),
+            failed,
+        };
+        self.failure = if failed {
+            let entry = activity.to_string();
             let count = self
                 .failure
                 .as_ref()
                 .filter(|(msg, _)| msg == &entry)
                 .map_or(1, |(_, n)| n + 1);
-            Some((entry.clone(), count))
+            Some((entry, count))
         } else {
             None
         };
-        self.history.push(entry);
+        self.history.push(activity);
     }
 }
 // A foreground delegation belongs to its calling turn. Detached tasks live
@@ -104,9 +170,19 @@ fn parent_report(text: &str) -> String {
     }
 }
 
+struct Outcome {
+    status: AgentStatus,
+    report: String,
+    workspace: PathBuf,
+    changes: Vec<String>,
+}
+
 pub(super) struct Run {
-    title: String,
-    state: watch::Receiver<String>,
+    name: String,
+    model: String,
+    task: String,
+    submitted: Instant,
+    state: watch::Receiver<Option<Outcome>>,
     progress: Arc<Mutex<Progress>>,
     abort: tokio::task::AbortHandle,
     cancel: CancellationToken,
@@ -115,50 +191,104 @@ impl Run {
     pub fn stop(&self) {
         self.cancel.cancel();
         self.abort.abort();
+        let mut p = self.progress.lock().unwrap();
+        if p.elapsed.is_none() {
+            p.elapsed = p.start.map(|s| s.elapsed());
+        }
     }
-    pub fn report(&self, id: &str, full: bool) -> String {
+    fn snapshot(&self, id: &str) -> AgentRun {
         let state = self.state.borrow();
         let p = self.progress.lock().unwrap();
-        let elapsed = p
-            .elapsed
-            .or_else(|| p.start.map(|s| s.elapsed()))
-            .unwrap_or_default()
-            .as_secs();
-        let summary = if state.is_empty() {
-            if self.abort.is_finished() {
-                "cancelled".into()
-            } else if p.start.is_none() {
-                "queued".into()
-            } else {
-                "running".into()
-            }
-        } else if full {
-            state.clone()
+        let status = if let Some(outcome) = state.as_ref() {
+            outcome.status
+        } else if self.abort.is_finished() || self.cancel.is_cancelled() {
+            AgentStatus::Cancelled
+        } else if p.start.is_some() {
+            AgentStatus::Running
         } else {
-            parent_report(&state)
+            AgentStatus::Queued
         };
-        let mut report = format!(
-            "{id}  {}\n{elapsed}/{}s · {}/{} tokens\n{summary}",
-            self.title, p.limits.timeout_seconds, p.tokens, p.limits.max_tokens
-        );
-        if full && state.is_empty() && !p.preview.is_empty() {
-            report += &format!("\n{}", p.preview);
+        AgentRun {
+            id: id.into(),
+            name: self.name.clone(),
+            model: self.model.clone(),
+            task: self.task.clone(),
+            status,
+            seconds: p.seconds(),
+            timeout_seconds: p.limits.timeout_seconds,
+            tokens: p.tokens,
+            max_tokens: p.limits.max_tokens,
+            current_tool: p.current_tool.clone().filter(|_| status.active()),
+            pending: p.pending.clone(),
+            activity: p.history.clone(),
+            preview: if status.active() {
+                p.preview.clone()
+            } else {
+                String::new()
+            },
+            report: state.as_ref().map(|s| s.report.clone()).unwrap_or_default(),
+            workspace: state.as_ref().map(|s| s.workspace.clone()),
+            changes: state
+                .as_ref()
+                .map(|s| s.changes.clone())
+                .unwrap_or_default(),
         }
-        for entry in &p.pending {
+    }
+    pub fn report(&self, id: &str, full: bool) -> String {
+        let run = self.snapshot(id);
+        let mut summary = match run.status {
+            AgentStatus::Queued => "queued".into(),
+            AgentStatus::Running => "running".into(),
+            AgentStatus::Cancelled => "cancelled".into(),
+            AgentStatus::TimedOut => "timed_out".into(),
+            AgentStatus::Failed => format!("Failed: {}", run.report),
+            AgentStatus::Succeeded => format!("success\n{}", run.report),
+        };
+        if let Some(root) = run.workspace {
+            summary = format!(
+                "Workspace {} · changes {:?}\n{summary}",
+                root.display(),
+                run.changes
+            );
+            if !full {
+                summary = parent_report(&summary);
+            }
+        }
+        let mut report = format!(
+            "{id}  {} · {} · {}\n{}/{}s · {}/{} tokens\n{summary}",
+            run.name,
+            run.model,
+            run.task,
+            run.seconds,
+            run.timeout_seconds,
+            run.tokens,
+            run.max_tokens
+        );
+        if full && !run.preview.is_empty() {
+            report += &format!("\n{}", run.preview);
+        }
+        for entry in &run.pending {
             report += &format!("\nQueued · {entry}")
         }
         let first = if full {
             0
         } else {
-            p.history.len().saturating_sub(12)
+            run.activity.len().saturating_sub(12)
         };
-        for entry in &p.history[first..] {
+        for entry in &run.activity[first..] {
             report += &format!("\n{entry}")
         }
         report
     }
 }
 impl Backend {
+    /// Newest submissions first, with stable IDs even as jobs leave the queue.
+    pub fn agent_runs(&self) -> Vec<AgentRun> {
+        let runs = self.shared.runs.lock().unwrap();
+        let mut ordered = runs.iter().collect::<Vec<_>>();
+        ordered.sort_by_key(|(_, r)| std::cmp::Reverse(r.submitted));
+        ordered.into_iter().map(|(id, r)| r.snapshot(id)).collect()
+    }
     pub fn agents_running(&self) -> bool {
         self.shared
             .runs
@@ -176,7 +306,7 @@ impl Backend {
         let map = self.shared.runs.lock().unwrap();
         let run = map.get(key).context("Unknown task")?;
         ensure!(
-            !run.abort.is_finished() && run.state.borrow().is_empty(),
+            !run.cancel.is_cancelled() && !run.abort.is_finished() && run.state.borrow().is_none(),
             "Task already finished"
         );
         ensure!(!message.trim().is_empty(), "Missing follow-up");
@@ -295,8 +425,10 @@ pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
             .context("Agent tools must be a YAML list of tool names")?
             .map(|names| names.into_iter().map(|n| n.trim().to_owned()).collect());
 
-        let title = format!("{name} · {} · {task}", child.app.model);
-        let (send, state) = watch::channel(String::new());
+        let model = child.app.model.clone();
+        let description = task.clone();
+        let submitted = Instant::now();
+        let (send, state) = watch::channel(None);
         let monitor = progress.clone();
         let isolated = a["isolation"] == "worktree";
         let source = t.app.store.clone();
@@ -359,15 +491,17 @@ pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
                 .into_iter()
                 .map(|c| c.path.display().to_string())
                 .collect::<Vec<_>>();
-            let summary = match result {
-                Err(_) => "timed_out".into(),
-                Ok(Err(e)) => format!("Failed: {e:#}"),
-                Ok(Ok(text)) => format!("success\n{text}"),
+            let (status, report) = match result {
+                Err(_) => (AgentStatus::TimedOut, String::new()),
+                Ok(Err(e)) => (AgentStatus::Failed, format!("{e:#}")),
+                Ok(Ok(text)) => (AgentStatus::Succeeded, text),
             };
-            send.send_replace(format!(
-                "Workspace {} · changes {changes:?}\n{summary}",
-                child.app.store.root.display()
-            ));
+            send.send_replace(Some(Outcome {
+                status,
+                report,
+                workspace: child.app.store.root.clone(),
+                changes,
+            }));
             child.emit(Event::Notice(format!(
                 "Agent {} finished",
                 child.app.session
@@ -376,7 +510,10 @@ pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
         runs.insert(
             key.clone(),
             Run {
-                title,
+                name: name.to_owned(),
+                model,
+                task: description,
+                submitted,
                 state,
                 progress,
                 abort: handle.abort_handle(),
@@ -404,7 +541,7 @@ pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
                 .context("Unknown task")?
                 .state
                 .clone();
-            if state.borrow().is_empty() {
+            if state.borrow().is_none() {
                 if n == "subagent_wait" {
                     let secs = a["timeout_seconds"].as_u64().unwrap_or(30).min(60);
                     let _ = tokio::time::timeout(Duration::from_secs(secs), state.changed()).await;
@@ -478,6 +615,10 @@ mod integration {
                 .await
                 .unwrap()
                 .unwrap();
+            let run = app.agent_runs().pop().unwrap();
+            assert_eq!(run.status, AgentStatus::Running);
+            app.steer(&run.id, "Check the tests").unwrap();
+            assert_eq!(app.agent_runs()[0].pending, ["Check the tests"]);
             assert!(app.interrupt());
             drop(connection);
         };
@@ -493,6 +634,9 @@ mod integration {
         })
         .await
         .unwrap();
+        let cancelled = app.agent_runs().pop().unwrap();
+        assert_eq!(cancelled.status, AgentStatus::Cancelled);
+        assert!(app.steer(&cancelled.id, "Already stopped").is_err());
         let (next, _) = tokio::join!(
             app.turn("New prompt".into(), None, tx),
             respond(&server, json!({"content":"Ready again."}), 200)
@@ -568,6 +712,13 @@ mod integration {
             .unwrap();
         mock.await.unwrap();
         assert!(report.contains("Direct result."));
+        let runs = app.agent_runs();
+        assert_eq!(runs[0].task, "Direct task");
+        assert_eq!(runs[1].name, "fixture-auditor");
+        assert_eq!(runs[1].status, AgentStatus::Succeeded);
+        assert_eq!(runs[1].report, "Verified by auditor.");
+        assert_eq!(runs[1].activity[0].tool, "read_file");
+        assert!(!runs[1].activity[0].failed && runs[1].preview.is_empty());
         assert_eq!(app.store.session(&app.session).unwrap().transcript.len(), 4);
     }
 }

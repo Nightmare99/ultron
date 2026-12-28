@@ -131,6 +131,7 @@ pub struct App {
     pub library: Option<library::Library>,
     pub preferences: Option<config::Preferences>,
     pub quota: Option<view::quota::Dashboard>,
+    pub tasks: Option<view::tasks::Monitor>,
     pub editor: Option<Editor>,
     pub updates: std::collections::BTreeMap<usize, ultron_core::FileUpdate>,
     pub review_update: Option<ultron_core::FileUpdate>,
@@ -214,6 +215,7 @@ fn build_app(b: Backend, no_motion: bool) -> Result<App> {
         library: None,
         preferences: None,
         quota: None,
+        tasks: None,
         editor: None,
         updates: Default::default(),
         review_update: None,
@@ -350,14 +352,8 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
             if a.started.elapsed() > Duration::from_millis(1450) {
                 a.intro = false
             }
-            if let Some((title, body)) = &mut a.panel
-                && title.starts_with("Tasks  ")
-            {
-                let snapshot = a.b.agents();
-                if !snapshot.is_empty() && snapshot != *body {
-                    *body = snapshot;
-                    dirty = true;
-                }
+            if let Some(tasks) = &mut a.tasks {
+                dirty |= tasks.poll(&a.b, a.motion);
             }
             if a.question.as_ref().is_some_and(|q| q.reply.is_closed()) {
                 a.answer(String::new());
@@ -418,6 +414,10 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
                         terminal.resize(ratatui::layout::Rect::new(0, 0, w, h))?;
                     }
                     event::Event::Paste(text) => {
+                        if let Some(tasks) = &mut a.tasks {
+                            tasks.paste(&text);
+                            continue;
+                        }
                         if a.quota.is_some() {
                             continue;
                         }
@@ -596,6 +596,17 @@ impl App {
         use event::MouseButton::Left;
         use event::MouseEventKind::*;
         let pt = (event.row, event.column);
+        if let Some(tasks) = &mut self.tasks {
+            match event.kind {
+                Down(Left) if tasks.click(event.column, event.row) => return,
+                ScrollUp | ScrollDown => {
+                    self.selection = None;
+                    tasks.wheel(event.kind == ScrollUp, event.column);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let Some(q) = &mut self.quota {
             match event.kind {
                 ScrollUp => q.key(K::Up, &self.b.store),
@@ -606,7 +617,8 @@ impl App {
         }
         match event.kind {
             Down(Left) => {
-                if self.composer.expanded()
+                if self.tasks.is_none()
+                    && self.composer.expanded()
                     && self.panel.is_none()
                     && self.preferences.is_none()
                     && self.library.is_none()
@@ -826,6 +838,7 @@ impl App {
                 };
                 self.panel = None;
                 self.quota = None;
+                self.tasks = None;
                 self.library = None;
                 self.preferences = None;
                 self.editor = None;
@@ -1436,7 +1449,7 @@ impl App {
                 self.library = Some(library::Library::new(&self.b, cmd == "/agents", arg))
             }
             "/todos" => self.show_todos(),
-            "/tasks" => self.panel("Tasks  /stop ID · /steer ID text", self.b.agents()),
+            "/tasks" => self.tasks = Some(view::tasks::Monitor::open(&self.b)),
             "/stop" => {
                 self.b.stop_agent(arg)?;
                 self.note(format!("Stopped {arg}"))
@@ -1537,6 +1550,7 @@ impl App {
     fn interrupt(&mut self) {
         self.feedback = Default::default();
         self.quota = None;
+        self.tasks = None;
         self.typing = None;
         let running = self.task.is_some() || self.question.is_some();
         if let Some(task) = self.task.take() {
@@ -1590,6 +1604,15 @@ impl App {
             return Ok(());
         }
         if self.question.is_some() && matches!(k.code, K::F(_)) {
+            return Ok(());
+        }
+        if let Some(tasks) = &mut self.tasks {
+            if tasks.empty() && k.code == K::Enter {
+                self.tasks = None;
+                self.library = Some(library::Library::new(&self.b, true, ""));
+            } else if !ctrl && tasks.key(k.code, &self.b) {
+                self.tasks = None;
+            }
             return Ok(());
         }
         if let Some(limits) = &mut self.quota {
@@ -2117,7 +2140,11 @@ mod tests {
         press(&mut a, K::Enter);
         assert_eq!(a.input, "/agent reviewer ");
         press(&mut a, K::F(2));
-        assert!(a.panel.as_ref().unwrap().0.starts_with("Tasks"));
+        assert!(a.tasks.as_ref().unwrap().empty());
+        press(&mut a, K::Enter);
+        assert!(a.tasks.is_none() && a.library.is_some());
+        press(&mut a, K::Esc);
+        assert_eq!(a.input, "/agent reviewer ");
     }
     #[test]
     fn update_notice_is_independent_of_chat_and_settings_control_startup_checks() {
@@ -2242,6 +2269,28 @@ mod tests {
             terminal.draw(|f| view::render(f, &mut a)).unwrap();
         }
     }
+    #[tokio::test]
+    async fn tasks_leave_chat_drafts_intact_and_yield_to_approval_prompts() {
+        let (_dir, mut a) = fixture();
+        a.task = Some(tokio::spawn(std::future::pending()));
+        a.insert("Draft");
+        press(&mut a, K::F(2));
+        assert!(screen(&mut a, 36, 25).contains("No runs yet"));
+        press(&mut a, K::F(2));
+        assert!(a.tasks.is_none() && a.input == "Draft");
+        a.command("/tasks".into()).unwrap();
+        let (reply, _rx) = oneshot::channel();
+        a.event(Event::Question {
+            prompt: "Approve?".into(),
+            approval: true,
+            choices: None,
+            reply,
+        });
+        assert!(a.tasks.is_none() && a.question.is_some());
+        a.interrupt();
+        assert_eq!(a.input, "Draft");
+    }
+
     #[tokio::test]
     async fn quota_is_independent_of_active_work_and_yields_to_questions() {
         let (_dir, mut a) = fixture();
