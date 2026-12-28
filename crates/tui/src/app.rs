@@ -327,7 +327,16 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
         )?;
         let mut last_title = None;
         let mut dirty = true;
+        let mut repaint_at = None;
         while !a.quit {
+            // A PTY can report the new width before its emulator has finished
+            // reflowing. Keep drawing during a drag, then invalidate the diff
+            // once more at the settled size so no unchanged cells go missing.
+            if repaint_at.is_some_and(|at| Instant::now() >= at) {
+                terminal.resize(terminal.size()?.into())?;
+                repaint_at = None;
+                dirty = true;
+            }
             dirty |= a.poll_updates();
             if let Some(quota) = &mut a.quota {
                 dirty |= quota.poll(&a.b.store);
@@ -407,11 +416,9 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
                         }
                     }
                     event::Event::Mouse(m) => a.mouse(m),
-                    // A streaming frame can observe the new PTY size before the
-                    // terminal finishes reflowing the old screen. Repaint on the
-                    // actual resize event even if auto-resize already ran.
-                    event::Event::Resize(w, h) => {
-                        terminal.resize(ratatui::layout::Rect::new(0, 0, w, h))?;
+                    event::Event::Resize(..) => {
+                        // draw() already autoresizes on the next frame.
+                        repaint_at = Some(Instant::now() + Duration::from_millis(80));
                     }
                     event::Event::Paste(text) => {
                         if let Some(tasks) = &mut a.tasks {
