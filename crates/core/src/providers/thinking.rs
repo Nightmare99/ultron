@@ -309,7 +309,14 @@ mod tests {
             first["reasoning_text"] = json!("Display this");
             first["reasoning_opaque"] = json!("signature-marker");
             respond(&listener, first, 200).await;
+            let rejected = respond(
+                &listener,
+                json!({"error":{"message":"Temporarily unavailable"}}),
+                400,
+            )
+            .await;
             let second = respond(&listener, json!({"content":"Done."}), 200).await;
+            assert_eq!(second, rejected);
             let turns = second["messages"].as_array().unwrap();
             let assistant = turns.iter().find(|m| m["role"] == "assistant").unwrap();
             assert_eq!(assistant["reasoning_opaque"], "signature-marker");

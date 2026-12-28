@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rig::{
     OneOrMany,
-    completion::{Message, Prompt},
+    completion::{CompletionError, Message, Prompt, PromptError},
     message::{AssistantContent, UserContent},
 };
 use serde::{Deserialize, Serialize};
@@ -314,7 +314,13 @@ impl Turn {
                 .with_history(history)
                 .max_turns(self.app.settings.max_turns)
                 .with_tool_concurrency(1)
-                .await?;
+                .await
+                .map_err(|e| match e {
+                    PromptError::CompletionError(CompletionError::ProviderError(message)) => {
+                        anyhow::Error::msg(message)
+                    }
+                    other => other.into(),
+                })?;
             checkpoint.lock().unwrap().apply(history);
             Ok(answer)
         })
@@ -493,10 +499,18 @@ impl Backend {
         let _lease = self.store.turn_lock(&self.session)?;
         let mut session = self.store.load_or_new(&self.session)?;
         let mut history = std::mem::take(&mut session.history);
-        *self.shared.context_tokens.lock().unwrap() = None;
+        *self.shared.context_tokens.lock().unwrap() = session
+            .context_tokens
+            .filter(|_| session.model == self.model);
         if input == "/compact" {
             let model = providers::Model::new(t.clone())?;
-            let summary = model.compact(&mut history, self.available(0), true).await?;
+            let summary = model
+                .compact(
+                    &mut history,
+                    self.measure_context(None, 0, 0).available(0),
+                    true,
+                )
+                .await?;
             session.history = history;
             session.context_tokens = None;
             self.store.save(&session)?;

@@ -405,6 +405,17 @@ fn catalogue(provider: &str, data: &V) -> Result<V> {
                 info[k] = value.clone()
             }
         }
+        if provider == "copilot" {
+            let limits = &m["capabilities"]["limits"];
+            for (key, field) in [
+                ("max_context_window_tokens", "context_window"),
+                ("max_prompt_tokens", "max_input_tokens"),
+            ] {
+                if let Some(n) = limits[key].as_u64().filter(|n| *n > 0) {
+                    info[field] = json!(n);
+                }
+            }
+        }
         models[name] = info;
     }
     ensure!(
@@ -537,6 +548,16 @@ pub async fn login(s: &Store, p: &str, tx: Sender, options: LoginOptions) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copilot_keeps_nested_context_and_prompt_limits() {
+        let data = json!({"data":[{"id":"claude-sonnet", "capabilities":{"type":"chat",
+            "limits":{"max_context_window_tokens":200000,"max_prompt_tokens":128000}}}]});
+        assert_eq!(
+            catalogue("copilot", &data).unwrap(),
+            json!({"claude-sonnet":{"context_window":200000,"max_input_tokens":128000}})
+        );
+    }
+
     #[test]
     fn chatgpt_uses_slug_and_its_own_visibility_rules() {
         let data = json!({"models":[

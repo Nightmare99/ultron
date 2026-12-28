@@ -1,5 +1,6 @@
 //! Rig drives the multi-turn/tool loop. Each completion consumes the provider
 //! SSE stream here so UI events and final Rig messages share one decoder.
+mod retry;
 mod thinking;
 use super::*;
 use eventsource_stream::Eventsource;
@@ -272,59 +273,7 @@ impl Model {
             body["parallel_tool_calls"] = json!(false);
             body["reasoning"]["context"] = json!("all_turns");
         }
-        // Save only the small optional settings for a pre-stream retry.
-        // Duplicating the entire history here could include several images.
-        let fallback = if !summary && self.turn.progress.is_none() {
-            let previous = match wire {
-                Responses => body["reasoning"].clone(),
-                Google => body["request"]["generationConfig"].clone(),
-                _ => V::Null,
-            };
-            if thinking::request(wire, &self.name, info, &mut body) {
-                req.try_clone().map(|req| (req, previous))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let mut res = req.json(&body).send().await?;
-        if matches!(res.status().as_u16(), 400 | 403 | 422)
-            && let Some((fallback, previous)) = fallback
-        {
-            let status = res.status();
-            let msg = res.text().await.unwrap_or_default().to_ascii_lowercase();
-            if compaction::overflow(&msg) {
-                bail!("Provider context length exceeded ({status})")
-            }
-            ensure!(
-                ["summary", "summaries", "thinking", "thoughts"]
-                    .iter()
-                    .any(|word| msg.contains(word)),
-                "Provider rejected request ({status})"
-            );
-            let (parent, key) = match wire {
-                Responses => (&mut body, "reasoning"),
-                Google => (&mut body["request"], "generationConfig"),
-                Claude => (&mut body, "thinking"),
-                Chat => unreachable!(),
-            };
-            if previous.is_null() {
-                parent.as_object_mut().unwrap().remove(key);
-            } else {
-                parent[key] = previous;
-            }
-            res = fallback.json(&body).send().await?;
-        }
-        if matches!(res.status().as_u16(), 400 | 413 | 422) {
-            let status = res.status();
-            let error = res.text().await.unwrap_or_default();
-            if status.as_u16() == 413 || compaction::overflow(&error) {
-                bail!("Provider context length exceeded ({status})")
-            }
-            bail!("Provider rejected request ({status})")
-        }
-        let res = res.error_for_status()?;
+        let res = self.open_stream(req, body, wire, info, summary).await?;
         let mut stream = res.bytes_stream().eventsource();
         let mut response = Decoder::default();
         while let Some(event) = stream.next().await {

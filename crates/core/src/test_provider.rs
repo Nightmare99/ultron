@@ -41,7 +41,11 @@ pub(super) async fn respond(listener: &TcpListener, delta: V, status: u16) -> V 
     stream.read_exact(&mut buf).await.unwrap();
     let req = serde_json::from_slice(&buf).unwrap();
     let frame = json!({"choices":[{"finish_reason":if delta["tool_calls"].is_array(){"tool_calls"}else{"stop"},"delta":delta}]});
-    let s = format!("data: {frame}\n\ndata: [DONE]\n\n");
+    let s = if status >= 400 {
+        delta.to_string()
+    } else {
+        format!("data: {frame}\n\ndata: [DONE]\n\n")
+    };
     let response = format!(
         "HTTP/1.1 {status} Test\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{s}",
         s.len()

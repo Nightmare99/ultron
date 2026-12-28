@@ -63,6 +63,8 @@ The provider adapter consumes SSE while fulfilling Rig's completion request. Rig
 
 Render `Event::Notification(level, markdown)` once. System notices remain separate. `Event::Compaction` carries segment and merge counts followed by the number of messages summarized and retained. Keep the progress display transient and reset it on cancellation or error.
 
+Before the response stream begins, transient HTTP failures can repeat the current serialized completion request. The main turn emits `Event::Notice` with the reason and delay. Keep the same turn alive through the delay. Calling `Backend::interrupt()` cancels the wait. The backend handles context overflow separately and preserves the existing retry for unsupported thinking options.
+
 The backend loads scoped AGENTS files at the start of each turn and on file-tool access. Their contents enter the system context separately from the persisted transcript. Frontends should handle approval requests for parent directories like other external file approvals.
 
-`Backend::context_usage(&session)` returns the current context measurement. Use `Event::Context` to update a live gauge. If `history_bytes` is set, the capacity and usage refer to the fallback history byte budget. For known models the units are tokens. Show an estimate when `estimated` is true. Refresh on session and model changes.
+`Backend::context_usage(&session)` returns the current context measurement. Use `Event::Context` to update a live gauge. If `history_bytes` is set, the capacity and usage refer to the fallback history byte budget. For known models the units are tokens. Show an estimate when `estimated` is true. Divide by the full `capacity` for the meter. `compact_percent` is the effective percentage used to trigger compaction before a request, including the history fallback and any lower prompt ceiling. Refresh on session and model changes. Preserve live measurements while a settings view is open.

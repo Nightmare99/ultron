@@ -128,7 +128,19 @@ pub struct ContextUsage {
 impl ContextUsage {
     pub fn remaining_percent(self) -> u8 {
         let free = self.capacity.saturating_sub(self.used);
-        ((free as u128 * 100 + self.capacity as u128 / 2) / (self.capacity.max(1) as u128)) as u8
+        let rounded =
+            ((free as u128 * 100 + self.capacity as u128 / 2) / self.capacity.max(1) as u128) as u8;
+        rounded.max(u8::from(free > 0))
+    }
+    fn threshold(self) -> usize {
+        ((self.capacity as u128 * self.compact_percent as u128 / 100) as usize).max(1)
+    }
+    pub(super) fn available(self, overhead: usize) -> usize {
+        if self.history_bytes {
+            self.threshold()
+        } else {
+            self.threshold().saturating_mul(3).saturating_sub(overhead)
+        }
     }
 }
 impl Backend {
@@ -144,13 +156,30 @@ impl Backend {
         history: usize,
         fixed: usize,
     ) -> ContextUsage {
-        if let Some(window) = self.window() {
+        let mut percent = self.settings.compact_percent.clamp(50, 99) as u8;
+        let window = self
+            .options()
+            .max_input_tokens
+            .filter(|n| *n > 0)
+            .map(|n| n as u64)
+            .or_else(|| {
+                let info = self.store.model_info(self.target());
+                let limit = |key: &str| info[key].as_u64().filter(|n| *n > 0);
+                let input = limit("max_input_tokens").or_else(|| limit("input_token_limit"));
+                let window = limit("context_window").or(input)?;
+                // Copilot can accept fewer prompt tokens than the full window.
+                if let Some(cap) = input.filter(|n| *n < window) {
+                    percent = percent.min((cap.saturating_mul(100) / window).max(1) as u8);
+                }
+                Some(window)
+            });
+        if let Some(capacity) = window {
             ContextUsage {
                 used: reported.unwrap_or_else(|| history.saturating_add(fixed).div_ceil(3) as u64),
-                capacity: window as u64,
+                capacity,
                 estimated: reported.is_none() && (history > 0 || fixed > 0),
                 history_bytes: false,
-                compact_percent: self.settings.compact_percent.clamp(50, 99) as u8,
+                compact_percent: percent,
             }
         } else {
             ContextUsage {
@@ -158,33 +187,17 @@ impl Backend {
                 capacity: self.settings.compact_bytes.max(1) as u64,
                 estimated: false,
                 history_bytes: true,
-                compact_percent: 100,
+                compact_percent: percent,
             }
         }
     }
-    fn window(&self) -> Option<usize> {
-        self.options()
-            .max_input_tokens
-            .or_else(|| {
-                let info = self.store.model_info(self.target());
-                ["max_input_tokens", "context_window", "input_token_limit"]
-                    .iter()
-                    .find_map(|k| info[k].as_u64().map(|n| n as usize))
-            })
-            .filter(|n| *n > 0)
-    }
     fn chunk_size(&self) -> usize {
-        self.window()
-            .map_or(36000, |n| n.saturating_mul(3) / 2)
-            .clamp(512, 150000)
-    }
-    pub(super) fn available(&self, overhead: usize) -> usize {
-        self.window().map_or(self.settings.compact_bytes, |n| {
-            (n.saturating_mul(3)
-                .saturating_mul(self.settings.compact_percent.clamp(50, 99))
-                / 100)
-                .saturating_sub(overhead)
-        })
+        let usage = self.measure_context(None, 0, 0);
+        if usage.history_bytes {
+            36000
+        } else {
+            (usage.available(0) / 2).clamp(512, 150000)
+        }
     }
 }
 
@@ -342,9 +355,6 @@ impl providers::Model {
     ) -> Result<String> {
         ensure!(!h.is_empty(), "No conversation to compact");
         clean(h);
-        if !manual && size(h) <= budget {
-            return Ok(String::new());
-        }
         let turn = &self.turn;
         let keep = turn.app.settings.keep_recent_turns.clamp(1, 20);
         // Start the tail on a user turn, never in the middle of a tool exchange.
@@ -441,9 +451,17 @@ impl providers::Model {
             + serde_json::to_vec(&r.tools)?.len()
             + r.preamble.as_ref().map_or(0, String::len);
         let app = &self.turn.app;
-        let available = app.available(fixed);
-        let mut room = available;
         let before = size(&history);
+        let budget = app.measure_context(None, before, fixed);
+        let available = budget.available(fixed);
+        let mut room = available;
+        // Consume only the main conversation's last measured usage. The byte
+        // estimate can undercount dense code, tool results and cached tokens.
+        let reported = if self.turn.progress.is_none() {
+            app.shared.context_tokens.lock().unwrap().take()
+        } else {
+            None
+        };
         let mut pictures = Vec::new();
         for data in attachments {
             let small = retry || room < 14000 || available < attachments.len() * 6144 + 2048;
@@ -468,7 +486,9 @@ impl providers::Model {
         if retry {
             room = room.min((before / 2).max(2048));
         }
-        if before > room {
+        let measured_full =
+            !budget.history_bytes && reported.is_some_and(|n| n >= budget.threshold() as u64);
+        if before >= room || measured_full {
             self.compact(&mut history, room, false).await?;
             ensure!(
                 size(&history) <= room,
@@ -527,6 +547,55 @@ mod tests {
         assert_eq!(b.context_usage(&s).remaining_percent(), 100);
     }
 
+    #[tokio::test]
+    async fn gauge_and_trigger_share_the_same_budget() {
+        let (_dir, mut b, _) = setup().await;
+        b.settings.compact_bytes = 10000;
+        let c = b.measure_context(None, 8000, 1200);
+        assert!(c.history_bytes);
+        assert_eq!((c.remaining_percent(), c.available(1200)), (20, 8000));
+        b.model = "copilot:test".into();
+        write(
+            &b.store.home.join("copilot.json"),
+            &json!({"models":{"test":{
+                "context_window":200000, "max_input_tokens":128000
+            }}}),
+        )
+        .unwrap();
+        let c = b.measure_context(Some(128000), 0, 0);
+        assert_eq!(
+            (c.capacity, c.remaining_percent(), c.compact_percent),
+            (200000, 36, 64)
+        );
+        assert_eq!(c.available(1200), 128000 * 3 - 1200);
+        assert_eq!(b.measure_context(Some(199999), 0, 0).remaining_percent(), 1);
+    }
+
+    #[tokio::test]
+    async fn reported_usage_triggers_compaction_even_when_history_estimate_is_low() {
+        let (_dir, mut b, server) = setup().await;
+        b.settings
+            .options
+            .get_mut(&b.model)
+            .unwrap()
+            .max_input_tokens = Some(100000);
+        let mut s = b.store.load_or_new(&b.session).unwrap();
+        s.model = b.model.clone();
+        s.context_tokens = Some(80000);
+        s.history = vec![Message::user("First goal"), Message::assistant("Ready")];
+        b.store.save(&s).unwrap();
+        let mock = tokio::spawn(async move {
+            let summary = respond(&server, json!({"content":"Goal retained"}), 200).await;
+            assert!(summary["tools"].is_null() && summary.to_string().contains("First goal"));
+            let main = respond(&server, json!({"content":"Done"}), 200).await;
+            assert!(main.to_string().contains("Goal retained"));
+            assert!(main.to_string().contains("Continue"));
+        });
+        let (tx, _rx) = channel();
+        assert_eq!(b.turn("Continue".into(), None, tx).await.unwrap(), "Done");
+        mock.await.unwrap();
+    }
+
     #[test]
     fn chunks_bound_bytes_and_keep_both_ends() {
         let text = format!("begin{}end", "界".repeat(500));
@@ -544,7 +613,7 @@ mod tests {
         image::DynamicImage::new_rgb8(2000, 1000)
             .save(dir.path().join("picture.png"))
             .unwrap();
-        b.settings.compact_bytes = 16000;
+        b.settings.compact_bytes = 20000;
         let mut s = b.store.load_or_new(&b.session).unwrap();
         s.history = vec![
             Message::user("Earlier goal"),
@@ -664,10 +733,13 @@ mod tests {
         )
         .unwrap();
         let (tx, _rx) = channel();
-        let (summary, request) = tokio::join!(
-            b.turn("/compact".into(), None, tx),
-            respond(&server, V::Null, 500)
-        );
+        let (summary, request) = tokio::join!(b.turn("/compact".into(), None, tx), async {
+            let first = respond(&server, V::Null, 500).await;
+            for _ in 0..2 {
+                assert_eq!(respond(&server, V::Null, 500).await, first);
+            }
+            first
+        });
         assert!(!request.to_string().contains("DO_NOT_SEND"));
         let summary = summary.unwrap();
         assert!(
