@@ -3,6 +3,50 @@
 use super::*;
 use reqwest::{RequestBuilder, Response, header::RETRY_AFTER};
 
+// Only touch the image blocks Ultron encoded. Tool text, pasted data URIs
+// in prose and signed assistant fields must be replayed byte for byte.
+fn image_urls(wire: Wire, body: &mut V) -> impl Iterator<Item = &mut V> {
+    let key = if wire == Responses {
+        "input"
+    } else {
+        "messages"
+    };
+    body.get_mut(key)
+        .and_then(V::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter(|m| m["role"] == "user")
+        .flat_map(|m| {
+            m.get_mut("content")
+                .and_then(V::as_array_mut)
+                .into_iter()
+                .flatten()
+        })
+        .filter_map(|block| match block["type"].as_str()? {
+            "image_url" => block.pointer_mut("/image_url/url"),
+            "input_image" => block.get_mut("image_url"),
+            _ => None,
+        })
+        .filter(|url| url.as_str().is_some_and(|s| s.starts_with(PNG_PREFIX)))
+}
+
+const PNG_PREFIX: &str = "data:image/png;base64,";
+
+fn shrink_previews(wire: Wire, body: &mut V) -> Result<bool> {
+    let mut changed = false;
+    for url in image_urls(wire, body) {
+        let Some(data) = url.as_str().and_then(|s| s.strip_prefix(PNG_PREFIX)) else {
+            continue;
+        };
+        let (_, preview) = vision::prepare(&STANDARD.decode(data)?, 384)?;
+        if preview.len() < data.len() {
+            *url = V::String(format!("{PNG_PREFIX}{preview}"));
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 fn retries(provider: &str, status: u16, reason: &str) -> u8 {
     if matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529) {
         return 2;
@@ -10,17 +54,17 @@ fn retries(provider: &str, status: u16, reason: &str) -> u8 {
     if status != 400 || compaction::overflow(reason) {
         return 0;
     }
+    let reason = reason.replace(['_', '-'], " ");
     let has = |words: &[&str]| words.iter().any(|word| reason.contains(word));
     if has(&[
         "temporarily",
         "try again",
         "overload",
-        "server_error",
-        "internal server error",
+        "server error",
         "service unavailable",
         "upstream timeout",
         "timed out",
-        "rate_limit",
+        "rate limit",
     ]) {
         return 2;
     }
@@ -32,7 +76,6 @@ fn retries(provider: &str, status: u16, reason: &str) -> u8 {
             "unsupported",
             "not supported",
             "not found",
-            "not_found",
             "not available",
             "not enabled",
             "not allowed",
@@ -139,10 +182,16 @@ impl Model {
         } else {
             None
         };
+        let vision = self.provider == "copilot" && image_urls(wire, &mut body).next().is_some();
+        let req = if vision {
+            req.header("Copilot-Vision-Request", "true")
+        } else {
+            req
+        };
         let mut request = req.json(&body);
         let mut attempt = 0;
         loop {
-            let next = request.try_clone();
+            let mut next = request.try_clone();
             let (reason, wait) = match request.send().await {
                 Ok(res) if res.status().is_success() => return Ok(res),
                 Ok(mut res) => {
@@ -185,7 +234,20 @@ impl Model {
                         request = next.context("Cannot rebuild provider request")?.json(&body);
                         continue;
                     }
-                    let limit = retries(&self.provider, code, &lower);
+                    let mut limit = retries(&self.provider, code, &lower);
+                    let image_size_error = lower.contains("image")
+                        && ["too large", "exceed", "dimensions", "size limit"]
+                            .iter()
+                            .any(|s| lower.contains(s));
+                    let smaller = vision
+                        && attempt == 0
+                        && matches!(code, 400 | 422)
+                        && (limit == 1 || image_size_error)
+                        && shrink_previews(wire, &mut body)?;
+                    if smaller {
+                        next = next.map(|r| r.json(&body));
+                        limit = 1;
+                    }
                     let Some(wait) = delay(attempt, after).filter(|_| attempt < limit) else {
                         let cooldown = after
                             .filter(|_| limit > 0)
@@ -197,7 +259,12 @@ impl Model {
                             diagnostic(&raw)
                         )
                     };
-                    (status.to_string(), wait)
+                    let reason = if smaller {
+                        format!("{status} · smaller image preview")
+                    } else {
+                        status.to_string()
+                    };
+                    (reason, wait)
                 }
                 Err(e) if (e.is_timeout() || e.is_connect()) && attempt < 2 => {
                     let reason = if e.is_timeout() {
@@ -242,6 +309,7 @@ mod tests {
             "unknown model",
             "context_length_exceeded",
             "unsupported value",
+            "model_not_supported",
         ] {
             assert_eq!(retries("copilot", 400, message), 0);
         }
@@ -252,13 +320,8 @@ mod tests {
         assert_eq!(delay(0, Some(120)), None);
     }
 
-    #[tokio::test]
-    async fn opaque_copilot_rejection_retries_only_once() {
-        let (_dir, mut app, listener) = setup().await;
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        app.model = "copilot:claude-sonnet-5.6".into();
-        let (tx, mut rx) = channel();
-        let model = Model::new(Turn {
+    fn copilot_model(app: Backend, tx: Sender) -> Model {
+        Model::new(Turn {
             app,
             tx,
             id: id(),
@@ -269,17 +332,83 @@ mod tests {
             guidance: Default::default(),
             cancel: CancellationToken::new(),
         })
-        .unwrap();
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn copilot_vision_retries_an_opaque_400_with_a_smaller_image_and_identical_tool_state() {
+        let (_dir, mut app, listener) = setup().await;
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        app.model = "copilot:claude-sonnet-5.6".into();
+        let (tx, mut rx) = channel();
+        let model = copilot_model(app, tx);
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1024, 512)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let image = format!("{PNG_PREFIX}{}", STANDARD.encode(bytes.into_inner()));
+        let body = json!({"messages":[
+            {"role":"assistant","reasoning_opaque":"signed","tool_calls":[{"id":"inspect"}]},
+            {"role":"tool","tool_call_id":"inspect","content":"Image ready"},
+            {"role":"user","content":[{"type":"image_url","image_url":{"url":image}}]}
+        ]});
+        let server = async {
+            let (first, headers) =
+                respond_with_headers(&listener, json!({"error":{"message":"Bad Request"}}), 400)
+                    .await;
+            assert_eq!(first, body);
+            let (second, repeated) =
+                respond_with_headers(&listener, json!({"content":"Success"}), 200).await;
+            for h in [headers, repeated] {
+                assert!(h.contains("copilot-vision-request: true"));
+            }
+            assert_eq!(first["messages"][0], second["messages"][0]);
+            assert_eq!(first["messages"][1], second["messages"][1]);
+            let uri = second["messages"][2]["content"][0]["image_url"]["url"]
+                .as_str()
+                .unwrap();
+            let preview = image::load_from_memory(
+                &STANDARD
+                    .decode(uri.strip_prefix(PNG_PREFIX).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!((preview.width(), preview.height()), (384, 192));
+        };
+        let req = reqwest::Client::new().post(url);
+        let (response, ()) = tokio::join!(
+            model.open_stream(req, body.clone(), Chat, &V::Null, false),
+            server
+        );
+        assert_eq!(response.unwrap().status(), 200);
+        assert!(matches!(rx.try_recv(),Ok(Event::Notice(text)) if text.contains("smaller image")));
+        let mut input =
+            json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":image}]}]});
+        assert!(shrink_previews(Responses, &mut input).unwrap());
+        assert_ne!(input["input"][0]["content"][0]["image_url"], image);
+    }
+
+    #[tokio::test]
+    async fn opaque_copilot_rejection_retries_only_once() {
+        let (_dir, mut app, listener) = setup().await;
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        app.model = "copilot:claude-sonnet-5.6".into();
+        let (tx, mut rx) = channel();
+        let model = copilot_model(app, tx);
         let req = reqwest::Client::new()
             .post(url)
             .timeout(Duration::from_secs(3));
         let body = json!({"model":model.name,"messages":[{"role":"user","content":"hello"}]});
         let server = async {
             for _ in 0..2 {
-                assert_eq!(
-                    respond(&listener, json!({"error":{"message":"Bad Request"}}), 400).await,
-                    body
-                );
+                let (actual, headers) = respond_with_headers(
+                    &listener,
+                    json!({"error":{"message":"Bad Request"}}),
+                    400,
+                )
+                .await;
+                assert_eq!(actual, body);
+                assert!(!headers.contains("copilot-vision-request"));
             }
         };
         let (result, ()) = tokio::join!(

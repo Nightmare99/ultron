@@ -21,6 +21,14 @@ pub(super) async fn setup() -> (tempfile::TempDir, Backend, TcpListener) {
     (dir, app, listener)
 }
 pub(super) async fn respond(listener: &TcpListener, delta: V, status: u16) -> V {
+    respond_with_headers(listener, delta, status).await.0
+}
+pub(super) async fn respond_with_headers(
+    listener: &TcpListener,
+    delta: V,
+    status: u16,
+) -> (V, String) {
+    let mut headers = String::new();
     let (socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
         .await
         .unwrap()
@@ -33,6 +41,7 @@ pub(super) async fn respond(listener: &TcpListener, delta: V, status: u16) -> V 
         if line == "\r\n" {
             break;
         }
+        headers.push_str(&line.to_ascii_lowercase());
         if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
             len = v.trim().parse().unwrap();
         }
@@ -55,7 +64,7 @@ pub(super) async fn respond(listener: &TcpListener, delta: V, status: u16) -> V 
         .write_all(response.as_bytes())
         .await
         .unwrap();
-    req
+    (req, headers)
 }
 pub(super) fn call(id: &str, name: &str, args: V) -> V {
     json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]})
