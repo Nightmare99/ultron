@@ -28,6 +28,14 @@ pub(super) async fn respond_with_headers(
     delta: V,
     status: u16,
 ) -> (V, String) {
+    respond_with_usage(listener, delta, status, V::Null).await
+}
+pub(super) async fn respond_with_usage(
+    listener: &TcpListener,
+    delta: V,
+    status: u16,
+    usage: V,
+) -> (V, String) {
     let mut headers = String::new();
     let (socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
         .await
@@ -49,7 +57,7 @@ pub(super) async fn respond_with_headers(
     let mut buf = vec![0; len];
     stream.read_exact(&mut buf).await.unwrap();
     let req = serde_json::from_slice(&buf).unwrap();
-    let frame = json!({"choices":[{"finish_reason":if delta["tool_calls"].is_array(){"tool_calls"}else{"stop"},"delta":delta}]});
+    let frame = json!({"usage":usage,"choices":[{"finish_reason":if delta["tool_calls"].is_array(){"tool_calls"}else{"stop"},"delta":delta}]});
     let s = if status >= 400 {
         delta.to_string()
     } else {

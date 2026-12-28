@@ -276,8 +276,27 @@ impl Model {
                             .filter(|_| limit > 0)
                             .map(|s| format!(" · retry after {s}s"))
                             .unwrap_or_default();
+                        let mut detail = String::new();
+                        if code == 400 && self.provider == "copilot" && !summary {
+                            if self.checkpoint.lock().unwrap().reduced {
+                                detail.push_str(" · smaller request also rejected");
+                            }
+                            if let Some(id) = res
+                                .headers()
+                                .get("x-github-request-id")
+                                .and_then(|h| h.to_str().ok())
+                                .filter(|id| {
+                                    (1..=80).contains(&id.len())
+                                        && id.bytes().all(|b| {
+                                            b.is_ascii_hexdigit() || matches!(b, b':' | b'-')
+                                        })
+                                })
+                            {
+                                detail.push_str(&format!(" · request {id}"));
+                            }
+                        }
                         bail!(
-                            "{} rejected request ({status}){}{cooldown}",
+                            "{} rejected request ({status}){}{cooldown}{detail}",
                             self.provider,
                             diagnostic(&raw)
                         )
@@ -444,6 +463,10 @@ mod tests {
             );
             let error = result.unwrap_err();
             assert_eq!(error.is::<LongRequest>(), !second);
+            assert_eq!(
+                error.to_string().contains("smaller request also rejected"),
+                second
+            );
             assert!(error.to_string().contains("400"));
         }
     }

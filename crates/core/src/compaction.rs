@@ -655,6 +655,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_tool_results_can_cross_the_trigger_between_inferences() {
+        let (dir, mut b, server) = setup().await;
+        b.settings
+            .options
+            .get_mut(&b.model)
+            .unwrap()
+            .max_input_tokens = Some(100000);
+        fs::write(
+            dir.path().join("book.txt"),
+            format!("start\n{}end", ("a".repeat(110) + "\n").repeat(185)),
+        )
+        .unwrap();
+        let (tx, _rx) = channel();
+        let mock = async {
+            let tool = call("inspect", "read_file", json!({"file_path":"book.txt"}));
+            respond_with_usage(
+                &server,
+                tool,
+                200,
+                json!({"prompt_tokens":78900,"completion_tokens":100}),
+            )
+            .await;
+            let summary = respond(&server, json!({"content":"Review book.txt"}), 200).await;
+            assert!(summary["tools"].is_null());
+            let main = respond(&server, json!({"content":"Checked"}), 200).await;
+            let messages = main["messages"].as_array().unwrap();
+            let result = messages.last().unwrap();
+            assert_eq!(
+                messages[messages.len() - 2]["tool_calls"][0]["id"],
+                "inspect"
+            );
+            assert_eq!(result["tool_call_id"], "inspect");
+            let text = result["content"].as_str().unwrap();
+            assert!(text.contains("start") && text.contains(MARK) && text.contains("end"));
+        };
+        let (reply, ()) = tokio::join!(b.turn("Review book.txt".into(), None, tx), mock);
+        assert_eq!(reply.unwrap(), "Checked");
+    }
+
+    #[tokio::test]
     async fn projection_reserves_new_images_before_the_reported_count_hits_the_trigger() {
         let (_dir, mut b, server) = setup().await;
         b.settings

@@ -154,6 +154,10 @@ impl Model {
         mut r: CompletionRequest,
         summary: bool,
     ) -> Result<CompletionResponse<()>> {
+        // Compaction itself can consume the remainder of a child's budget.
+        if let Some(progress) = &self.turn.progress {
+            progress.lock().unwrap().check()?;
+        }
         let app = &self.turn.app;
         let p = self.provider.as_str();
         let options = app.options();
