@@ -280,11 +280,8 @@ impl Editor {
                 }
             }
             Mode::List => {
-                s.model = self
-                    .items
-                    .get(self.selected)
-                    .context("Select a model")?
-                    .clone()
+                b.select_model(self.items.get(self.selected).context("Select a model")?)?;
+                return Ok(Action::Changed);
             }
             Mode::Model => {
                 let provider = &v[0];
@@ -412,7 +409,8 @@ impl Editor {
             let inspect = self.mode == Mode::List
                 && (matches!(k.code, K::Char('/' | 'e' | 't'))
                     || self.filter.is_some() && matches!(k.code, K::Char(_) | K::Backspace));
-            if !browse && !inspect {
+            let switch = self.mode == Mode::List && !self.setup() && k.code == K::Enter;
+            if !browse && !inspect && !switch {
                 return Action::Stay;
             }
         }
@@ -844,6 +842,25 @@ impl Editor {
             },
             if self.error.is_empty() { SUB } else { RED },
         );
+        if busy && self.mode == Mode::List {
+            draw(
+                f,
+                x + 1,
+                area.bottom() - 1,
+                w - 2,
+                shortcuts(
+                    w - 2,
+                    &[
+                        "Enter  Switch next turn    e  Inspect    /  Filter    Esc  Back",
+                        "Enter switch next turn   e inspect   Esc back",
+                        "Enter next model   Esc back",
+                        "↵ next   Esc",
+                    ],
+                ),
+                c,
+            );
+            return;
+        }
         if busy && self.mode != Mode::Appearance {
             crate::view::running_hint(f, x + 1, area.bottom() - 1, w - 2, list);
             return;

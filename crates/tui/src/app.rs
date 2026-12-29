@@ -167,6 +167,8 @@ pub struct App {
     pub panel: Option<(String, String)>,
     pub loop_goal: Option<String>,
     pub pending: VecDeque<String>,
+    pub running_model: Option<String>,
+    deferred: Vec<String>,
     accepting: bool,
     account_task: bool,
     pub elapsed: Instant,
@@ -252,6 +254,8 @@ fn build_app(b: Backend, no_motion: bool) -> Result<App> {
         panel: None,
         loop_goal: None,
         pending: Default::default(),
+        running_model: None,
+        deferred: vec![],
         accepting: false,
         account_task: false,
         elapsed: Instant::now(),
@@ -871,7 +875,9 @@ impl App {
                 self.task = None;
                 self.accepting = false;
                 let account_task = std::mem::take(&mut self.account_task);
-                let pending = self.b.take_pending();
+                self.running_model = None;
+                let mut pending = self.b.take_pending();
+                pending.append(&mut self.deferred);
                 self.pending.clear();
                 let _ = self.refresh_context();
                 self.streaming = false;
@@ -924,6 +930,7 @@ impl App {
     fn launch(&mut self, text: String) {
         self.typing = None;
         self.account_task = super::login(&text).is_some() || text.starts_with("/refresh ");
+        self.running_model = (!self.account_task).then(|| self.b.model.clone());
         self.accepting = !self.account_task && !text.starts_with('/');
         self.scroll = 0;
         self.elapsed = Instant::now();
@@ -947,6 +954,22 @@ impl App {
             }
             run.await;
         }));
+    }
+    pub fn switching(&self) -> bool {
+        self.running_model
+            .as_ref()
+            .is_some_and(|name| name != &self.b.model)
+    }
+    fn model_changed(&mut self, old: String) {
+        if self.b.model != old && self.task.is_some() {
+            self.running_model.get_or_insert(old);
+            let message = if self.switching() {
+                format!("Next turn · {}", self.b.model)
+            } else {
+                format!("Staying on {}", self.b.model)
+            };
+            self.toast = Some((Instant::now(), message));
+        }
     }
     fn refresh_context(&mut self) -> Result<()> {
         if self.task.is_some() {
@@ -1314,7 +1337,7 @@ impl App {
             "/tasks" | "/todos" | "/agents" | "/skills" | "/steer" | "/stop" | "/logs"
             | "/usage" | "/cost" | "/quota" | "/updates" | "/changes" | "/settings" | "/config"
             | "/help" | "/transcript" | "/memories" | "/theme" | "/motion" | "/history" => true,
-            "/model" => matches!(arg, "" | "edit"),
+            "/model" => arg.trim() != "add",
             "/models" | "/appearance" | "/effort" | "/resume" | "/restore" | "/agent"
             | "/workflow" | "/import" => arg.is_empty(),
             "/loop" => arg == "off",
@@ -1396,11 +1419,13 @@ impl App {
                 });
             }
             "/model" => {
-                self.b.model = arg.into();
-                self.b.settings.model = arg.into();
+                let old = self.b.model.clone();
+                self.b.select_model(arg)?;
+                self.model_changed(old);
                 self.refresh_context()?;
-                s.configure(&self.b.settings)?;
-                self.note(format!("Using {arg}"))
+                if self.task.is_none() {
+                    self.note(format!("Using {arg}"));
+                }
             }
             "/theme" => {
                 anyhow::ensure!(view::color(arg).is_some(), "Choose a theme or #RRGGBB");
@@ -1590,6 +1615,7 @@ impl App {
         self.feedback = Default::default();
         self.quota = None;
         self.tasks = None;
+        self.running_model = None;
         self.typing = None;
         let running = self.task.is_some() || self.question.is_some();
         if let Some(task) = self.task.take() {
@@ -1624,6 +1650,10 @@ impl App {
         }
         if self.composer.preview() {
             self.composer = Composer::Write;
+        }
+        if !self.deferred.is_empty() {
+            let queued = std::mem::take(&mut self.deferred).join("\n\n");
+            self.insert(&queued);
         }
         self.note("Interrupted".into());
     }
@@ -1721,10 +1751,12 @@ impl App {
     }
     fn edit_input(&mut self, mut k: KeyEvent, ctrl: bool, alt: bool) -> Result<()> {
         if let Some(e) = &mut self.editor {
+            let old = self.b.model.clone();
             match e.key(&mut self.b, k, self.task.is_some()) {
                 Action::Close => self.editor = None,
                 Action::Changed => {
                     self.editor = None;
+                    self.model_changed(old);
                     self.refresh_context()?;
                     self.motion = self.b.settings.motion && !self.reduced;
                     self.feedback = Default::default();
@@ -2001,7 +2033,13 @@ impl App {
                     if self.accepting && !text.starts_with(['/', '$']) && self.png.is_none() {
                         self.record_input(&text)?;
                         self.pending.push_back(text.clone());
-                        self.b.queue_followup(text);
+                        // Follow-ups submitted after switching must not enter
+                        // a tool round on the old provider.
+                        if self.switching() || !self.deferred.is_empty() {
+                            self.deferred.push(text);
+                        } else {
+                            self.b.queue_followup(text);
+                        }
                         self.set(String::new());
                         self.composer = Composer::Compact;
                         return Ok(());
@@ -2377,9 +2415,9 @@ mod tests {
         a.insert("Keep this draft");
         press(&mut a, K::F(7));
         press(&mut a, K::Down);
-        for k in [K::Enter, K::Char('r'), K::Char('d'), K::Char('y')] {
+        for k in [K::Char('a'), K::Char('r'), K::Char('d'), K::Char('y')] {
             press(&mut a, k);
-            assert!(screen(&mut a, 64, 18).contains("read only"));
+            assert!(screen(&mut a, 64, 18).contains("switch next turn"));
         }
         assert_eq!(a.b.model, "ollama:fixture");
         press(&mut a, K::Char('e'));
@@ -2422,7 +2460,7 @@ mod tests {
         assert!(a.preferences.is_some());
         press(&mut a, K::Esc);
         for cmd in [
-            "/model other",
+            "/model add",
             "/compact",
             "/fork copy",
             "/refresh copilot",
@@ -2449,6 +2487,39 @@ mod tests {
         a.event(Event::Done(Ok("done".into())));
         press(&mut a, K::Enter);
         assert_eq!(a.b.model, "other");
+    }
+
+    #[tokio::test]
+    async fn switching_defers_new_input_and_preserves_the_current_turn() {
+        let (_dir, mut a) = fixture();
+        a.command("/model ollama:alpha".into()).unwrap();
+        a.b.settings
+            .models
+            .insert("second".into(), "ollama:beta".into());
+        a.b.store.configure(&a.b.settings).unwrap();
+        let active = a.b.clone();
+        a.task = Some(tokio::spawn(std::future::pending()));
+        a.running_model = Some(active.model.clone());
+        a.accepting = true;
+        let id = a.task.as_ref().unwrap().id();
+        a.insert("unsent");
+        press(&mut a, K::F(7));
+        press(&mut a, K::Down);
+        press(&mut a, K::Enter);
+        assert!(a.switching() && a.input == "unsent");
+        assert_eq!(a.b.target(), "ollama:beta");
+        assert_eq!(active.target(), "ollama:alpha");
+        assert_eq!(a.b.store.settings().unwrap().model, "second");
+        assert_eq!(a.task.as_ref().unwrap().id(), id);
+        assert!(screen(&mut a, 90, 25).contains("→ second"));
+        press(&mut a, K::Enter);
+        assert!(active.take_pending().is_empty());
+        assert_eq!(a.deferred, ["unsent"]);
+        a.set("/model ollama:alpha".into());
+        press(&mut a, K::Enter);
+        assert!(!a.switching());
+        a.interrupt();
+        assert_eq!(a.input, "unsent");
     }
 
     #[test]

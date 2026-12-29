@@ -450,6 +450,22 @@ impl Backend {
                     )
             })
     }
+    /// Change the default for future turns. A running clone retains its
+    /// provider, tool state, credentials and token accounting until it finishes.
+    pub fn select_model(&mut self, name: &str) -> Result<()> {
+        ensure!(
+            self.valid_model_choice(name),
+            "Choose a configured model or provider:model"
+        );
+        let mut settings = self.store.settings()?;
+        settings.model = name.into();
+        self.store.configure(&settings)?;
+        let previous = logging::identifier(self.target());
+        self.settings = settings;
+        self.model = name.into();
+        self.log("INFO", &format!("model.select previous={previous}"));
+        Ok(())
+    }
     pub fn models(&self) -> Vec<String> {
         let mut names = self.store.models();
         names.extend(self.settings.models.keys().cloned());

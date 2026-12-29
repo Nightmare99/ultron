@@ -1225,7 +1225,15 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
     } else {
         format!("{left}   ·   {}", a.title)
     };
-    let model = if !a.b.has_model() {
+    let model = if a.switching() {
+        let running = a.running_model.as_deref().unwrap_or_default();
+        let room = width - width / 3;
+        if running.width() + 3 + a.b.model.width() <= room as usize {
+            format!("{running} → {}", a.b.model)
+        } else {
+            format!("Next {}", elide(&a.b.model, room.saturating_sub(5)))
+        }
+    } else if !a.b.has_model() {
         if width >= 40 {
             "No model selected"
         } else {
@@ -1309,6 +1317,8 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
                 }
             } else if a.png.is_some() {
                 "Image attached · add a prompt…"
+            } else if a.switching() {
+                "Queue a message for the next model…"
             } else if a.task.is_some() {
                 "Working…"
             } else if !a.b.has_model() {
