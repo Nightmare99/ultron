@@ -117,7 +117,8 @@ For remote access, `ultron openai-login --manual --no-browser` accepts the compl
 | Compose | Both input views wrap at word boundaries and preserve line breaks. Enter sends. Alt+Enter inserts a line. F5 opens the expanded composer. Click **Write** or **Preview**, or press Tab to switch. During autocomplete, Tab completes and Shift+Tab previews. Scroll the rendered Markdown with the arrow keys, Page Up/Down, Home/End or the mouse wheel. Esc returns to Write. Send from either tab with Ctrl+Enter or Ctrl+J. If your terminal sends the same key for Enter and Ctrl+Enter, use Ctrl+J. Ctrl+V reads the system clipboard, including PNG image input. |
 | Navigate | Mouse wheel and Page Up or Page Down scroll inside the active view. Drag to copy rendered text. Ultron rejoins lines wrapped to fit the terminal and preserves explicit line breaks and code indentation. F3 shows activity, F2 shows specialists, F4 shows file changes and F6 shows memory. |
 | Follow the plan | TODOs stay above the input with the active task and a completion count. Short windows show a single line. Questions, approvals and autocomplete take priority. Open `/todos` for the complete session plan, including during a turn. The plan returns when you resume that session. |
-| Inspect shell output | Chat shows one command line and up to three result lines. Press F3 for the command and captured output, including up to the last 64 KiB from the process. Shell approvals still show the full command with paging. |
+| Inspect shell output | Press **F12** or open `/bash` for live and completed commands. Chat shows one command line and up to three result lines. F3 includes up to the last 64 KiB from the process. Shell approvals still show the full command with paging. |
+| Inspect file reads | Text reads report the number of source lines in the selected range, including blank lines, before the preview is shortened. Image and PDF reads keep their own previews. |
 | Review and undo | `/changes`, `/undo` or `/undo turn`. Ultron checks the current file against recorded output before restoring it. In F4, use ← and → to select an edit. Press u twice to undo it or t twice to undo the turn. The inline preview shows numbered lines and counts for the entire file. F4 opens the complete diff for recorded file-tool edits. |
 | Manage context | `/compact`, `/history`, `/restore`, `/clear` or `/import`. Import reads local Clanker, Codex, Claude Code, Copilot CLI or OpenCode conversations for the workspace. It imports prose and omits tool payloads. |
 | Work with memory | `/remember TEXT`, `/remember global TEXT`, `/memories QUERY`, `/revise ID TEXT`, `/forget ID`. A successful save shows the memory title, scope and ID. Search titles and contents with F6 or `/memories QUERY`. All keywords must match, in any order. The agent can save comma-separated tags, filter by tag, and limit recall and list results. Revisions preserve prior values locally until the memory is deleted. Removing a memory leaves earlier conversation records intact. Memories default to the workspace. |
@@ -147,6 +148,16 @@ Press **r** to refresh, **F8** for Accounts or **Esc** to return. The open view 
 Open `/logs` or run `ultron logs` for the latest 250 matching events in the last MiB of `~/.ultron/logs/ultron.log`. Use `/logs session errors` for warnings and errors in the current conversation, or filter by terms such as `/logs status=400`, `/logs compaction` or a turn ID. Timestamps are UTC. The file stays chronological and the viewer shows newest entries first.
 
 **F8 → Logging** controls verbosity, rotation and retention. INFO records model and tool timings, token counts, compaction and retry decisions. DEBUG adds request sizes, context checks and connection timing. Logs omit message contents, authentication data, shell commands, tool results and raw provider responses.
+
+## Bash commands
+
+**F12** or `/bash` opens a full-screen list of commands run since you opened the conversation. It includes foreground commands, background jobs and specialist runs, newest first. The list shows start times and exit status. The selected command shows its output as it arrives. Commands are grouped by invocation, so a pipeline or script stays together.
+
+- Use **↑/↓** or click a command to select it. Press **Enter** for full-width output. Press **Esc** to return to the list or to chat.
+- Use **PgUp/PgDn** or the wheel to scroll output. **Home** shows the command and the start of the capture. **End** follows the latest output.
+- Press **x**, then **Enter**, to terminate just the selected command and its process group. **Esc** cancels the confirmation. Ultron reports the stop to the agent. **Ctrl+C** still interrupts all session work.
+
+Command history stays local to the open session. Large captures use temporary files, which Ultron removes when it releases the session. Reopening a saved conversation starts a fresh command list.
 
 ## Cost and token usage
 

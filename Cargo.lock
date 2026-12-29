@@ -4683,6 +4683,7 @@ checksum = "8f20bdbfc9915686faa18fb5bbe8b4552778505defbf9f12289beefbc44092a6"
 name = "ultron"
 version = "0.5.2"
 dependencies = [
+ "ansi-to-tui",
  "anyhow",
  "arboard",
  "clap",

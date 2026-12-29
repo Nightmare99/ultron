@@ -17,6 +17,7 @@ arboard="3"
 image={version="0.25",default-features=false,features=["png"]}
 
 tui-markdown = "0.3.15"
+ansi-to-tui = "9"
 unicode-segmentation = "1.14.0"
 rpassword = "7.5.5"
 

@@ -1,3 +1,4 @@
+pub(crate) mod bash;
 mod copy;
 use copy::Formatted;
 pub(crate) use copy::{CopyRow, selection, wrap};
@@ -1105,6 +1106,10 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
     f.render_widget(Block::default().bg(BG).fg(p.fg), full);
     if w < 22 || h < 7 {
         draw(f, 0, 0, w, "Resize for Ultron", accent);
+        return;
+    }
+    if let Some(bash) = &mut a.bash {
+        bash.render(f, &a.b, accent, &p, &mut a.copy);
         return;
     }
     if let Some(tasks) = &mut a.tasks {

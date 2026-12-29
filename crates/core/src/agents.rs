@@ -434,6 +434,7 @@ pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
         let source = t.app.store.clone();
         child.app.shared = Arc::new(Shared {
             parent_session: Some(t.app.session.clone()),
+            shell: t.app.shared.shell.clone(),
             ..Default::default()
         });
         child.log("INFO", "agent.queued");

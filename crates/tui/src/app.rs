@@ -40,6 +40,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("workflow", "Run a saved prompt"),
     ("agents", "Browse available agents"),
     ("tasks", "Review specialist runs"),
+    ("bash", "Shell commands, output and background jobs · F12"),
     ("todos", "View the complete task list"),
     ("stop", "Stop a task by ID"),
     ("steer", "Send a task ID and follow-up"),
@@ -134,6 +135,7 @@ pub struct App {
     pub preferences: Option<config::Preferences>,
     pub quota: Option<view::quota::Dashboard>,
     pub tasks: Option<view::tasks::Monitor>,
+    pub bash: Option<view::bash::Monitor>,
     pub editor: Option<Editor>,
     pub updates: std::collections::BTreeMap<usize, ultron_core::FileUpdate>,
     pub review_update: Option<ultron_core::FileUpdate>,
@@ -222,6 +224,7 @@ fn build_app(b: Backend, no_motion: bool) -> Result<App> {
         preferences: None,
         quota: None,
         tasks: None,
+        bash: None,
         editor: None,
         updates: Default::default(),
         review_update: None,
@@ -374,6 +377,9 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
             if let Some(tasks) = &mut a.tasks {
                 dirty |= tasks.poll(&a.b, a.motion);
             }
+            if let Some(bash) = &mut a.bash {
+                dirty |= bash.poll(&a.b);
+            }
             if a.question.as_ref().is_some_and(|q| q.reply.is_closed()) {
                 a.answer(String::new());
                 dirty = true;
@@ -435,7 +441,7 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
                             tasks.paste(&text);
                             continue;
                         }
-                        if a.quota.is_some() {
+                        if a.quota.is_some() || a.bash.is_some() {
                             continue;
                         }
                         if let Some(e) = &mut a.editor {
@@ -613,6 +619,17 @@ impl App {
         use event::MouseButton::Left;
         use event::MouseEventKind::*;
         let pt = (event.row, event.column);
+        if let Some(bash) = &mut self.bash {
+            match event.kind {
+                Down(Left) if bash.click(event.column, event.row) => return,
+                ScrollUp | ScrollDown => {
+                    self.selection = None;
+                    bash.wheel(event.kind == ScrollUp, event.column, event.row);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let Some(tasks) = &mut self.tasks {
             match event.kind {
                 Down(Left) if tasks.click(event.column, event.row) => return,
@@ -635,6 +652,7 @@ impl App {
         match event.kind {
             Down(Left) => {
                 if self.tasks.is_none()
+                    && self.bash.is_none()
                     && self.composer.expanded()
                     && self.panel.is_none()
                     && self.preferences.is_none()
@@ -857,6 +875,7 @@ impl App {
                 self.panel = None;
                 self.quota = None;
                 self.tasks = None;
+                self.bash = None;
                 self.library = None;
                 self.preferences = None;
                 self.editor = None;
@@ -1357,9 +1376,10 @@ impl App {
     fn live_command(text: &str) -> bool {
         let (cmd, arg) = text.split_once(' ').unwrap_or((text, ""));
         match cmd {
-            "/tasks" | "/todos" | "/agents" | "/skills" | "/steer" | "/stop" | "/logs"
-            | "/usage" | "/cost" | "/quota" | "/updates" | "/changes" | "/settings" | "/config"
-            | "/help" | "/transcript" | "/memories" | "/theme" | "/motion" | "/history" => true,
+            "/tasks" | "/bash" | "/todos" | "/agents" | "/skills" | "/steer" | "/stop"
+            | "/logs" | "/usage" | "/cost" | "/quota" | "/updates" | "/changes" | "/settings"
+            | "/config" | "/help" | "/transcript" | "/memories" | "/theme" | "/motion"
+            | "/history" => true,
             "/model" => arg.trim() != "add",
             "/models" | "/appearance" | "/effort" | "/resume" | "/restore" | "/agent"
             | "/workflow" | "/import" => arg.is_empty(),
@@ -1552,6 +1572,7 @@ impl App {
             }
             "/todos" => self.show_todos(),
             "/tasks" => self.tasks = Some(view::tasks::Monitor::open(&self.b)),
+            "/bash" => self.bash = Some(view::bash::Monitor::open(&self.b)),
             "/stop" => {
                 self.b.stop_agent(arg)?;
                 self.note(format!("Stopped {arg}"))
@@ -1641,6 +1662,7 @@ impl App {
         self.feedback = Default::default();
         self.quota = None;
         self.tasks = None;
+        self.bash = None;
         self.running_model = None;
         self.typing = None;
         let running = self.task.is_some() || self.question.is_some();
@@ -1701,6 +1723,12 @@ impl App {
         if self.question.is_some() && matches!(k.code, K::F(_)) {
             return Ok(());
         }
+        if let Some(bash) = &mut self.bash {
+            if !ctrl && bash.key(k.code, &self.b) {
+                self.bash = None;
+            }
+            return Ok(());
+        }
         if let Some(tasks) = &mut self.tasks {
             if tasks.empty() && k.code == K::Enter {
                 self.tasks = None;
@@ -1723,6 +1751,14 @@ impl App {
         }
         if k.code == K::F(10) && self.editor.is_none() && self.library.is_none() {
             self.quota = Some(view::quota::Dashboard::open(&self.b));
+            return Ok(());
+        }
+        if k.code == K::F(12)
+            && self.editor.is_none()
+            && self.library.is_none()
+            && self.preferences.is_none()
+        {
+            self.bash = Some(view::bash::Monitor::open(&self.b));
             return Ok(());
         }
         if let Some(q) = &mut self.question
@@ -2380,6 +2416,35 @@ mod tests {
             terminal.draw(|f| view::render(f, &mut a)).unwrap();
         }
     }
+    #[tokio::test]
+    async fn bash_preserves_a_live_draft_and_yields_to_approval_and_interrupt() {
+        let (_dir, mut a) = fixture();
+        a.task = Some(tokio::spawn(std::future::pending()));
+        a.accepting = true;
+        a.insert("keep this");
+        press(&mut a, K::F(12));
+        assert!(screen(&mut a, 38, 25).contains("No commands yet"));
+        press(&mut a, K::F(12));
+        assert!(a.bash.is_none() && a.input == "keep this");
+        a.set("/bash".into());
+        press(&mut a, K::Enter);
+        assert!(a.bash.is_some() && a.pending.is_empty());
+        let (reply, _rx) = oneshot::channel();
+        a.event(Event::Question {
+            prompt: "Approve this command?".into(),
+            approval: true,
+            choices: None,
+            reply,
+        });
+        assert!(a.bash.is_none() && a.question.is_some());
+        press(&mut a, K::F(12));
+        assert!(a.bash.is_none());
+        a.answer("no".into());
+        press(&mut a, K::F(12));
+        a.key(KeyEvent::new(K::Char('c'), M::CONTROL)).unwrap();
+        assert!(a.bash.is_none() && a.task.is_none());
+    }
+
     #[tokio::test]
     async fn tasks_leave_chat_drafts_intact_and_yield_to_approval_prompts() {
         let (_dir, mut a) = fixture();

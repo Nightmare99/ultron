@@ -281,7 +281,7 @@ impl Drop for TurnGuard<'_> {
         t.cancel.cancel();
         let b = &t.app;
         if let Ok(mut jobs) = b.shared.jobs.lock() {
-            jobs.retain(|_, j| j.owner != t.id);
+            jobs.retain(|_, j| j.lock().unwrap().owner != t.id);
         }
         let Ok(mut session) = b.store.load_or_new(&b.session) else {
             return;

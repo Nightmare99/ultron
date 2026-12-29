@@ -45,7 +45,13 @@ Render `Event::Result` for successful, empty and failed calls. Long results can 
 
 For successful `load_skill` and `load_agent` calls, the first two lines of `Event::Result` contain the source and path, then the description. A blank line separates them from the Markdown body. The model receives the extension metadata with its instructions.
 
+For a successful text `read_file`, `Event::Result` starts with the number of numbered lines selected before truncating the preview. The model still receives the numbered source text. Image and PDF reads retain their attachment and page details.
+
 For `execute_shell`, `Event::Tool` carries the complete command. `Event::Result` carries the exit status and captured tail (up to 64 KiB) or the failure message. The agent's context budget is independent of the activity view.
+
+Use `Backend::shell_runs()` to list launched commands newest first, including background jobs and subagents. Keep the selected ID stable across refreshes. `shell_output(id, ShellPage::Tail)` returns the latest page of combined stdout and stderr. Page backward with `ShellPage::Before(page.start)` or forward with `ShellPage::From(page.next)`. These are byte offsets. Treat command output as untrusted terminal text.
+
+After confirming the selected ID with the user, call `stop_shell(id)` to stop one process group. Foreground tools report the stop in their result. Background jobs expose it through their status and notify the owning agent on its next tool-enabled inference. Session snapshots retain captures without keeping processes alive. History ends when the backend releases the session.
 
 Use `store.todos(&agent.session)` to restore the current workspace's session plan. Each `Todo` has `content`, `status` and an optional `active_form` for in-progress work. The TUI routes `todo_write`, `todo_update` and `todo_read` events to the plan above the composer. If the JSON result is truncated, read the plan from the store.
 

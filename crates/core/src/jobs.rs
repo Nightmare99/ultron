@@ -2,20 +2,39 @@ use super::*;
 use portable_pty::{Child, CommandBuilder, PtySize};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::process::{Command, Stdio};
+mod history;
+use history::Record;
+pub(super) use history::{Handle, History};
+pub use history::{ShellOutput, ShellPage, ShellRun, ShellStatus};
 
 #[derive(Default)]
 struct Capture {
     tail: Vec<u8>,
     total: u64,
     log: Option<fs::File>,
+    archive: Option<tempfile::TempPath>,
 }
 
 impl Capture {
     fn append(&mut self, chunk: &[u8]) {
+        // Small foreground commands stay in memory. Spill larger captures to a
+        // private temporary file and close the descriptor once readers finish.
+        if self.log.is_none()
+            && self.total == self.tail.len() as u64
+            && self.tail.len() + chunk.len() > 65536
+            && let Ok(file) = tempfile::NamedTempFile::new()
+        {
+            let (mut file, path) = file.into_parts();
+            if file.write_all(&self.tail).is_ok() {
+                self.archive = Some(path);
+                self.log = Some(file);
+            }
+        }
         if let Some(log) = &mut self.log
             && log.write_all(chunk).is_err()
         {
             self.log = None;
+            self.archive = None;
         }
         self.total += chunk.len() as u64;
         self.tail.extend_from_slice(chunk);
@@ -23,35 +42,76 @@ impl Capture {
             self.tail.drain(..16384);
         }
     }
-    fn read(&mut self, offset: Option<u64>, lines: Option<u64>) -> Result<(u64, String)> {
-        // Leave room for UTF-8 replacement characters and the status header.
-        const PAGE: usize = 15000;
+    fn page(&mut self, page: ShellPage) -> Result<ShellOutput> {
+        // Bound work for a single screen, and leave room for UTF-8 replacement
+        // characters and the status header in a bash_output tool result.
+        const PAGE: u64 = 15000;
+        let (mut start, end) = match page {
+            ShellPage::From(offset) => (
+                offset.min(self.total),
+                offset.saturating_add(PAGE).min(self.total),
+            ),
+            ShellPage::Before(offset) => {
+                let end = offset.min(self.total);
+                (end.saturating_sub(PAGE), end)
+            }
+            ShellPage::Tail => (self.total.saturating_sub(PAGE), self.total),
+        };
+        let base = self.total - self.tail.len() as u64;
+        let n = (end - start) as usize;
         let mut buf;
-        let (bytes, start) = if let Some(offset) = offset {
-            let start = offset.min(self.total);
-            let log = self.log.as_mut().context("Background log unavailable")?;
+        let mut bytes = if start >= base {
+            let i = (start - base) as usize;
+            &self.tail[i..i + n]
+        } else {
+            let mut archived;
+            let log = if let Some(path) = &self.archive {
+                archived = fs::File::open(path)?;
+                &mut archived
+            } else {
+                self.log
+                    .as_mut()
+                    .context("Earlier command output unavailable")?
+            };
             log.seek(SeekFrom::Start(start))?;
-            buf = vec![0; PAGE.min((self.total - start) as usize)];
+            buf = vec![0; n];
             let result = log.read_exact(&mut buf);
             log.seek(SeekFrom::End(0))?;
             result?;
-            (buf.as_slice(), start)
-        } else {
-            let n = PAGE.min(self.tail.len());
-            (&self.tail[self.tail.len() - n..], self.total - n as u64)
+            buf.as_slice()
         };
+        // Do not split a valid multibyte character when paging either way.
+        if start > 0 && !matches!(page, ShellPage::From(_)) {
+            let skip = bytes
+                .iter()
+                .take(3)
+                .take_while(|&&b| b & 0xc0 == 0x80)
+                .count();
+            if skip < bytes.len() {
+                bytes = &bytes[skip..];
+                start += skip as u64;
+            }
+        }
         let n = match std::str::from_utf8(bytes) {
             Err(e) if e.error_len().is_none() && e.valid_up_to() > 0 => e.valid_up_to(),
             _ => bytes.len(),
         };
-        let body = String::from_utf8_lossy(&bytes[..n]);
+        Ok(ShellOutput {
+            start,
+            next: start + n as u64,
+            text: String::from_utf8_lossy(&bytes[..n]).into_owned(),
+        })
+    }
+
+    fn read(&mut self, offset: Option<u64>, lines: Option<u64>) -> Result<(u64, String)> {
+        let page = self.page(offset.map_or(ShellPage::Tail, ShellPage::From))?;
         let body = if let Some(lines) = lines {
-            let skip = body.lines().count().saturating_sub(lines as usize);
-            body.lines().skip(skip).collect::<Vec<_>>().join("\n")
+            let skip = page.text.lines().count().saturating_sub(lines as usize);
+            page.text.lines().skip(skip).collect::<Vec<_>>().join("\n")
         } else {
-            body.into_owned()
+            page.text
         };
-        Ok((start + n as u64, body))
+        Ok((page.next, body))
     }
 }
 
@@ -78,14 +138,23 @@ pub(super) struct Job {
     readers: Vec<std::thread::JoinHandle<()>>,
     _master: Option<Box<dyn portable_pty::MasterPty + Send>>,
     status: Option<u32>,
-    stop_requested: bool,
+    stop: Option<ShellStatus>,
+    record: Option<Arc<Record>>,
     label: String,
 }
 impl Drop for Job {
     fn drop(&mut self) {
         if self.status.is_none() || self.readers.iter().any(|r| !r.is_finished()) {
-            self.terminate();
+            if self.stop.is_none() {
+                self.terminate(ShellStatus::Stopped);
+            }
             let _ = self.child.wait();
+        }
+        self.finish();
+        let mut output = self.output.lock().unwrap();
+        if output.archive.is_some() && self.readers.iter().all(|r| r.is_finished()) {
+            output.log = None;
+            output.tail = Vec::new();
         }
     }
 }
@@ -111,10 +180,20 @@ pub(super) fn terminate_group(pid: Option<u32>) {
 }
 
 impl Job {
-    fn terminate(&mut self) {
-        self.stop_requested = true;
+    fn terminate(&mut self, reason: ShellStatus) {
+        self.stop.get_or_insert(reason);
+        self.finish();
         terminate_group(self.child.process_id());
         let _ = self.child.kill();
+    }
+    fn finish(&self) {
+        if let Some(record) = &self.record {
+            record.finish(self.stop.unwrap_or_else(|| {
+                self.status
+                    .map(ShellStatus::Exited)
+                    .unwrap_or(ShellStatus::Stopped)
+            }));
+        }
     }
     fn launch(
         root: &Path,
@@ -175,7 +254,8 @@ impl Job {
                 output,
                 _master: Some(pair.master),
                 status: None,
-                stop_requested: false,
+                stop: None,
+                record: None,
                 label,
             })
         } else {
@@ -211,30 +291,37 @@ impl Job {
                 readers,
                 _master: None,
                 status: None,
-                stop_requested: false,
+                stop: None,
+                record: None,
                 label,
             })
         }
     }
     pub(super) fn interrupt(&mut self) -> bool {
-        if self.poll().unwrap_or(false) || self.stop_requested {
+        if self.poll().unwrap_or(false) || self.stop.is_some() {
             return false;
         }
-        self.terminate();
+        self.terminate(ShellStatus::Stopped);
         true
     }
     fn poll(&mut self) -> Result<bool> {
         if self.status.is_none() {
             self.status = self.child.try_wait()?.map(|s| s.exit_code())
         }
-        Ok(self.status.is_some() && self.readers.iter().all(|r| r.is_finished()))
+        let complete = self.status.is_some() && self.readers.iter().all(|r| r.is_finished());
+        if complete {
+            self.finish();
+        }
+        Ok(complete)
     }
     fn status_line(&self) -> String {
-        let state = match (self.status, self.stop_requested) {
-            (Some(code), true) => format!("stopped · exit {code}"),
-            (None, true) => "stopping".into(),
-            (Some(code), false) => format!("exit {code}"),
-            (None, false) => "running".into(),
+        let state = match (self.status, self.stop) {
+            (_, Some(ShellStatus::TerminatedByUser)) => "terminated by user".into(),
+            (_, Some(ShellStatus::TimedOut)) => "timed out".into(),
+            (Some(code), Some(_)) => format!("stopped · exit {code}"),
+            (None, Some(_)) => "stopping".into(),
+            (Some(code), None) => format!("exit {code}"),
+            (None, None) => "running".into(),
         };
         format!("{}{state}", report_prefix(&self.label))
     }
@@ -284,7 +371,8 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
     let limit = Duration::from_secs_f64(seconds.clamp(0., 3600.));
     if name == "bash_status" && a["job_id"].is_null() {
         let mut lines = vec![];
-        for (id, job) in jobs.lock().unwrap().iter_mut() {
+        for (id, handle) in jobs.lock().unwrap().iter() {
+            let mut job = handle.lock().unwrap();
             job.poll()?;
             lines.push(job.status_report(id));
         }
@@ -337,52 +425,78 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
         }
         let pty = a["pty"] == true;
         let start = std::time::Instant::now();
-        let mut job = Job::launch(
+        let background = name == "bash_background";
+        let job = Job::launch(
             &turn.app.store.root,
             cmd,
             pty,
             a["name"].as_str().unwrap_or(cmd).into(),
-            name == "bash_background",
+            background,
         )?;
+        let (key, handle) = Record::track(turn, cmd, background, job);
         if let Some(input) = a["input"].as_str() {
-            write_input(job.stdin.clone(), input.to_owned()).await?
+            let stdin = handle.lock().unwrap().stdin.clone();
+            if let Err(e) = write_input(stdin, input.to_owned()).await {
+                let job = handle.lock().unwrap();
+                if job.stop == Some(ShellStatus::TerminatedByUser) {
+                    return Ok(job.report());
+                }
+                return Err(e);
+            }
         }
-        if name == "bash_background" {
-            let key = id();
-            job.owner = turn.id.clone();
+        if background {
             {
                 let mut jobs = jobs.lock().unwrap();
                 ensure!(!turn.cancel.is_cancelled(), "Interrupted");
-                jobs.insert(key.clone(), job);
+                jobs.insert(key.clone(), handle.clone());
             }
-            if a["timeout"].is_number() {
-                let shared = Arc::downgrade(&turn.app.shared);
-                let name = key.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(limit).await;
-                    if let Some(shared) = shared.upgrade()
-                        && let Some(job) = shared.jobs.lock().unwrap().get_mut(&name)
-                        && matches!(job.poll(), Ok(false))
-                        && job.status.is_none()
-                    {
-                        job.terminate()
+            // Reap and record the end even when nobody is watching the view.
+            let weak = Arc::downgrade(&handle);
+            let timeout = a["timeout"].is_number().then_some(limit);
+            tokio::spawn(async move {
+                loop {
+                    let tick = Duration::from_millis(200);
+                    let wait =
+                        timeout.map_or(tick, |t| t.saturating_sub(start.elapsed()).min(tick));
+                    tokio::time::sleep(wait).await;
+                    let Some(handle) = weak.upgrade() else { break };
+                    let mut job = handle.lock().unwrap();
+                    if !matches!(job.poll(), Ok(false)) || job.stop.is_some() {
+                        break;
                     }
-                });
-            }
+                    if timeout.is_some_and(|max| start.elapsed() >= max) {
+                        job.terminate(ShellStatus::TimedOut);
+                        break;
+                    }
+                }
+            });
             return Ok(format!("job_id: {key}"));
         }
         if !pty {
-            job.stdin.take();
+            handle.lock().unwrap().stdin.take();
         }
-        while !job.poll()? {
-            if start.elapsed() >= limit {
-                bail!("Timeout\n{}", job.report())
+        loop {
+            {
+                let mut job = handle.lock().unwrap();
+                if job.poll()? || job.stop == Some(ShellStatus::TerminatedByUser) {
+                    return Ok(job.report());
+                }
+                if start.elapsed() >= limit {
+                    job.terminate(ShellStatus::TimedOut);
+                    bail!("Timeout\n{}", job.report())
+                }
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
-        return Ok(job.report());
     }
     let key = a["job_id"].as_str().context("Missing job_id")?;
+    let lookup = || {
+        jobs.lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .context("Unknown job")
+    };
     let mut input = String::new();
     if name == "bash_input" {
         let legacy = a["input"].is_null();
@@ -396,23 +510,27 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
             turn.ask(format!("Send to {key}?\n{input:?}"), true).await?;
         }
         let stdin = {
-            let mut map = jobs.lock().unwrap();
-            let job = map.get_mut(key).context("Unknown job")?;
+            let handle = lookup()?;
+            let mut job = handle.lock().unwrap();
             job.poll()?;
+            ensure!(
+                job.stop != Some(ShellStatus::TerminatedByUser),
+                "Job terminated by user"
+            );
             ensure!(job.status.is_none(), "Job already finished");
             job.stdin.clone()
         };
         let bytes = input.len();
         write_input(stdin, input).await?;
-        let map = jobs.lock().unwrap();
-        let job = map.get(key).context("Unknown job")?;
+        let handle = lookup()?;
+        let job = handle.lock().unwrap();
         return Ok(format!("Sent {bytes} bytes · {}", job.status_report(key)));
     }
     let start = std::time::Instant::now();
     loop {
         {
-            let mut map = jobs.lock().unwrap();
-            let job = map.get_mut(key).context("Unknown job")?;
+            let handle = lookup()?;
+            let mut job = handle.lock().unwrap();
             job.poll()?;
             if name == "bash_status" {
                 return Ok(job.status_report(key));
@@ -430,8 +548,8 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
                 if job.status.is_some() || start.elapsed() >= Duration::from_secs(2) {
                     return Ok(job.status_report(key));
                 }
-                if !job.stop_requested {
-                    job.terminate();
+                if job.stop.is_none() {
+                    job.terminate(ShellStatus::Stopped);
                 }
             } else if job.poll()? || name != "bash_wait" || start.elapsed() >= limit {
                 return Ok(job.report());

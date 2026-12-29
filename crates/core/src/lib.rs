@@ -28,6 +28,7 @@ pub use auth::{
 };
 mod imports;
 mod jobs;
+pub use jobs::{ShellOutput, ShellPage, ShellRun, ShellStatus};
 mod logging;
 mod outline;
 mod paths;
@@ -126,7 +127,9 @@ struct Shared {
     pending: Mutex<Vec<String>>,
     context_tokens: Mutex<Option<u64>>,
     approved_shell: std::sync::atomic::AtomicBool,
-    jobs: Mutex<BTreeMap<String, jobs::Job>>,
+    jobs: Mutex<BTreeMap<String, jobs::Handle>>,
+    shell: jobs::History,
+    shell_stops: Mutex<Vec<String>>,
     runs: Mutex<BTreeMap<String, agents::Run>>,
     slots: Mutex<Option<(usize, Arc<tokio::sync::Semaphore>)>>,
     reads: Mutex<BTreeMap<PathBuf, String>>,
@@ -413,8 +416,8 @@ impl Backend {
         token.cancel();
         let mut background = self.agents_running();
         self.stop_agents();
-        for job in self.shared.jobs.lock().unwrap().values_mut() {
-            background |= job.interrupt();
+        for job in self.shared.jobs.lock().unwrap().values() {
+            background |= job.lock().unwrap().interrupt();
         }
         self.take_pending();
         background

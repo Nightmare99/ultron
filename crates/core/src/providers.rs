@@ -93,7 +93,7 @@ impl Model {
     async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse<()>> {
         let images = std::mem::take(&mut *self.turn.images.lock().unwrap());
         // Take one batch for this inference, including any HTTP retries.
-        let followups = if let Some(p) = &self.turn.progress {
+        let mut followups = if let Some(p) = &self.turn.progress {
             let mut progress = p.lock().unwrap();
             progress.check()?;
             progress.preview.clear();
@@ -103,6 +103,22 @@ impl Model {
         } else {
             vec![]
         };
+        // A background tool has already returned its job ID. Notify its
+        // owner on the next inference, independently of editable follow-ups.
+        if !request.tools.is_empty() {
+            followups.extend(
+                self.turn
+                    .app
+                    .shared
+                    .shell_stops
+                    .lock()
+                    .unwrap()
+                    .drain(..)
+                    .map(|id| {
+                        Message::user(format!("Background job {id} was terminated by user."))
+                    }),
+            );
+        }
         let mut r = request.clone();
         self.prepare_request(&mut r, &images, &followups, false)
             .await?;
