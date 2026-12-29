@@ -89,7 +89,12 @@ impl ToolDyn for Tool {
                 && self.remote.is_none()
                 && matches!(
                     self.def.name.as_str(),
-                    "write_file" | "edit_file" | "append_file" | "load_skill" | "load_agent"
+                    "read_file"
+                        | "write_file"
+                        | "edit_file"
+                        | "append_file"
+                        | "load_skill"
+                        | "load_agent"
                 );
             let failure = result.as_ref().err().map(logging::failure);
             let report = result.unwrap_or_else(|e| format!("Error: {e:#}"));
@@ -429,7 +434,9 @@ async fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
                     })
             {
                 let label = t.attach(&fs::read(&path)?)?;
-                return Ok(format!("{} · {label}", path.display()));
+                let message = format!("{} · {label}", path.display());
+                t.emit(Event::Result(n.into(), clip(&message, 4000)));
+                return Ok(message);
             }
             if path
                 .extension()
@@ -450,6 +457,9 @@ async fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
                     "Read additional images on the next round"
                 );
                 pending.extend(previews);
+                if n == "read_file" {
+                    t.emit(Event::Result(n.into(), clip(&text, 4000)));
+                }
                 return Ok(text);
             }
             let text = fs::read_to_string(&path)?;
@@ -478,6 +488,19 @@ async fn files(t: &Turn, n: &str, a: &V) -> Result<String> {
             }
             if n == "read_file" {
                 t.app.shared.reads.lock().unwrap().insert(path, text);
+                // Count numbered source rows before the shorter activity preview.
+                // Keep the original numbered text unchanged for the model.
+                let count = out.lines().count();
+                let unit = if count == 1 { "line" } else { "lines" };
+                let suffix = if out.len() > 48000 {
+                    " · truncated"
+                } else {
+                    ""
+                };
+                t.emit(Event::Result(
+                    n.into(),
+                    format!("Read {count} {unit}{suffix}\n{}", clip(&out, 4000)),
+                ));
             }
         }
         _ => {
@@ -892,6 +915,8 @@ mod tests {
         });
         if result.is_ok() && matches!(tool, "write_file" | "edit_file" | "append_file") {
             assert!(matches!(rx.try_recv(), Ok(Event::FileChange(_))));
+        } else if result.is_ok() && tool == "read_file" {
+            assert!(matches!(rx.try_recv(), Ok(Event::Result(n, _)) if n == "read_file"));
         }
         assert!(rx.try_recv().is_err());
         result
@@ -1198,6 +1223,39 @@ mod tests {
             assert!(matches!(rx.try_recv(),Ok(Event::Result(n,body)) if n==tool && body==out));
         }
     }
+    #[tokio::test]
+    async fn read_counts_selected_text_lines_before_clipping_the_preview() {
+        let (dir, mut t) = fixture();
+        fs::write(
+            dir.path().join("lines.txt"),
+            format!("one\n\n{}", "abc\r\n".repeat(800)),
+        )
+        .unwrap();
+        let (tx, mut rx) = channel();
+        t.tx = tx;
+        let tool = list(&t)
+            .into_iter()
+            .find(|tool| tool.name() == "read_file")
+            .unwrap();
+        for (offset, limit, label) in [
+            (0, 802, "Read 802 lines"),
+            (1, 1, "Read 1 line"),
+            (900, 4, "Read 0 lines"),
+        ] {
+            let data = tool
+                .call(json!({"file_path":"lines.txt","offset":offset,"limit":limit}).to_string())
+                .await
+                .unwrap();
+            assert!(!data.contains(label));
+            assert!(matches!(rx.try_recv(), Ok(Event::Tool(..))));
+            let Ok(Event::Result(_, display)) = rx.try_recv() else {
+                panic!("missing read result")
+            };
+            assert_eq!(display.lines().next(), Some(label));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
     #[tokio::test]
     async fn background_job_captures_output() {
         let (_dir, mut t) = fixture();
