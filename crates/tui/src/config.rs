@@ -97,6 +97,7 @@ impl Section {
                 "Fallback bytes",
                 "Compact at (%)",
                 "Keep recent turns",
+                "Summary model",
             ],
             Specialists => &[
                 "Parallel agents",
@@ -124,6 +125,7 @@ impl Section {
                 "Full history budget in bytes for unknown windows",
                 "50–99% of the window or history budget",
                 "1–20 turns, subject to available space",
+                "← → choose a model. Summaries send history to its provider.",
             ][field],
             Specialists => "Limits apply to new subagents.",
             Logging => "Local metadata only   ·   1–100 MB per file   ·   0–10 backups",
@@ -151,6 +153,7 @@ impl Section {
                 s.compact_bytes.to_string(),
                 s.compact_percent.to_string(),
                 s.keep_recent_turns.to_string(),
+                s.compaction_model.clone(),
             ],
             Specialists => {
                 let a = &s.subagents;
@@ -203,6 +206,7 @@ impl Section {
                 s.compact_bytes = n(1, 1, usize::MAX)?;
                 s.compact_percent = n(2, 50, 99)?;
                 s.keep_recent_turns = n(3, 1, 20)?;
+                s.compaction_model = v[4].clone();
             }
             Specialists => {
                 let a = &mut s.subagents;

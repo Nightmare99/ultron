@@ -310,9 +310,9 @@ impl Drop for TurnGuard<'_> {
         session.transcript.push(("Ultron".into(), interrupted));
         session.model = b.model.clone();
         if b.store.save(&session).is_err() {
-            b.log("ERROR", "could not save interrupted turn");
+            t.log("ERROR", "turn.recovery_failed");
         } else {
-            b.log("WARNING", "saved interrupted turn");
+            t.log("WARNING", "turn.recovery_saved");
         }
     }
 }

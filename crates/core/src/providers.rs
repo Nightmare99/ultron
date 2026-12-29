@@ -110,6 +110,14 @@ impl Model {
             .await?;
         match self.send(r, false).await {
             Err(e) if e.is::<retry::LongRequest>() || compaction::overflow(&e.to_string()) => {
+                self.turn.log(
+                    "WARNING",
+                    if e.is::<retry::LongRequest>() {
+                        "context.retry reason=opaque_400"
+                    } else {
+                        "context.retry reason=context_limit"
+                    },
+                );
                 if self.turn.progress.is_none() {
                     let notice = if e.is::<retry::LongRequest>() {
                         "Copilot rejected a long request (400). Retrying with less history…"
@@ -150,6 +158,50 @@ impl Model {
     }
 
     pub(super) async fn send(
+        &self,
+        r: CompletionRequest,
+        summary: bool,
+    ) -> Result<CompletionResponse<()>> {
+        let started = std::time::Instant::now();
+        let kind = if summary {
+            "compaction"
+        } else if self.turn.progress.is_some() {
+            "subagent"
+        } else {
+            "chat"
+        };
+        self.turn.log(
+            "DEBUG",
+            &format!(
+                "request.start kind={kind} messages={} tools={}",
+                r.chat_history.len(),
+                r.tools.len()
+            ),
+        );
+        let result = self.send_inner(r, summary).await;
+        let ms = started.elapsed().as_millis();
+        match &result {
+            Ok(response) => self.turn.log(
+                "INFO",
+                &format!(
+                    "request.complete kind={kind} elapsed_ms={ms} input={} output={} cached={}",
+                    response.usage.input_tokens,
+                    response.usage.output_tokens,
+                    response.usage.cached_input_tokens
+                ),
+            ),
+            Err(e) => self.turn.log(
+                "WARNING",
+                &format!(
+                    "request.failed kind={kind} elapsed_ms={ms} reason={}",
+                    logging::failure(e)
+                ),
+            ),
+        }
+        result
+    }
+
+    async fn send_inner(
         &self,
         mut r: CompletionRequest,
         summary: bool,
@@ -304,7 +356,16 @@ impl Model {
             body["parallel_tool_calls"] = json!(false);
             body["reasoning"]["context"] = json!("all_turns");
         }
+        let handshake = std::time::Instant::now();
         let res = self.open_stream(req, body, wire, info, summary).await?;
+        self.turn.log(
+            "DEBUG",
+            &format!(
+                "http.connected status={} elapsed_ms={}",
+                res.status().as_u16(),
+                handshake.elapsed().as_millis()
+            ),
+        );
         let mut stream = res.bytes_stream().eventsource();
         let mut response = Decoder::default();
         while let Some(event) = stream.next().await {

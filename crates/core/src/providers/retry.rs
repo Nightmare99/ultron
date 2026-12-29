@@ -223,6 +223,31 @@ impl Model {
                     }
                     let raw = String::from_utf8_lossy(&bytes);
                     let lower = raw.to_ascii_lowercase();
+                    let request_id = res
+                        .headers()
+                        .get("x-github-request-id")
+                        .or_else(|| res.headers().get("x-request-id"))
+                        .and_then(|h| h.to_str().ok())
+                        .filter(|id| {
+                            (1..=80).contains(&id.len())
+                                && id
+                                    .bytes()
+                                    .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'-'))
+                        });
+                    let category = if code == 413 || compaction::overflow(&lower) {
+                        "context_limit"
+                    } else if matches!(code, 401 | 403) {
+                        "credentials"
+                    } else if code == 429 {
+                        "rate_limit"
+                    } else if code >= 500 {
+                        "upstream"
+                    } else if retries(&self.provider, code, &lower) == 1 {
+                        "opaque"
+                    } else {
+                        "rejected"
+                    };
+                    self.turn.log("WARNING",&format!("http.rejected status={code} reason={category} attempt={} vision={vision} request_id={}",attempt+1,request_id.unwrap_or("-")));
                     if code == 413 || matches!(code, 400 | 422) && compaction::overflow(&lower) {
                         bail!("Provider context length exceeded ({status})")
                     }
@@ -281,17 +306,7 @@ impl Model {
                             if self.checkpoint.lock().unwrap().reduced {
                                 detail.push_str(" · smaller request also rejected");
                             }
-                            if let Some(id) = res
-                                .headers()
-                                .get("x-github-request-id")
-                                .and_then(|h| h.to_str().ok())
-                                .filter(|id| {
-                                    (1..=80).contains(&id.len())
-                                        && id.bytes().all(|b| {
-                                            b.is_ascii_hexdigit() || matches!(b, b':' | b'-')
-                                        })
-                                })
-                            {
+                            if let Some(id) = request_id {
                                 detail.push_str(&format!(" · request {id}"));
                             }
                         }
@@ -320,6 +335,14 @@ impl Model {
             };
             request = next.context("Cannot repeat provider request")?;
             attempt += 1;
+            self.turn.log(
+                "WARNING",
+                &format!(
+                    "http.retry attempt={attempt} delay_ms={} reason={}",
+                    wait.as_millis(),
+                    logging::identifier(&reason)
+                ),
+            );
             if visible {
                 self.turn.emit(Event::Notice(format!(
                     "{} · {reason} · retry {attempt} in {}s",

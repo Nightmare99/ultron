@@ -139,6 +139,12 @@ Open **F10** or `/quota` to see the remaining allowance across connected subscri
 
 Press **r** to refresh, **F8** for Accounts or **Esc** to return. The open view refreshes every minute. Requests run independently of chat and stop when you close the view. Failed refreshes mark the last good reading as stale. The readings stay in memory for this view and never enter chat history. API keys and local models do not provide subscription balances here. Use `/usage` for session token counts.
 
+## Diagnostics
+
+Open `/logs` or run `ultron logs` for the latest 250 matching events in the last MiB of `~/.ultron/logs/ultron.log`. Use `/logs session errors` for warnings and errors in the current conversation, or filter by terms such as `/logs status=400`, `/logs compaction` or a turn ID. Timestamps are UTC. The file stays chronological and the viewer shows newest entries first.
+
+**F8 → Logging** controls verbosity, rotation and retention. INFO records model and tool timings, token counts, compaction and retry decisions. DEBUG adds request sizes, context checks and connection timing. Logs omit message contents, authentication data, shell commands, tool results and raw provider responses.
+
 ## Prompt caching
 
 Use `/usage` to see input, output, cache reads and cache writes since opening the conversation. Totals include tool rounds and specialist requests. Cache hits are part of the input count. Actual reuse depends on the provider, model and request size. An unreported cache counter stays at zero.
@@ -148,6 +154,8 @@ Ultron keeps the operating prompt and tool order stable. Workspace information, 
 ## Context and images
 
 Before each request, Ultron checks both the estimated request size and the previous response’s token usage for the same model plus new input. This accounts for incoming tool results, images and additional guidance. The size estimate also includes signed reasoning that must accompany tool calls. Under **Settings → Conversation**, set the trigger percentage (80% by default), the fallback history size for an unknown model window and how many recent turns to keep (four by default, space permitting). You can set an explicit model input limit in F7. `/compact` runs the same process on demand.
+
+Summaries follow the active model by default. Choose a different one with **F8 → Conversation → Summary model** or `/compact-model NAME`. This sends older conversation text, including tool results, to the selected provider for automatic and manual compaction. Choose a provider you trust with that history. The worker uses its own connection settings and input limit. No images or tools are attached. If it fails, Ultron keeps local excerpts. Run `/compact-model default` to follow the chat model again.
 
 The footer shows how much of the full window remains. At the default trigger of 80% used, about 20% remains. A long response can cross the trigger before the next request. Ultron counts input and output, including cache reads. A tilde marks estimates. When the model limit is unknown, the same percentage applies to the history byte budget. The meter then says **history**, **hist** or **H**. Open `/usage` for the exact counts and trigger.
 

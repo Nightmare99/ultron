@@ -34,6 +34,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("changes", "Review file edits"),
     ("undo", "Undo the last file edit"),
     ("compact", "Summarize conversation context"),
+    ("compact-model", "Select a summary model or follow chat"),
     ("skills", "Browse skills"),
     ("agent", "Run a specialist"),
     ("workflow", "Run a saved prompt"),
@@ -53,7 +54,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("resume", "Resume a conversation by name"),
     ("rename", "Name this conversation"),
     ("new", "Start a new conversation"),
-    ("logs", "View diagnostic logs"),
+    ("logs", "Search diagnostics · session, errors or text"),
     ("usage", "View token and prompt cache usage"),
     ("quota", "Account limits, credits and reset times · F10"),
     ("mcp", "Test MCP servers and list tools"),
@@ -1053,6 +1054,14 @@ impl App {
             );
         } else {
             let opts: Vec<(String, String)> = match cmd {
+                "/compact-model" => std::iter::once(("default".into(), "Follow chat model".into()))
+                    .chain(
+                        self.b
+                            .models()
+                            .into_iter()
+                            .map(|m| (m, "Send history here for summaries".into())),
+                    )
+                    .collect(),
                 "/model" => self
                     .b
                     .models()
@@ -1140,6 +1149,18 @@ impl App {
     fn menu(&mut self, cmd: &str) {
         self.set(format!("{cmd} "));
         self.complete();
+        if cmd == "/compact-model" {
+            let value = self.b.settings.compaction_model.as_str();
+            let name = if value.is_empty() { "default" } else { value };
+            if let Some(i) = self
+                .choices
+                .iter()
+                .position(|(s, _)| s == &format!("/compact-model {name}"))
+            {
+                self.selected = i;
+                self.choices[i].1 = "current".into();
+            }
+        }
         if cmd == "/effort" {
             let current = self
                 .b
@@ -1349,6 +1370,26 @@ impl App {
             "/restore" | "/resume" | "/effort" | "/workflow" | "/import" if arg.is_empty() => {
                 self.menu(cmd)
             }
+            "/compact-model" if arg.is_empty() => self.menu(cmd),
+            "/compact-model" => {
+                let mut settings = self.b.settings.clone();
+                anyhow::ensure!(
+                    arg == "default" || self.b.valid_model_choice(arg),
+                    "Choose a configured model or provider:model"
+                );
+                settings.compaction_model = if arg == "default" {
+                    String::new()
+                } else {
+                    arg.to_owned()
+                };
+                s.configure(&settings)?;
+                self.b.settings = settings;
+                self.note(if arg == "default" {
+                    "Summaries follow the chat model".into()
+                } else {
+                    format!("Summaries will use {arg}")
+                });
+            }
             "/model" => {
                 self.b.model = arg.into();
                 self.b.settings.model = arg.into();
@@ -1493,7 +1534,7 @@ impl App {
                 };
                 self.panel("Usage",format!("{kind}  {} / {}   ·   {}% free\nAuto-compact before the next request at {}% used{hint}\n\nSince opening this conversation\nInput   {}\nOutput  {}\nTotal   {}\n\nCache reads    {}\nCache writes   {}\n\nCache counts are included in input when reported by the provider.\n\nF10   Account limits and credits",c.used,c.capacity,c.remaining_percent(),c.compact_percent,self.input_tokens,self.tokens-self.input_tokens,self.tokens,self.cache_read,self.cache_written))
             }
-            "/logs" => self.panel("Logs", self.b.logs()?),
+            "/logs" => self.panel("Logs", self.b.filtered_logs(arg)?),
             "/transcript" => self.panel(
                 "Activity",
                 self.log
@@ -1957,7 +1998,8 @@ impl App {
                     && (text.starts_with('$') || !self.choices.iter().any(|(c, _)| c == &text))
                     && (!text.contains(' ')
                         || self.input.ends_with(' ')
-                        || !self.input.starts_with("/model "))
+                        || !self.input.starts_with("/model ")
+                            && !self.input.starts_with("/compact-model "))
                 {
                     text = choice.clone()
                 }
@@ -2416,6 +2458,26 @@ mod tests {
         a.event(Event::Done(Ok("done".into())));
         press(&mut a, K::Enter);
         assert_eq!(a.b.model, "other");
+    }
+
+    #[test]
+    fn compaction_selector_preserves_the_chat_model_and_can_be_reset() {
+        let (_dir, mut a) = fixture();
+        a.command("/model ollama:main".into()).unwrap();
+        a.b.settings
+            .models
+            .insert("small".into(), "ollama:summary".into());
+        a.b.store.configure(&a.b.settings).unwrap();
+        a.editor = Some(Editor::form(&a.b, config::Section::Agent, None));
+        press(&mut a, K::Up);
+        assert!(screen(&mut a, 85, 24).contains("Follow chat model"));
+        press(&mut a, K::Left);
+        press(&mut a, K::Enter);
+        assert_eq!(a.b.store.settings().unwrap().compaction_model, "small");
+        assert_eq!(a.b.model, "ollama:main");
+        a.command("/compact-model default".into()).unwrap();
+        assert!(a.b.store.settings().unwrap().compaction_model.is_empty());
+        assert!(a.command("/compact-model typo".into()).is_err());
     }
 
     #[test]

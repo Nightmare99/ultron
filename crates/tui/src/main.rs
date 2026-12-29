@@ -12,7 +12,7 @@ mod view;
 #[command(
     version,
     about = "Ultron · a terminal coding agent",
-    after_help = "Commands: config, copilot-login, openai-login, antigravity-login, logout <provider>, models, refresh [provider], skills, agents, skill <name> <task>, agent <name> <task>\nStart without a prompt for the terminal interface."
+    after_help = "Commands: logs [filter], config, copilot-login, openai-login, antigravity-login, logout <provider>, models, refresh [provider], skills, agents, skill <name> <task>, agent <name> <task>\nStart without a prompt for the terminal interface."
 )]
 struct Args {
     #[arg(short, long)]
@@ -137,6 +137,10 @@ async fn main() -> Result<()> {
     match cmd.as_str() {
         "" | "config" | "settings" => return app::start(b, args.no_motion, !cmd.is_empty()).await,
         _ if cmd.starts_with("config ") => bail!("Use ultron config to open terminal settings"),
+        _ if cmd == "logs" || cmd.starts_with("logs ") => {
+            println!("{}", b.filtered_logs(cmd[4..].trim())?);
+            return Ok(());
+        }
         "refresh" => {
             println!("{}", b.refresh_models("chatgpt").await?.join("\n"));
             return Ok(());

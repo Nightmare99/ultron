@@ -50,7 +50,12 @@ impl ToolDyn for Tool {
                 .unwrap_or("");
                 clip(value, 160)
             };
-            t.app.log("INFO", &format!("tool {}", self.def.name));
+            let tool = logging::identifier(&self.def.name);
+            let started = std::time::Instant::now();
+            t.log(
+                "INFO",
+                &format!("tool.start name={tool} remote={}", self.remote.is_some()),
+            );
             let visible = !matches!(self.def.name.as_str(), "notify" | "ask_user");
             let command = (self.def.name == "execute_shell" && self.remote.is_none())
                 .then(|| a["command"].as_str())
@@ -86,12 +91,17 @@ impl ToolDyn for Tool {
                     self.def.name.as_str(),
                     "write_file" | "edit_file" | "append_file"
                 );
+            let failure = result.as_ref().err().map(logging::failure);
             let report = result.unwrap_or_else(|e| format!("Error: {e:#}"));
             let out = clip(&report, 48000);
-            if out.starts_with("Error:") {
-                t.app
-                    .log("ERROR", &format!("tool {} failed", self.def.name));
-            }
+            let failed = out.starts_with("Error:")
+                || prefix.is_some() && !out.lines().next().unwrap_or_default().ends_with("exit 0");
+            let status = if failed {
+                failure.unwrap_or("failed")
+            } else {
+                "ok"
+            };
+            t.log(if failed {"WARNING"} else {"INFO"}, &format!("tool.finish name={tool} status={status} elapsed_ms={} result_bytes={} truncated={}",started.elapsed().as_millis(),report.len(),out!=report));
             if let Some(p) = &t.progress {
                 p.lock().unwrap().record(&self.def.name, &summary, &out);
             }

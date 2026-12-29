@@ -175,6 +175,9 @@ impl Editor {
     }
     fn options(&self) -> Vec<&str> {
         match (&self.mode, self.field) {
+            (Mode::Form(Section::Agent), 4) => std::iter::once("")
+                .chain(self.all.iter().map(String::as_str))
+                .collect(),
             (Mode::Form(s), i) => s.options(i),
             (Mode::Model, 0) => PROVIDERS.split_whitespace().collect(),
             (Mode::Model, 3) => self.levels.iter().map(String::as_str).collect(),
@@ -189,8 +192,8 @@ impl Editor {
         }
     }
     fn fixed(&self) -> bool {
-        if let Mode::Form(s) = self.mode {
-            return !s.options(self.field).is_empty();
+        if let Mode::Form(_) = self.mode {
+            return !self.options().is_empty();
         }
         matches!(
             (&self.mode, self.field),
@@ -261,6 +264,9 @@ impl Editor {
                 s.models.remove(key);
                 s.options.remove(key);
                 s.effort.remove(key);
+                if s.compaction_model == *key && !discovered {
+                    s.compaction_model.clear();
+                }
                 if &s.model == key && !discovered {
                     s.model.clear();
                 }
@@ -340,6 +346,9 @@ impl Editor {
                 if let Some(old) = &self.original
                     && *old != key
                 {
+                    if &s.compaction_model == old {
+                        s.compaction_model = key.clone();
+                    }
                     s.models.remove(old);
                     s.options.remove(old);
                     s.effort.remove(old);
@@ -740,6 +749,8 @@ impl Editor {
                     && val != "{}"
                 {
                     "••••••"
+                } else if self.mode == Mode::Form(Section::Agent) && i == 4 && val.is_empty() {
+                    "Follow chat model"
                 } else if val.is_empty() && !active {
                     "—"
                 } else {
@@ -775,7 +786,14 @@ impl Editor {
                 "↵ save  ↑↓  ←→  Esc",
             ],
         };
-        let choices = if list {
+        let choices = if self.mode == Mode::Form(Section::Agent) && self.field == 4 {
+            let selected = &self.values[4];
+            if selected.is_empty() {
+                "Default · follows the active model".into()
+            } else {
+                b.settings.models.get(selected).unwrap_or(selected).clone()
+            }
+        } else if list {
             self.items
                 .get(current)
                 .and_then(|k| b.settings.models.get(k))

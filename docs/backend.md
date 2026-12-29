@@ -76,3 +76,9 @@ Before the response stream begins, transient HTTP failures can repeat the curren
 The backend loads scoped AGENTS files at the start of each turn and on file-tool access. Their contents enter the system context separately from the persisted transcript. Frontends should handle approval requests for parent directories like other external file approvals.
 
 `Backend::context_usage(&session)` returns the current context measurement. Use `Event::Context` to update a live gauge. If `history_bytes` is set, the capacity and usage refer to the fallback history byte budget. For known models the units are tokens. Show an estimate when `estimated` is true. Divide by the full `capacity` for the meter. `compact_percent` is the effective percentage used to trigger compaction before a request, including the history fallback and any lower prompt ceiling. Refresh on session and model changes. Preserve live measurements while a settings view is open.
+
+## Diagnostics and compaction
+
+`Backend::filtered_logs(query)` accepts space-separated terms including `session` and `errors`. Use the session and turn IDs to follow one request through child agents, provider attempts and context checks. Log categories and metadata only. Never pass raw provider errors or user content to the file logger.
+
+`Settings::compaction_model` accepts a configured alias or provider-qualified ID. An empty string follows the current model. Validate choices with `Backend::valid_model_choice`. The calling model controls the trigger and retained tail. Each summary worker uses its own input budget and connection settings. Model usage includes summary calls, but those calls leave the main context gauge unchanged.

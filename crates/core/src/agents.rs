@@ -432,7 +432,11 @@ pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
         let monitor = progress.clone();
         let isolated = a["isolation"] == "worktree";
         let source = t.app.store.clone();
-        child.app.shared = Default::default();
+        child.app.shared = Arc::new(Shared {
+            parent_session: Some(t.app.session.clone()),
+            ..Default::default()
+        });
+        child.log("INFO", "agent.queued");
         let cancel = child.cancel.clone();
         let mut runs = runs.lock().unwrap();
         ensure!(!t.cancel.is_cancelled(), "Interrupted");
@@ -441,6 +445,7 @@ pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
             let Ok(_slot) = slots.acquire().await else {
                 return;
             };
+            child.log("INFO", "agent.start");
             let started = Instant::now();
             monitor.lock().unwrap().start = Some(started);
             let operation = async {
@@ -496,6 +501,18 @@ pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
                 Ok(Err(e)) => (AgentStatus::Failed, format!("{e:#}")),
                 Ok(Ok(text)) => (AgentStatus::Succeeded, text),
             };
+            child.log(
+                if status == AgentStatus::Succeeded {
+                    "INFO"
+                } else {
+                    "WARNING"
+                },
+                &format!(
+                    "agent.finish status={status:?} elapsed_ms={} changes={}",
+                    started.elapsed().as_millis(),
+                    changes.len()
+                ),
+            );
             send.send_replace(Some(Outcome {
                 status,
                 report,

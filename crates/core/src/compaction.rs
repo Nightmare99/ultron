@@ -269,19 +269,32 @@ impl providers::Model {
         ensure!(!text.trim().is_empty(), "Empty summary");
         Ok(text)
     }
-    async fn summarize(&self, messages: &[Message], max: usize) -> String {
+    async fn summarize(&self, messages: &[Message], max: usize, mut unavailable: bool) -> String {
         let t = &self.turn;
         let budget = t.app.chunk_size();
-        let segments = pack(
-            messages
-                .iter()
-                .map(|m| shorten(&note(m), 18000.min(budget)))
-                .collect(),
-            budget,
-        );
+        // A tiny worker window must not silently discard the middle of an
+        // otherwise retained note. Split into ordered, UTF-8 safe segments.
+        let mut parts = Vec::new();
+        for message in messages {
+            let text = shorten(&note(message), 18000);
+            let mut rest = text.as_str();
+            while rest.len() > budget {
+                let (head, tail) = rest.split_at(rest.floor_char_boundary(budget));
+                parts.push(head.to_string());
+                rest = tail;
+            }
+            parts.push(rest.to_string());
+        }
+        let segments = pack(parts, budget);
         let mut notes = vec![];
         let mut fallback_used = false;
-        let mut unavailable = false;
+        t.log(
+            "INFO",
+            &format!(
+                "compaction.segments count={} limit_bytes={budget}",
+                segments.len()
+            ),
+        );
         for (index, chunk) in segments.iter().enumerate() {
             if t.progress.is_none() && !unavailable {
                 t.emit(Event::Compaction(Compaction::Summarizing {
@@ -341,6 +354,9 @@ impl providers::Model {
             if notes.len() >= count {
                 break;
             }
+        }
+        if fallback_used {
+            t.log("WARNING", "compaction.fallback reason=summary_unavailable");
         }
         if fallback_used && t.progress.is_none() {
             t.emit(Event::Notice(
@@ -435,7 +451,32 @@ impl providers::Model {
             room >= 128,
             "Insufficient context for the latest input. Shorten the prompt or increase the model's input limit."
         );
-        let summary = self.summarize(&h[..cut], room.min(24000)).await;
+        // Use the main model to decide what fits. The summary worker has its
+        // own endpoint, input budget and effort, and receives text only.
+        let override_name = turn.app.settings.compaction_model.trim();
+        let mut worker_turn = turn.clone();
+        let mut unavailable = false;
+        if !override_name.is_empty() && override_name != turn.app.model {
+            if turn.app.valid_model_choice(override_name) {
+                worker_turn.app.model = override_name.into();
+            } else {
+                turn.log("WARNING", "compaction.invalid_model");
+                unavailable = true;
+            }
+        }
+        let worker = providers::Model::new(worker_turn)?;
+        let started = std::time::Instant::now();
+        let before = self.history_size(h);
+        worker.turn.log(
+            "INFO",
+            &format!(
+                "compaction.start manual={manual} history_bytes={before} summarized={cut} kept={}",
+                h.len() - cut
+            ),
+        );
+        let summary = worker
+            .summarize(&h[..cut], room.min(24000), unavailable)
+            .await;
         let mut prefix = vec![Message::user(format!(
             "Earlier session summary:\n{summary}"
         ))];
@@ -449,6 +490,7 @@ impl providers::Model {
             }));
         }
         h.splice(..cut, prefix);
+        turn.log("INFO",&format!("compaction.complete elapsed_ms={} before_bytes={before} after_bytes={} summary_bytes={}",started.elapsed().as_millis(),self.history_size(h),summary.len()));
         Ok(summary)
     }
 
@@ -537,6 +579,23 @@ impl providers::Model {
             room = room.min((before / 2).max(required));
         }
         let compact = before >= room || measured_full;
+        let units = if budget.history_bytes {
+            "bytes"
+        } else {
+            "tokens"
+        };
+        let estimate = if budget.history_bytes {
+            before + image_bytes
+        } else {
+            (before + fixed + image_bytes).div_ceil(3)
+        } as u64;
+        self.turn.log(
+            if compact { "INFO" } else { "DEBUG" },
+            &format!(
+                "context.check history_bytes={before} fixed_bytes={fixed} images={} projected={} capacity={} units={units} trigger_pct={} retry={retry} compact={compact}",
+                attachments.len(),projected.unwrap_or(0).max(estimate),budget.capacity,budget.compact_percent
+            ),
+        );
         if compact {
             self.compact(&mut history, room, false).await?;
         }
@@ -579,6 +638,64 @@ impl providers::Model {
 mod tests {
     use super::*;
     use crate::test_provider::*;
+
+    #[tokio::test]
+    async fn compaction_routes_only_text_to_the_selected_alias_on_its_own_endpoint() {
+        let (_dir, mut b, main) = setup().await;
+        let (_dir2, summary, other) = setup().await;
+        b.settings.compaction_model = "small".into();
+        b.settings
+            .models
+            .insert("small".into(), "ollama:summary".into());
+        b.settings.options.insert(
+            "small".into(),
+            ModelOptions {
+                max_input_tokens: Some(4096),
+                ..summary.options()
+            },
+        );
+        b.settings.compact_bytes = 12000;
+        let mut s = b.store.load_or_new(&b.session).unwrap();
+        s.history = vec![
+            Message::user("earlier".repeat(1700)),
+            Message::assistant("Ready"),
+        ];
+        b.store.save(&s).unwrap();
+        let mock = async {
+            for label in ["part one", "part two", "part three", "joined"] {
+                let payload = respond(&other, json!({"content":label}), 200).await;
+                assert_eq!(payload["model"], "summary");
+                assert!(payload["tools"].is_null());
+                assert!(payload["messages"][1]["content"].as_str().unwrap().len() < 5000);
+            }
+            let chat = respond(&main, json!({"content":"complete"}), 200).await;
+            assert!(chat.to_string().contains("joined"));
+            assert_eq!(chat["model"], "test");
+            assert!(!chat["tools"].is_null());
+        };
+        let (tx, _rx) = channel();
+        let (answer, ()) = tokio::join!(b.turn("Continue".into(), None, tx.clone()), mock);
+        assert_eq!(answer.unwrap(), "complete");
+        let (summary, request) = tokio::join!(
+            b.turn("/compact".into(), None, tx),
+            respond(&other, json!({"content":"saved"}), 200)
+        );
+        assert_eq!(request["model"], "summary");
+        assert_eq!(summary.unwrap(), "saved");
+        assert_eq!(b.store.session(&b.session).unwrap().model, b.model);
+    }
+
+    #[tokio::test]
+    async fn removed_summary_alias_falls_back_locally_without_sending_to_another_provider() {
+        let (_dir, mut b, _server) = setup().await;
+        b.settings.compaction_model = "gone".into();
+        let mut s = b.store.load_or_new(&b.session).unwrap();
+        s.history = vec![Message::user("goal"), Message::assistant("answer")];
+        b.store.save(&s).unwrap();
+        let (tx, _rx) = channel();
+        let summary = b.turn("/compact".into(), None, tx).await.unwrap();
+        assert!(summary.contains("goal") && summary.contains("fallback"));
+    }
 
     #[tokio::test]
     async fn gauge_uses_latest_main_context_and_tracks_window_changes() {

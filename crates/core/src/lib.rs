@@ -117,6 +117,7 @@ pub struct Backend {
 }
 #[derive(Default)]
 struct Shared {
+    parent_session: Option<String>,
     interrupt: Mutex<CancellationToken>,
     pending: Mutex<Vec<String>>,
     context_tokens: Mutex<Option<u64>>,
@@ -190,6 +191,16 @@ impl Turn {
             reply,
         });
         let answer = answer.await.context("Cancelled")?;
+        if approval {
+            let granted = matches!(
+                answer.trim().to_lowercase().as_str(),
+                "y" | "yes" | "allow shell for this session"
+            );
+            self.log(
+                "INFO",
+                &format!("permission.decision shell={shell} granted={granted}"),
+            );
+        }
         if shell && answer == "Allow shell for this session" {
             self.app
                 .shared
@@ -416,6 +427,25 @@ impl Backend {
             .cloned()
             .unwrap_or_default()
     }
+    /// Accept a configured alias or an explicit provider-qualified model.
+    pub fn valid_model_choice(&self, name: &str) -> bool {
+        self.models().iter().any(|m| m == name)
+            || name.split_once(':').is_some_and(|(provider, id)| {
+                !id.trim().is_empty()
+                    && !id.contains(char::is_whitespace)
+                    && matches!(
+                        provider,
+                        "ollama"
+                            | "openai"
+                            | "responses"
+                            | "azure"
+                            | "anthropic"
+                            | "copilot"
+                            | "chatgpt"
+                            | "antigravity"
+                    )
+            })
+    }
     pub fn models(&self) -> Vec<String> {
         let mut names = self.store.models();
         names.extend(self.settings.models.keys().cloned());
@@ -472,13 +502,38 @@ impl Backend {
             self.has_model(),
             "No model selected. Choose a model before starting a turn."
         );
-        self.log("INFO", "turn started");
+        let turn_id = id();
+        let start = std::time::Instant::now();
+        self.log(
+            "INFO",
+            &format!(
+                "turn.start turn={turn_id} image={} manual_compaction={} version={}",
+                image.is_some(),
+                input == "/compact",
+                env!("CARGO_PKG_VERSION")
+            ),
+        );
         let cancel = self.shared.interrupt.lock().unwrap().child_token();
-        tokio::select! {
+        let result = tokio::select! {
             biased;
-            _ = cancel.cancelled() => bail!("Interrupted"),
-            result = self.run_turn(input, image, tx, cancel.clone()) => result,
-        }
+            _ = cancel.cancelled() => Err(anyhow::anyhow!("Interrupted")),
+            result = self.run_turn(input, image, tx, cancel.clone(),turn_id.clone()) => result,
+        };
+        let (level, event) = match &result {
+            Ok(_) => ("INFO", "turn.complete".to_owned()),
+            Err(e) => (
+                "ERROR",
+                format!("turn.failed reason={}", logging::failure(e)),
+            ),
+        };
+        self.log(
+            level,
+            &format!(
+                "{event} turn={turn_id} elapsed_ms={}",
+                start.elapsed().as_millis()
+            ),
+        );
+        result
     }
     async fn run_turn(
         &self,
@@ -486,11 +541,12 @@ impl Backend {
         image: Option<Vec<u8>>,
         tx: Sender,
         cancel: CancellationToken,
+        turn_id: String,
     ) -> Result<String> {
         let t = Turn {
             app: self.clone(),
             tx,
-            id: id(),
+            id: turn_id,
             progress: None,
             followups: Default::default(),
             evidence: Default::default(),
@@ -583,7 +639,6 @@ impl Backend {
         session.model = self.model.clone();
         self.store.save(&session)?;
         guard.saved = true;
-        self.log("INFO", "turn completed");
         Ok(reply)
     }
 }

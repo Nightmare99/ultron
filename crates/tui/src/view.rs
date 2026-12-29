@@ -1098,7 +1098,31 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
             }
         } else {
             for line in text.split('\n') {
-                lines.wrap(Line::from(line).fg(diff_color(line, &p)), inner as usize);
+                if title == "Logs"
+                    && let Some((when, rest)) = line.split_once(' ')
+                    && when.ends_with('Z')
+                    && let Some((level, body)) = rest.split_once(' ')
+                {
+                    let ink = match level {
+                        "CRITICAL" | "ERROR" => p.red,
+                        "WARNING" => Color::Rgb(235, 188, 101),
+                        "DEBUG" => p.sub,
+                        _ => accent,
+                    };
+                    let (event, fields) = body.split_once(' ').unwrap_or((body, ""));
+                    lines.wrap(
+                        Line::from(vec![
+                            Span::styled(format!("{}  ", when.replace('T', " ")), p.sub),
+                            Span::styled(format!("{level}  "), ink),
+                            Span::styled(event, p.fg).bold(),
+                        ]),
+                        inner as usize,
+                    );
+                    lines.wrap(Line::from(fields).fg(p.sub), inner as usize);
+                    lines.push(Line::default());
+                } else {
+                    lines.wrap(Line::from(line).fg(diff_color(line, &p)), inner as usize);
+                }
             }
         }
         if let Some(c) = &a.review_update {
