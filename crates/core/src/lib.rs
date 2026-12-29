@@ -397,6 +397,11 @@ impl Backend {
     pub fn queue_followup(&self, text: String) {
         self.shared.pending.lock().unwrap().push(text);
     }
+    /// Withdraw the newest follow-up atomically. Once a turn has claimed
+    /// the queue, its messages can no longer be withdrawn.
+    pub fn pop_followup(&self) -> Option<String> {
+        self.shared.pending.lock().unwrap().pop()
+    }
     pub fn take_pending(&self) -> Vec<String> {
         std::mem::take(&mut *self.shared.pending.lock().unwrap())
     }

@@ -991,6 +991,27 @@ impl App {
         self.unsent.clear();
         Ok(())
     }
+    pub(crate) fn can_edit_queued(&self) -> bool {
+        !self.pending.is_empty()
+            && self.input.is_empty()
+            && self.png.is_none()
+            && self.question.is_none()
+            && self.choices.is_empty()
+    }
+    fn edit_queued(&mut self) {
+        // Messages deferred by a model switch always follow the active
+        // model's queue. The visible queue can lag behind a FollowUp event.
+        if let Some(text) = self.deferred.pop().or_else(|| self.b.pop_followup()) {
+            self.pending.pop_back();
+            self.hist = self
+                .history
+                .iter()
+                .rposition(|s| s == &text)
+                .unwrap_or(self.history.len());
+            self.unsent.clear();
+            self.set(text);
+        }
+    }
     fn recall(&mut self, up: bool, search: bool) {
         if self.hist == self.history.len() {
             self.unsent = self.input.clone();
@@ -1979,6 +2000,7 @@ impl App {
             }
             K::Up if ctrl && self.question.is_none() => self.composer = Composer::Write,
             K::Char('r') if ctrl && self.question.is_none() => self.recall(true, true),
+            K::Up if k.modifiers.is_empty() && self.can_edit_queued() => self.edit_queued(),
             K::Up | K::Down if self.composer.expanded() && self.choices.is_empty() && !alt => {
                 let before = &self.input[..self.cursor];
                 let row_start = before.rfind('\n').map_or(0, |i| i + 1);
@@ -2501,6 +2523,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn up_withdraws_only_the_newest_pending_message_for_editing() {
+        let (_dir, mut a) = fixture();
+        a.task = Some(tokio::spawn(std::future::pending()));
+        a.accepting = true;
+        for prompt in ["first", "second\n界"] {
+            a.insert(prompt);
+            press(&mut a, K::Enter);
+        }
+        let queued = screen(&mut a, 52, 20);
+        assert!(queued.contains("Queued (2)") && queued.contains("↑ edit"));
+        press(&mut a, K::Up);
+        assert_eq!(a.input, "second\n界");
+        assert_eq!(a.cursor, a.input.len());
+        assert_eq!(a.pending, ["first"]);
+        a.insert(" edited");
+        press(&mut a, K::Enter);
+        let claimed = a.b.take_pending();
+        assert_eq!(claimed, ["first", "second\n界 edited"]);
+        // The worker won the race, but the TUI hasn't received its events.
+        press(&mut a, K::Up);
+        assert!(a.input.is_empty());
+        assert_eq!(a.pending, claimed);
+        for text in claimed {
+            a.event(Event::FollowUp(text));
+        }
+        assert!(a.pending.is_empty());
+        press(&mut a, K::Up);
+        assert_eq!(a.input, "second\n界 edited");
+        assert!(a.b.take_pending().is_empty());
+    }
+
+    #[tokio::test]
     async fn switching_defers_new_input_and_preserves_the_current_turn() {
         let (_dir, mut a) = fixture();
         a.command("/model ollama:alpha".into()).unwrap();
@@ -2525,6 +2579,11 @@ mod tests {
         assert!(screen(&mut a, 90, 25).contains("→ second"));
         press(&mut a, K::Enter);
         assert!(active.take_pending().is_empty());
+        assert_eq!(a.deferred, ["unsent"]);
+        press(&mut a, K::Up);
+        assert_eq!(a.input, "unsent");
+        assert!(a.deferred.is_empty() && a.pending.is_empty());
+        press(&mut a, K::Enter);
         assert_eq!(a.deferred, ["unsent"]);
         a.set("/model ollama:alpha".into());
         press(&mut a, K::Enter);
@@ -3139,7 +3198,7 @@ mod tests {
         assert_eq!(a.log.len(), 1);
         let wide = screen(&mut a, 72, 26);
         assert!(
-            wide.contains("  You\n  Plan")
+            wide.contains("    You\n    Plan")
                 && wide.contains("TODOs  1/4")
                 && wide.contains("Testing the parser"),
             "{wide}"

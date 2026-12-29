@@ -689,6 +689,7 @@ fn format_entry(name: &str, text: &str, width: u16, accent: Color, p: &Palette) 
     }
     let level = name.strip_prefix("Notification · ");
     let notice = name == "Notification" || level.is_some();
+    let padded = notice || name == "You";
     let tone = match level {
         Some("Info") => CYAN,
         Some("Success") => p.good,
@@ -704,7 +705,7 @@ fn format_entry(name: &str, text: &str, width: u16, accent: Color, p: &Palette) 
         );
     }
     if notice || matches!(name, "You" | "Ultron" | "Ultron ·") {
-        let width = if notice {
+        let width = if padded {
             width.saturating_sub(4).max(1)
         } else {
             width
@@ -723,16 +724,19 @@ fn format_entry(name: &str, text: &str, width: u16, accent: Color, p: &Palette) 
             )
         }
     }
-    if notice {
+    if padded {
+        let background = if name == "You" {
+            p.panel
+        } else if level.is_some() {
+            blend(p.notification, tone, 0.065)
+        } else {
+            p.notification
+        };
         lines.header(Line::default());
         lines.omit_gutter(2);
         lines.push(Line::default());
         for line in &mut lines.lines {
-            line.style.bg = Some(if level.is_some() {
-                blend(p.notification, tone, 0.065)
-            } else {
-                p.notification
-            });
+            line.style.bg = Some(background);
             line.spans.insert(
                 0,
                 if level.is_some() {
@@ -1371,18 +1375,27 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
             && bottom > body_y + 1
         {
             bottom -= 1;
+            let room = width - pad * 2;
+            let hint = if room >= 28 && a.can_edit_queued() {
+                "↑ edit"
+            } else {
+                ""
+            };
+            let hint_width = hint.width() as u16;
+            let preview = format!(
+                "Queued ({})   {}",
+                a.pending.len(),
+                latest.replace('\n', " ")
+            );
             draw(
                 f,
                 pad,
                 bottom,
-                width - pad * 2,
-                &format!(
-                    "Queued ({})   {}",
-                    a.pending.len(),
-                    latest.replace('\n', " ")
-                ),
+                room,
+                &elide(&preview, room.saturating_sub(hint_width + 2)),
                 accent,
             );
+            draw(f, pad + room - hint_width, bottom, hint_width, hint, p.sub);
         }
         if a.compacting.is_none() {
             // Keep at least three transcript rows. The question picker and
@@ -1738,6 +1751,28 @@ mod tests {
         assert_eq!(violet.lines, render(CYAN).lines);
         assert_eq!(violet[1].spans[0].style.fg, Some(CYAN));
     }
+    #[test]
+    fn sent_prompts_use_the_input_background_and_keep_markdown_inside_padding() {
+        let mut settings = ultron_core::Settings::default();
+        settings.palette.insert("panel".into(), "#252525".into());
+        let p = Palette::new(&settings);
+        let lines = format_entry("You", "**Check** all tests again", 16, CYAN, &p);
+        let area = Rect::new(0, 0, 16, lines.len() as u16);
+        let mut buf = Buffer::empty(area);
+        buf.set_style(area, Style::default().bg(BG));
+        for (row, line) in lines.iter().enumerate() {
+            line.render(Rect::new(0, row as u16, 16, 1), &mut buf);
+        }
+        assert_eq!(buf[(2, 1)].symbol(), "Y");
+        assert_eq!(buf[(2, 2)].symbol(), "C");
+        assert!(buf[(2, 2)].modifier.contains(Modifier::BOLD));
+        for y in 0..area.height - 1 {
+            assert!((0..16).all(|x| buf[(x, y)].bg == Color::Rgb(37, 37, 37)));
+            assert!([0, 1, 14, 15].iter().all(|&x| buf[(x, y)].symbol() == " "));
+        }
+        assert_eq!(buf[(0, area.height - 1)].bg, BG);
+    }
+
     #[test]
     fn notification_tints_each_wrapped_row_and_keeps_separator_black() {
         let mut settings = ultron_core::Settings::default();
