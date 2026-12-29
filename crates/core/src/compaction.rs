@@ -213,6 +213,8 @@ impl Backend {
 pub(super) struct Checkpoint {
     seen: usize,
     fixed: usize,
+    guidance: String,
+    temporary_input: bool,
     pub(super) reducible: bool,
     pub(super) reduced: bool,
     history: Vec<Message>,
@@ -389,6 +391,16 @@ impl providers::Model {
         clean(h);
         let turn = &self.turn;
         let keep = turn.app.settings.keep_recent_turns.clamp(1, 20);
+        // Budget the retained tail as it will actually be sent. Only retire
+        // signed state when a summary really replaces the old prefix below.
+        let reset = self.prefix_bound_thinking();
+        let retained_size = |tail: &[Message]| {
+            if reset {
+                size(tail)
+            } else {
+                self.history_size(tail)
+            }
+        };
         // Start the tail on a user turn, never in the middle of a tool exchange.
         let mut cut = h.len();
         let tail_limit = budget.saturating_mul(2) / 3;
@@ -399,7 +411,7 @@ impl providers::Model {
             .filter(|(_, m)| user_input(m))
             .take(keep)
         {
-            if i == 0 || self.history_size(&h[i..]) > tail_limit {
+            if i == 0 || retained_size(&h[i..]) > tail_limit {
                 break;
             }
             cut = i;
@@ -416,7 +428,7 @@ impl providers::Model {
             // Leave space for the assistant's complete signed call and a
             // continuation note before dividing the rest among the results.
             let tail_limit = if matches!(h[cut], Message::Assistant { .. }) {
-                tail_limit.min(budget.saturating_sub(self.history_size(&h[cut..=cut]) + 1024))
+                tail_limit.min(budget.saturating_sub(retained_size(&h[cut..=cut]) + 1024))
             } else {
                 tail_limit
             };
@@ -446,7 +458,7 @@ impl providers::Model {
         if cut == 0 {
             return Ok(String::new());
         }
-        let room = budget.saturating_sub(self.history_size(&h[cut..]) + 256);
+        let room = budget.saturating_sub(retained_size(&h[cut..]) + 256);
         ensure!(
             room >= 128,
             "Insufficient context for the latest input. Shorten the prompt or increase the model's input limit."
@@ -490,6 +502,9 @@ impl providers::Model {
             }));
         }
         h.splice(..cut, prefix);
+        if reset {
+            self.clear_claude_replay("compaction");
+        }
         turn.log("INFO",&format!("compaction.complete elapsed_ms={} before_bytes={before} after_bytes={} summary_bytes={}",started.elapsed().as_millis(),self.history_size(h),summary.len()));
         Ok(summary)
     }
@@ -507,15 +522,31 @@ impl providers::Model {
             .cloned()
             .partition(|m| matches!(m, Message::System { .. }));
         let guidance = self.turn.guidance.lock().unwrap().render();
-        if !guidance.is_empty() {
-            system.push(Message::system(guidance));
-        }
         let seen = history.len();
-        let previous_fixed = {
+        let (previous_fixed, reset) = {
             let checkpoint = self.checkpoint.lock().unwrap();
             checkpoint.apply(&mut history);
-            (checkpoint.seen > 0).then_some(checkpoint.fixed)
+            // Images and steering text are appended only to the wire request.
+            // They disappear or move when Rig appends the next tool exchange.
+            let reset = if checkpoint.seen == 0 || retry {
+                None
+            } else if checkpoint.guidance != guidance {
+                Some("guidance_changed")
+            } else if checkpoint.temporary_input {
+                Some("temporary_input")
+            } else {
+                None
+            };
+            ((checkpoint.seen > 0).then_some(checkpoint.fixed), reset)
         };
+        if let Some(reason) = reset
+            && self.prefix_bound_thinking()
+        {
+            self.clear_claude_replay(reason);
+        }
+        if !guidance.is_empty() {
+            system.push(Message::system(guidance.as_str()));
+        }
         clean(&mut history);
         let fixed = size(&system)
             + followup.map_or(0, |m| size(std::slice::from_ref(m)))
@@ -618,6 +649,8 @@ impl providers::Model {
         *self.checkpoint.lock().unwrap() = Checkpoint {
             seen,
             fixed,
+            guidance,
+            temporary_input: !pictures.is_empty() || followup.is_some(),
             reduced: retry,
             reducible: history.len() > 1 && after >= 32 * 1024,
             history: history.clone(),

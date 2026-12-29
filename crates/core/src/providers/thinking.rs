@@ -189,6 +189,14 @@ impl Thinking {
     }
 }
 
+// Claude 5 families can bind thinking to prior messages. Older manual
+// extended-thinking tool loops require the original signed assistant blocks.
+pub(super) fn claude_five(name: &str) -> bool {
+    ["opus-5", "sonnet-5", "haiku-5", "fable-5", "mythos-5"]
+        .iter()
+        .any(|s| name.contains(s))
+}
+
 // Opt in where supported. Copilot's Chat endpoint, including Claude models,
 // uses reasoning_effort and its own signed fields, never native Messages knobs.
 pub(super) fn request(w: Wire, model: &str, info: &V, body: &mut V) -> bool {
@@ -221,20 +229,11 @@ pub(super) fn request(w: Wire, model: &str, info: &V, body: &mut V) -> bool {
             }
         }
         Claude if name.starts_with("claude-") => {
-            let adaptive = [
-                "opus-4-6",
-                "opus-4-7",
-                "opus-4-8",
-                "sonnet-4-6",
-                "opus-5",
-                "sonnet-5",
-                "haiku-5",
-                "fable-5",
-                "mythos-5",
-            ]
-            .iter()
-            .any(|s| name.contains(s));
-            if adaptive {
+            if claude_five(&name)
+                || ["opus-4-6", "opus-4-7", "opus-4-8", "sonnet-4-6"]
+                    .iter()
+                    .any(|s| name.contains(s))
+            {
                 body["thinking"] = json!({"type":"adaptive","display":"summarized"});
             } else if body["output_config"]["effort"].is_string()
                 && body["max_tokens"].as_u64().unwrap_or(0) > 2048

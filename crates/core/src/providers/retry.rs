@@ -121,6 +121,65 @@ fn delay(attempt: u8, after: Option<u64>) -> Option<Duration> {
     Some(Duration::from_millis(500 << attempt).max(Duration::from_secs(after.unwrap_or(0))))
 }
 
+fn request_id(headers: &reqwest::header::HeaderMap) -> Option<&str> {
+    [
+        "x-github-request-id",
+        "x-request-id",
+        "request-id",
+        "x-ms-request-id",
+        "apim-request-id",
+    ]
+    .iter()
+    .filter_map(|key| headers.get(*key)?.to_str().ok())
+    .find(|id| {
+        (1..=80).contains(&id.len())
+            && (id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'-'))
+                || id
+                    .strip_prefix("req_")
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric())))
+    })
+}
+
+// A rejection of a previous block is distinct from a provider that does not
+// support the optional thinking setting for the *next* response.
+fn claude_rejection(lower: &str) -> Option<&'static str> {
+    if lower.contains("prefix_binding_mismatch")
+        || lower.contains("bound to a different conversation")
+        || lower.contains("prefix_mismatch_behavior")
+    {
+        Some("thinking_prefix")
+    } else if lower.contains("thinking")
+        && (lower.contains("signature") || lower.contains("cannot be modified"))
+    {
+        Some("thinking_signature")
+    } else if lower.contains("tool_use_id") || lower.contains("tool_result") {
+        Some("tool_pair")
+    } else {
+        None
+    }
+}
+
+fn remove_claude_thinking(body: &mut V) -> bool {
+    let mut removed = false;
+    for message in body["messages"].as_array_mut().into_iter().flatten() {
+        if message["role"] == "assistant"
+            && let Some(parts) = message["content"].as_array_mut()
+        {
+            let len = parts.len();
+            parts.retain(|block| {
+                !matches!(
+                    block["type"].as_str(),
+                    Some("thinking" | "redacted_thinking")
+                )
+            });
+            removed |= parts.len() != len;
+        }
+    }
+    removed
+}
+
 // Never print raw provider bodies, which may include input, signatures or
 // credentials. Machine-readable error names and parameter paths are useful
 // when diagnosing a persistent rejection.
@@ -194,15 +253,38 @@ impl Model {
         } else {
             None
         };
-        let vision = self.provider == "copilot" && image_urls(wire, &mut body).next().is_some();
-        let req = if vision {
+        let vision = match wire {
+            Chat | Responses => image_urls(wire, &mut body).next().is_some(),
+            Claude => body["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|msg| {
+                    msg["content"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(|p| p["type"] == "image"))
+                }),
+            Google => body["request"]["contents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|msg| {
+                    msg["parts"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(|p| p.get("inlineData").is_some()))
+                }),
+        };
+        let copilot_vision = self.provider == "copilot" && vision;
+        let req = if copilot_vision {
             req.header("Copilot-Vision-Request", "true")
         } else {
             req
         };
         let mut request = req.json(&body);
         let mut attempt = 0;
+        let mut sent = 0;
         loop {
+            sent += 1;
             let mut next = request.try_clone();
             let (reason, wait) = match request.send().await {
                 Ok(res) if res.status().is_success() => return Ok(res),
@@ -223,19 +305,16 @@ impl Model {
                     }
                     let raw = String::from_utf8_lossy(&bytes);
                     let lower = raw.to_ascii_lowercase();
-                    let request_id = res
-                        .headers()
-                        .get("x-github-request-id")
-                        .or_else(|| res.headers().get("x-request-id"))
-                        .and_then(|h| h.to_str().ok())
-                        .filter(|id| {
-                            (1..=80).contains(&id.len())
-                                && id
-                                    .bytes()
-                                    .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'-'))
-                        });
+                    let request_id = request_id(res.headers());
+                    let claude_issue = if wire == Claude && matches!(code, 400 | 422) {
+                        claude_rejection(&lower)
+                    } else {
+                        None
+                    };
                     let category = if code == 413 || compaction::overflow(&lower) {
                         "context_limit"
+                    } else if let Some(issue) = claude_issue {
+                        issue
                     } else if matches!(code, 401 | 403) {
                         "credentials"
                     } else if code == 429 {
@@ -247,11 +326,24 @@ impl Model {
                     } else {
                         "rejected"
                     };
-                    self.turn.log("WARNING",&format!("http.rejected status={code} reason={category} attempt={} vision={vision} request_id={}",attempt+1,request_id.unwrap_or("-")));
+                    self.turn.log("WARNING",&format!("http.rejected status={code} reason={category} attempt={sent} vision={vision} request_id={}",request_id.unwrap_or("-")));
                     if code == 413 || matches!(code, 400 | 422) && compaction::overflow(&lower) {
                         bail!("Provider context length exceeded ({status})")
                     }
-                    if matches!(code, 400 | 403 | 422)
+                    // Recover once if a gateway rejects a signed prefix we
+                    // thought was valid. Never execute the tools again or
+                    // disable adaptive thinking on the fresh response.
+                    if matches!(claude_issue, Some("thinking_prefix" | "thinking_signature"))
+                        && body["thinking"]["type"] != "enabled"
+                        && remove_claude_thinking(&mut body)
+                    {
+                        self.clear_claude_replay(category);
+                        fallback = None;
+                        request = next.context("Cannot rebuild provider request")?.json(&body);
+                        continue;
+                    }
+                    if claude_issue.is_none()
+                        && matches!(code, 400 | 403 | 422)
                         && ["summary", "summaries", "thinking", "thoughts"]
                             .iter()
                             .any(|word| lower.contains(word))
@@ -268,6 +360,8 @@ impl Model {
                         } else {
                             parent[key] = previous;
                         }
+                        self.turn
+                            .log("INFO", "http.fallback reason=thinking_option");
                         request = next.context("Cannot rebuild provider request")?.json(&body);
                         continue;
                     }
@@ -287,7 +381,7 @@ impl Model {
                         && ["too large", "exceed", "dimensions", "size limit"]
                             .iter()
                             .any(|s| lower.contains(s));
-                    let smaller = vision
+                    let smaller = copilot_vision
                         && attempt == 0
                         && matches!(code, 400 | 422)
                         && (limit == 1 || image_size_error)
@@ -302,13 +396,27 @@ impl Model {
                             .map(|s| format!(" · retry after {s}s"))
                             .unwrap_or_default();
                         let mut detail = String::new();
-                        if code == 400 && self.provider == "copilot" && !summary {
-                            if self.checkpoint.lock().unwrap().reduced {
-                                detail.push_str(" · smaller request also rejected");
-                            }
-                            if let Some(id) = request_id {
-                                detail.push_str(&format!(" · request {id}"));
-                            }
+                        if let Some(issue) = claude_issue {
+                            detail.push_str(match issue {
+                                "thinking_prefix" => {
+                                    " · thinking belongs to a different conversation prefix"
+                                }
+                                "thinking_signature" => " · rejected thinking signature",
+                                _ => " · check tool calls and results",
+                            });
+                        }
+                        if code == 400
+                            && self.provider == "copilot"
+                            && !summary
+                            && self.checkpoint.lock().unwrap().reduced
+                        {
+                            detail.push_str(" · smaller request also rejected");
+                        }
+                        if (self.provider == "copilot" || wire == Claude)
+                            && matches!(code, 400 | 422)
+                            && let Some(id) = request_id
+                        {
+                            detail.push_str(&format!(" · request {id}"));
                         }
                         bail!(
                             "{} rejected request ({status}){}{cooldown}{detail}",
@@ -359,6 +467,17 @@ impl Model {
 mod tests {
     use super::*;
     use crate::test_provider::*;
+
+    #[test]
+    fn foundry_and_anthropic_diagnostics_use_only_recognized_request_ids() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-request-id", "Bearer SECRET".parse().unwrap());
+        assert_eq!(request_id(&headers), None);
+        headers.insert("x-ms-request-id", "0abc-1234".parse().unwrap());
+        assert_eq!(request_id(&headers), Some("0abc-1234"));
+        headers.insert("request-id", "req_012XYZ".parse().unwrap());
+        assert_eq!(request_id(&headers), Some("req_012XYZ"));
+    }
 
     #[test]
     fn transient_and_permanent_rejections_have_different_budgets() {

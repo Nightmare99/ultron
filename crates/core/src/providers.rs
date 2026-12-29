@@ -157,6 +157,27 @@ impl Model {
             .sum()
     }
 
+    // Native thinking blocks are tied to the messages *before* their tool use.
+    // A client-written summary changes that prefix even in the retained tail.
+    // Rig holds tool calls, text and results separately from this private state.
+    pub(super) fn prefix_bound_thinking(&self) -> bool {
+        self.provider == "anthropic" && thinking::claude_five(&self.name.to_ascii_lowercase())
+    }
+
+    pub(super) fn clear_claude_replay(&self, reason: &str) {
+        debug_assert_eq!(self.provider, "anthropic");
+        let mut replay = self.replay.lock().unwrap();
+        let blocks: usize = replay.values().map(|r| r.blocks.len()).sum();
+        replay.clear();
+        drop(replay);
+        if blocks > 0 {
+            self.turn.log(
+                "INFO",
+                &format!("replay.reset reason={reason} blocks={blocks}"),
+            );
+        }
+    }
+
     pub(super) async fn send(
         &self,
         r: CompletionRequest,
@@ -1074,3 +1095,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod claude_tests;
