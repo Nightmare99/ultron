@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use ultron_core::{Backend, Compaction, Event, Sender, Store, channel};
 mod app;
 mod config;
+mod cost;
 mod library;
 mod settings;
 mod view;
@@ -12,7 +13,7 @@ mod view;
 #[command(
     version,
     about = "Ultron · a terminal coding agent",
-    after_help = "Commands: logs [filter], config, copilot-login, openai-login, antigravity-login, logout <provider>, models, refresh [provider], skills, agents, skill <name> <task>, agent <name> <task>\nStart without a prompt for the terminal interface."
+    after_help = "Commands: logs [filter], usage, config, copilot-login, openai-login, antigravity-login, logout <provider>, models, refresh [provider], skills, agents, skill <name> <task>, agent <name> <task>\nStart without a prompt for the terminal interface."
 )]
 struct Args {
     #[arg(short, long)]
@@ -141,6 +142,10 @@ async fn main() -> Result<()> {
             println!("{}", b.filtered_logs(cmd[4..].trim())?);
             return Ok(());
         }
+        "usage" | "cost" => {
+            println!("{}", cost::report(&b.usage()?));
+            return Ok(());
+        }
         "refresh" => {
             println!("{}", b.refresh_models("chatgpt").await?.join("\n"));
             return Ok(());
@@ -207,6 +212,7 @@ async fn main() -> Result<()> {
     } else {
         tokio::spawn(run(b.clone(), cmd, None, tx))
     };
+    let mut usage = ultron_core::UsageReport::default();
     let mut showing_thinking = false;
     loop {
         let event = tokio::select! {
@@ -255,6 +261,7 @@ async fn main() -> Result<()> {
                     let _ = send.send(answer);
                 }
             }
+            Event::ModelUsage(row) => usage.record(row),
             Event::CacheUsage { read, written } => {
                 eprintln!("    Cache · {read} read · {written} written")
             }
@@ -328,6 +335,14 @@ async fn main() -> Result<()> {
                 let _ = reply.send(answer.trim().into());
             }
             Event::Done(r) => {
+                let total = usage.total();
+                if total.has_estimate() {
+                    eprintln!(
+                        "Estimated cost   {}   ·   {} tokens",
+                        cost::price(&total),
+                        total.tokens()
+                    );
+                }
                 let text = r?;
                 if connecting {
                     println!("{text}")

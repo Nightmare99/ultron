@@ -82,3 +82,9 @@ The backend loads scoped AGENTS files at the start of each turn and on file-tool
 `Backend::filtered_logs(query)` accepts space-separated terms including `session` and `errors`. Use the session and turn IDs to follow one request through child agents, provider attempts and context checks. Log categories and metadata only. Never pass raw provider errors or user content to the file logger.
 
 `Settings::compaction_model` accepts a configured alias or provider-qualified ID. An empty string follows the current model. Validate choices with `Backend::valid_model_choice`. The calling model controls the trigger and retained tail. Each summary worker uses its own input budget and connection settings. Model usage includes summary calls, but those calls leave the main context gauge unchanged.
+
+## Usage accounting
+
+`Backend::usage()` returns a conversation's persisted `UsageReport`. Load it before the first turn and call `report.record(row)` on each `Event::ModelUsage(row)`. Each row attributes the same tokens as the existing `Usage` and `CacheUsage` events. Avoid counting both. Rows group requests by resolved model and `UsageKind`. Detached workers write to their parent conversation. History forks start with no charges.
+
+Set `cost_input`, `cost_output`, `cost_cache_read` and `cost_cache_creation` on `ModelOptions` in USD per million tokens. Show `estimated_usd` only when `has_estimate()` is true, and label it as partial when `incomplete()` is true. This estimate covers reported usage on completed responses. It cannot determine prices for missing rates, aborted streams or provider-side charges.

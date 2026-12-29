@@ -12,6 +12,11 @@ pub struct ModelOptions {
     pub timeout: Option<u64>,
     pub temperature: Option<f64>,
     pub endpoint: String,
+    /// USD per million tokens. None means unpriced, zero means free.
+    pub cost_input: Option<f64>,
+    pub cost_output: Option<f64>,
+    pub cost_cache_read: Option<f64>,
+    pub cost_cache_creation: Option<f64>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]

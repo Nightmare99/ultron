@@ -707,7 +707,13 @@ mod integration {
             );
             assert_eq!(child["tools"].as_array().unwrap().len(), 1);
             assert_eq!(child["tools"][0]["function"]["name"], "read_file");
-            let result = respond(&server, json!({"content":"Verified by auditor."}), 200).await;
+            let (result, _) = respond_with_usage(
+                &server,
+                json!({"content":"Verified by auditor."}),
+                200,
+                json!({"prompt_tokens":150,"completion_tokens":50}),
+            )
+            .await;
             assert!(result.to_string().contains("verified data"));
             let parent = respond(&server, json!({"content":"Final report."}), 200).await;
             assert_eq!(parent["model"], "test");
@@ -723,6 +729,15 @@ mod integration {
             .unwrap();
         assert_eq!(answer, "Final report.");
         assert!(app.agents().contains("Verified by auditor."));
+        let report = app.usage().unwrap();
+        let worker = report
+            .rows
+            .iter()
+            .find(|r| r.kind == UsageKind::Subagent)
+            .unwrap();
+        assert_eq!(worker.model, "ollama:secondary");
+        assert_eq!(worker.tokens(), 200);
+        assert_eq!(report.total().requests, 4);
         let report = app
             .turn("/agent fixture-auditor Direct task".into(), None, tx)
             .await

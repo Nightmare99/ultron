@@ -55,7 +55,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("rename", "Name this conversation"),
     ("new", "Start a new conversation"),
     ("logs", "Search diagnostics · session, errors or text"),
-    ("usage", "View token and prompt cache usage"),
+    ("usage", "Context, cache and estimated costs"),
+    ("cost", "Conversation costs by model and task"),
     ("quota", "Account limits, credits and reset times · F10"),
     ("mcp", "Test MCP servers and list tools"),
     ("updates", "Check for a new Ultron release"),
@@ -157,6 +158,7 @@ pub struct App {
     pub composer: Composer,
     pub png: Option<Vec<u8>>,
     pub context: ultron_core::ContextUsage,
+    pub usage: ultron_core::UsageReport,
     pub tokens: u64,
     pub input_tokens: u64,
     pub cache_read: u64,
@@ -221,6 +223,7 @@ fn build_app(b: Backend, no_motion: bool) -> Result<App> {
         updates: Default::default(),
         review_update: None,
         todos: b.store.todos(&b.session).unwrap_or_default(),
+        usage: b.usage().unwrap_or_default(),
         b,
         log,
         input: String::new(),
@@ -799,6 +802,7 @@ impl App {
                 self.log.push((format!("› {n}"), args))
             }
             Event::Context(usage) => self.context = usage,
+            Event::ModelUsage(row) => self.usage.record(row),
             Event::Usage(i, o) => {
                 self.tokens += i + o;
                 self.input_tokens += i;
@@ -1308,8 +1312,8 @@ impl App {
         let (cmd, arg) = text.split_once(' ').unwrap_or((text, ""));
         match cmd {
             "/tasks" | "/todos" | "/agents" | "/skills" | "/steer" | "/stop" | "/logs"
-            | "/usage" | "/quota" | "/updates" | "/changes" | "/settings" | "/config" | "/help"
-            | "/transcript" | "/memories" | "/theme" | "/motion" | "/history" => true,
+            | "/usage" | "/cost" | "/quota" | "/updates" | "/changes" | "/settings" | "/config"
+            | "/help" | "/transcript" | "/memories" | "/theme" | "/motion" | "/history" => true,
             "/model" => matches!(arg, "" | "edit"),
             "/models" | "/appearance" | "/effort" | "/resume" | "/restore" | "/agent"
             | "/workflow" | "/import" => arg.is_empty(),
@@ -1337,6 +1341,7 @@ impl App {
                 self.log.clear();
                 self.feedback = Default::default();
                 self.todos.clear();
+                self.usage = self.b.usage().unwrap_or_default();
                 self.tokens = 0;
                 self.input_tokens = 0;
                 self.cache_read = 0;
@@ -1479,6 +1484,7 @@ impl App {
                 self.log = session.transcript;
                 self.feedback = Default::default();
                 self.scroll = 0;
+                self.usage = self.b.usage().unwrap_or_default();
                 self.tokens = 0;
                 self.input_tokens = 0;
                 self.cache_read = 0;
@@ -1518,22 +1524,7 @@ impl App {
             }
 
             "/quota" => self.quota = Some(view::quota::Dashboard::open(&self.b)),
-            "/usage" => {
-                let c = self.context;
-                let kind = if c.history_bytes {
-                    "History budget (bytes)"
-                } else if c.estimated {
-                    "Estimated context (tokens)"
-                } else {
-                    "Context (tokens)"
-                };
-                let hint = if c.history_bytes && self.b.target().starts_with("copilot:") {
-                    "\nRun /refresh copilot to check for model limits."
-                } else {
-                    ""
-                };
-                self.panel("Usage",format!("{kind}  {} / {}   ·   {}% free\nAuto-compact before the next request at {}% used{hint}\n\nSince opening this conversation\nInput   {}\nOutput  {}\nTotal   {}\n\nCache reads    {}\nCache writes   {}\n\nCache counts are included in input when reported by the provider.\n\nF10   Account limits and credits",c.used,c.capacity,c.remaining_percent(),c.compact_percent,self.input_tokens,self.tokens-self.input_tokens,self.tokens,self.cache_read,self.cache_written))
-            }
+            "/usage" | "/cost" => self.panel("Usage", String::new()),
             "/logs" => self.panel("Logs", self.b.filtered_logs(arg)?),
             "/transcript" => self.panel(
                 "Activity",
@@ -2458,6 +2449,43 @@ mod tests {
         a.event(Event::Done(Ok("done".into())));
         press(&mut a, K::Enter);
         assert_eq!(a.b.model, "other");
+    }
+
+    #[test]
+    fn pricing_editor_validates_rates_and_usage_marks_incomplete_totals() {
+        let (_dir, mut a) = fixture();
+        a.command("/model ollama:fixture".into()).unwrap();
+        a.command("/model edit".into()).unwrap();
+        for _ in 0..8 {
+            press(&mut a, K::Tab);
+        }
+        a.editor.as_mut().unwrap().paste("-1");
+        press(&mut a, K::Enter);
+        assert!(screen(&mut a, 84, 30).contains("non-negative"));
+        a.key(KeyEvent::new(K::Char('u'), M::CONTROL)).unwrap();
+        for v in ["2.5", "8", "0", "3"] {
+            a.editor.as_mut().unwrap().paste(v);
+            press(&mut a, K::Tab);
+        }
+        press(&mut a, K::Enter);
+        let opts = a.b.options();
+        assert_eq!(opts.cost_input, Some(2.5));
+        assert_eq!(opts.cost_output, Some(8.0));
+        assert_eq!(opts.cost_cache_read, Some(0.));
+        assert_eq!(opts.cost_cache_creation, Some(3.));
+        a.event(Event::ModelUsage(ultron_core::ModelUsage {
+            requests: 1,
+            model: "ollama:fixture".into(),
+            input: 1000,
+            output: 100,
+            unpriced_tokens: 100,
+            estimated_usd: 0.0025,
+            ..Default::default()
+        }));
+        a.command("/cost".into()).unwrap();
+        let text = screen(&mut a, 82, 30);
+        assert!(text.contains("$0.002500 partial") && text.contains("100 tokens have no price"));
+        assert!(screen(&mut a, 36, 30).contains("Estimated cost"));
     }
 
     #[test]

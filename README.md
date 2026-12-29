@@ -145,9 +145,15 @@ Open `/logs` or run `ultron logs` for the latest 250 matching events in the last
 
 **F8 → Logging** controls verbosity, rotation and retention. INFO records model and tool timings, token counts, compaction and retry decisions. DEBUG adds request sizes, context checks and connection timing. Logs omit message contents, authentication data, shell commands, tool results and raw provider responses.
 
+## Cost and token usage
+
+In **F7 → e**, enter USD per million tokens for input, output, cache reads and cache writes. Zero means free. Blank means unknown. Use `/cost` or `/usage` for a breakdown by model and task, including compaction and subagents. Estimates use the rates configured when each response arrived. Missing rates or missing provider counts mark the total as partial. Subscription allowances and credits remain separate in F10.
+
+Conversation totals persist in `~/.ultron/usage/`. Earlier transcripts have no retroactive charges. A fork starts its own ledger. In the shell, use `ultron --resume NAME usage`. Single prompts print a cost estimate on stderr when prices are available.
+
 ## Prompt caching
 
-Use `/usage` to see input, output, cache reads and cache writes since opening the conversation. Totals include tool rounds and specialist requests. Cache hits are part of the input count. Actual reuse depends on the provider, model and request size. An unreported cache counter stays at zero.
+Cache hits and writes are part of the input count. Ultron separates these tokens before applying prices, so they count only once. Actual reuse depends on the provider, model and request size. An unreported cache counter stays at zero.
 
 Ultron keeps the operating prompt and tool order stable. Workspace information, memories and the current plan follow the reusable instructions. Native Anthropic requests mark the final tool, stable system block and newest message block for caching after compaction. Other request formats keep their native payloads. Cache markers stay out of saved conversations.
 

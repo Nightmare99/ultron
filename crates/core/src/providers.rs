@@ -415,6 +415,13 @@ impl Model {
                 self.turn.emit(Event::Text(tail));
             }
         }
+        self.turn.record_usage(
+            summary,
+            response.input,
+            response.output,
+            response.cached,
+            response.written,
+        );
         self.turn
             .emit(Event::Usage(response.input, response.output));
         if !summary && response.input > 0 {

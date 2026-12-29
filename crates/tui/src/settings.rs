@@ -24,6 +24,10 @@ const MODEL_FIELDS: &[&str] = &[
     "Timeout (s)",
     "Temperature",
     "Copilot API",
+    "Input $/M",
+    "Output $/M",
+    "Cache read $/M",
+    "Cache write $/M",
 ];
 const PALETTE_KEYS: &[&str] = &[
     "text",
@@ -164,6 +168,10 @@ impl Editor {
             } else {
                 opts.endpoint
             },
+            optional(opts.cost_input),
+            optional(opts.cost_output),
+            optional(opts.cost_cache_read),
+            optional(opts.cost_cache_creation),
         ];
         self.levels = b.store.efforts(target);
         self.field = if new { 0 } else { 3 };
@@ -302,6 +310,14 @@ impl Editor {
                 );
                 let levels = b.store.efforts(&target);
                 ensure!(levels.contains(&v[3]), "Select a supported effort");
+                let rate = |index: usize| -> Result<Option<f64>> {
+                    let value = number::<f64>(&v[index], MODEL_FIELDS[index])?;
+                    ensure!(
+                        value.is_none_or(|v| v.is_finite() && v >= 0.),
+                        "Use a non-negative USD price per million tokens"
+                    );
+                    Ok(value)
+                };
                 let options = ModelOptions {
                     base_url: v[4].trim().into(),
                     key_env: v[5].trim().into(),
@@ -310,6 +326,10 @@ impl Editor {
                     timeout: number(&v[8], "timeout")?,
                     temperature: number(&v[9], "temperature")?,
                     endpoint: v[10].clone(),
+                    cost_input: rate(11)?,
+                    cost_output: rate(12)?,
+                    cost_cache_read: rate(13)?,
+                    cost_cache_creation: rate(14)?,
                 };
                 ensure!(
                     options.max_input_tokens != Some(0) && options.max_tokens != Some(0),
@@ -684,7 +704,11 @@ impl Editor {
         } else if self.mode == Mode::Appearance {
             "Color name or #RRGGBB. Logo accepts face, off or /path/to.png.".into()
         } else {
-            "Leave optional fields blank to use provider defaults.".into()
+            if self.mode == Mode::Model && self.field >= 11 {
+                "USD per million tokens · blank for unknown · 0 for free".into()
+            } else {
+                "Leave optional fields blank to use provider defaults.".into()
+            }
         };
         dialog_hint(
             f,

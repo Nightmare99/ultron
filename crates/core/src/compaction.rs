@@ -683,6 +683,11 @@ mod tests {
         assert_eq!(request["model"], "summary");
         assert_eq!(summary.unwrap(), "saved");
         assert_eq!(b.store.session(&b.session).unwrap().model, b.model);
+        let totals = b.usage().unwrap();
+        assert_eq!(totals.rows.len(), 2);
+        assert_eq!(totals.rows[0].kind, UsageKind::Compaction);
+        assert_eq!(totals.rows[0].model, "ollama:summary");
+        assert_eq!(totals.rows[1].kind, UsageKind::Chat);
     }
 
     #[tokio::test]

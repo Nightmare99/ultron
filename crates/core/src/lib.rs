@@ -45,7 +45,9 @@ mod storage;
 mod test_provider;
 mod tools;
 mod updates;
+mod usage;
 pub use updates::Release;
+pub use usage::{ModelUsage, UsageKind, UsageReport};
 mod vision;
 pub use changes::{DiffLine, FileUpdate};
 pub use compaction::ContextUsage;
@@ -94,6 +96,8 @@ pub enum Event {
     },
     /// Total input (including cached input) and generated output.
     Usage(u64, u64),
+    /// Per-response attribution for the same tokens counted by Usage.
+    ModelUsage(ModelUsage),
     /// Provider-reported cache reads and writes, already included in Usage.
     CacheUsage {
         read: u64,

@@ -1065,7 +1065,9 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
         return;
     }
     if let Some((title, text)) = &a.panel {
-        let preferred = if a.review_update.is_some() {
+        let preferred = if title == "Usage" {
+            78
+        } else if a.review_update.is_some() {
             120
         } else {
             let longest = text.lines().map(UnicodeWidthStr::width).max().unwrap_or(0);
@@ -1074,7 +1076,66 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
         let bounds = dialog_bounds(full, preferred);
         let inner = bounds.width - 4;
         let mut lines = Formatted::default();
-        if title == "Activity" && !a.log.is_empty() {
+        if title == "Usage" {
+            let c = a.context;
+            let units = if c.history_bytes {
+                "history bytes"
+            } else if c.estimated {
+                "estimated tokens"
+            } else {
+                "tokens"
+            };
+            let summary = crate::cost::report(&a.usage);
+            for line in summary.lines() {
+                let style = if line.starts_with("Estimated cost") {
+                    Style::default().fg(accent).bold()
+                } else if line.contains("   ·   ")
+                    && !line.ends_with("out")
+                    && !line.ends_with("tokens")
+                {
+                    Style::default().fg(p.fg).bold()
+                } else {
+                    Style::default().fg(p.sub)
+                };
+                lines.wrap(Line::styled(line, style), inner as usize);
+            }
+            lines.push(Line::default());
+            lines.push(Line::from("Current context").fg(accent).bold());
+            lines.wrap(
+                Line::from(format!(
+                    "{} / {} {units}   ·   {}% free",
+                    c.used,
+                    c.capacity,
+                    c.remaining_percent()
+                ))
+                .fg(p.fg),
+                inner as usize,
+            );
+            lines.wrap(
+                Line::from(format!(
+                    "Compact at {}% used   ·   {}",
+                    c.compact_percent,
+                    if a.b.settings.compaction_model.is_empty() {
+                        "Follow chat model"
+                    } else {
+                        &a.b.settings.compaction_model
+                    }
+                ))
+                .fg(p.sub),
+                inner as usize,
+            );
+            if c.history_bytes && a.b.target().starts_with("copilot:") {
+                lines.wrap(
+                    Line::from("Run /refresh copilot to check for model limits.").fg(p.sub),
+                    inner as usize,
+                );
+            }
+            lines.push(Line::default());
+            lines.wrap(
+                Line::from("F10   Account limits and credits").fg(accent),
+                inner as usize,
+            );
+        } else if title == "Activity" && !a.log.is_empty() {
             for (role, body) in &a.log {
                 if matches!(role.as_str(), "You" | "Ultron" | "Ultron ·") {
                     lines.extend(format_entry(role, body, inner, accent, &p));
@@ -1459,10 +1520,13 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
         };
         let mw = meter.width() as u16;
         let room = width.saturating_sub(if mw == 0 { 2 } else { mw + 4 });
+        let totals = a.usage.total();
         let status = if a.b.yolo {
             "YOLO".to_owned()
         } else if a.b.shell_approved() {
             "shell approved".into()
+        } else if totals.has_estimate() {
+            format!("~{}", crate::cost::price(&totals))
         } else if a.cache_read > 0 {
             format!("{} cached", a.cache_read)
         } else if a.tokens > 0 {
