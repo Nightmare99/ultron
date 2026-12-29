@@ -143,7 +143,7 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         "usage" | "cost" => {
-            println!("{}", cost::report(&b.usage()?));
+            println!("{}", cost::report(&b.usage()?, 80));
             return Ok(());
         }
         "refresh" => {

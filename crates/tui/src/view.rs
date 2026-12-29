@@ -1133,7 +1133,7 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
             } else {
                 "tokens"
             };
-            let summary = crate::cost::report(&a.usage);
+            let summary = crate::cost::report(&a.usage, inner);
             for line in summary.lines() {
                 let style = if line.starts_with("Estimated cost") {
                     Style::default().fg(accent).bold()
@@ -1234,7 +1234,21 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
                         ]),
                         inner as usize,
                     );
-                    lines.wrap(Line::from(fields).fg(p.sub), inner as usize);
+                    // Keep key=value pairs together at the right edge.
+                    let mut row = String::new();
+                    for field in fields.split_whitespace() {
+                        if !row.is_empty() && row.width() + field.width() + 1 > inner as usize {
+                            lines.wrap(
+                                Line::from(std::mem::take(&mut row)).fg(p.sub),
+                                inner as usize,
+                            );
+                        }
+                        if !row.is_empty() {
+                            row.push(' ');
+                        }
+                        row.push_str(field);
+                    }
+                    lines.wrap(Line::from(row).fg(p.sub), inner as usize);
                     lines.push(Line::default());
                 } else {
                     lines.wrap(Line::from(line).fg(diff_color(line, &p)), inner as usize);
@@ -1591,7 +1605,12 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
         } else if a.b.shell_approved() {
             "shell approved".into()
         } else if totals.has_estimate() {
-            format!("~{}", crate::cost::price(&totals))
+            let price = crate::cost::price(&totals);
+            if price.starts_with('<') {
+                price
+            } else {
+                format!("~{price}")
+            }
         } else if a.cache_read > 0 {
             format!("{} cached", a.cache_read)
         } else if a.tokens > 0 {

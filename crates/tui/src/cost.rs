@@ -28,26 +28,49 @@ pub fn price(usage: &ModelUsage) -> String {
     }
 }
 
-pub fn report(usage: &UsageReport) -> String {
+pub fn report(usage: &UsageReport, width: u16) -> String {
     let total = usage.total();
     if total.requests == 0 {
         return "No requests tracked in this conversation yet.\n\nSet prices in F7 → Edit model. Rates are USD per million tokens.".into();
     }
-    let mut out = format!(
-        "Estimated cost   {}\n{} requests   ·   {} tokens\n\nInput   {}     Output   {}\nCache reads   {}     Writes   {}\n",
-        price(&total),
-        total.requests,
-        total.tokens(),
-        total.input,
-        total.output,
-        total.cache_read,
-        total.cache_written
+    // Numeric fields are ASCII. Keep each value beside its unit when
+    // the terminal is too narrow for two columns.
+    let pair = |left: String, right: String, gap: &str| {
+        let separator = if left.len() + gap.chars().count() + right.len() <= width as usize {
+            gap
+        } else {
+            "\n"
+        };
+        format!("{left}{separator}{right}\n")
+    };
+    let mut out = pair("Estimated cost".into(), price(&total), "   ");
+    let suffix = if total.requests == 1 { "" } else { "s" };
+    out += &pair(
+        format!("{} request{suffix}", total.requests),
+        format!("{} tokens", total.tokens()),
+        "   ·   ",
+    );
+    out.push('\n');
+    out += &pair(
+        format!("Input   {}", total.input),
+        format!("Output   {}", total.output),
+        "     ",
+    );
+    out += &pair(
+        format!("Cache reads   {}", total.cache_read),
+        format!("Writes   {}", total.cache_written),
+        "    ",
     );
     if total.unpriced_tokens > 0 {
-        let _ = write!(
+        let count = total.unpriced_tokens;
+        let unit = if count == 1 {
+            "token has"
+        } else {
+            "tokens have"
+        };
+        let _ = writeln!(
             out,
-            "\n{} tokens have no price. Set rates in F7 → Edit model.\n",
-            total.unpriced_tokens
+            "\n{count} {unit} no price. Set rates in F7 → Edit model."
         );
     }
     if total.unreported_requests > 0 {
@@ -64,22 +87,47 @@ pub fn report(usage: &UsageReport) -> String {
             UsageKind::Compaction => "Compaction",
             UsageKind::SubagentCompaction => "Subagent summary",
         };
-        let _ = write!(
-            out,
-            "\n{}   ·   {role}\n{}   ·   {} in   {} out\n",
-            row.model,
-            price(row),
-            row.input,
-            row.output
+        let _ = writeln!(out, "\n{}   ·   {role}", row.model);
+        let counts = pair(
+            format!("{} in", row.input),
+            format!("{} out", row.output),
+            "   ",
         );
+        out += &pair(price(row), counts.trim_end().into(), "   ·   ");
         if row.cache_read > 0 || row.cache_written > 0 {
-            let _ = writeln!(
-                out,
-                "Cache   {} read   {} written",
-                row.cache_read, row.cache_written
+            out += &pair(
+                format!("Cache   {} read", row.cache_read),
+                format!("{} written", row.cache_written),
+                "   ",
             );
         }
     }
     out.push_str("\nCache counts are included in input. Prices are estimates in USD.");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_reports_keep_counts_and_units_together() {
+        let report = report(
+            &UsageReport {
+                rows: vec![ModelUsage {
+                    model: "ollama:tiny".into(),
+                    requests: 1,
+                    input: 1024,
+                    output: 120,
+                    cache_read: 300,
+                    estimated_usd: 0.000677,
+                    ..Default::default()
+                }],
+            },
+            30,
+        );
+        assert!(report.contains("1 request   ·   1144 tokens"));
+        assert!(report.contains("$0.000677\n1024 in   120 out"));
+        assert!(report.contains("Cache reads   300\nWrites   0"));
+    }
 }
