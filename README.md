@@ -149,7 +149,9 @@ Open `/logs` or run `ultron logs` for the latest 250 matching events in the last
 
 ## Cost and token usage
 
-In **F7 → e**, enter USD per million tokens for input, output, cache reads and cache writes. Zero means free. Blank means unknown. Use `/cost` or `/usage` for a breakdown by model and task, including compaction and subagents. Estimates use the rates configured when each response arrived. Missing rates or missing provider counts mark the total as partial. Subscription allowances and credits remain separate in F10.
+Open `/cost` or `/usage` for a full-screen view of the conversation. Check the token breakdown, cache use and context remaining. Press **Tab** to compare cost, tokens or requests by model and task, including compaction and subagents. Use **↑/↓** to scroll and **Esc** to return to chat.
+
+In **F7 → e**, enter USD per million tokens for input, output, cache reads and cache writes. Zero means free. Blank means unknown. Estimates use the rates configured when each response arrived. Missing rates or missing provider counts mark the total as partial. Subscription allowances and credits remain separate in F10.
 
 Conversation totals persist in `~/.ultron/usage/`. Earlier transcripts have no retroactive charges. A fork starts its own ledger. In the shell, use `ultron --resume NAME usage`. Single prompts print a cost estimate on stderr when prices are available.
 

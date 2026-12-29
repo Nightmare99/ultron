@@ -28,6 +28,15 @@ pub fn price(usage: &ModelUsage) -> String {
     }
 }
 
+pub fn role(kind: UsageKind) -> &'static str {
+    match kind {
+        UsageKind::Chat => "Chat",
+        UsageKind::Subagent => "Subagent",
+        UsageKind::Compaction => "Compaction",
+        UsageKind::SubagentCompaction => "Subagent summary",
+    }
+}
+
 pub fn report(usage: &UsageReport, width: u16) -> String {
     let total = usage.total();
     if total.requests == 0 {
@@ -81,12 +90,7 @@ pub fn report(usage: &UsageReport, width: u16) -> String {
         );
     }
     for row in &usage.rows {
-        let role = match row.kind {
-            UsageKind::Chat => "Chat",
-            UsageKind::Subagent => "Subagent",
-            UsageKind::Compaction => "Compaction",
-            UsageKind::SubagentCompaction => "Subagent summary",
-        };
+        let role = role(row.kind);
         let _ = writeln!(out, "\n{}   ·   {role}", row.model);
         let counts = pair(
             format!("{} in", row.input),

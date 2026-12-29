@@ -159,6 +159,7 @@ pub struct App {
     pub png: Option<Vec<u8>>,
     pub context: ultron_core::ContextUsage,
     pub usage: ultron_core::UsageReport,
+    pub usage_metric: view::usage::Metric,
     pub tokens: u64,
     pub input_tokens: u64,
     pub cache_read: u64,
@@ -226,6 +227,7 @@ fn build_app(b: Backend, no_motion: bool) -> Result<App> {
         review_update: None,
         todos: b.store.todos(&b.session).unwrap_or_default(),
         usage: b.usage().unwrap_or_default(),
+        usage_metric: Default::default(),
         b,
         log,
         input: String::new(),
@@ -1549,7 +1551,10 @@ impl App {
             }
 
             "/quota" => self.quota = Some(view::quota::Dashboard::open(&self.b)),
-            "/usage" | "/cost" => self.panel("Usage", String::new()),
+            "/usage" | "/cost" => {
+                self.usage_metric = view::usage::Metric::initial(&self.usage.total());
+                self.panel("Usage", String::new());
+            }
             "/logs" => self.panel("Logs", self.b.filtered_logs(arg)?),
             "/transcript" => self.panel(
                 "Activity",
@@ -1908,9 +1913,15 @@ impl App {
                 _ => {}
             }
         }
-        if self.panel.is_some() {
+        if let Some((title, _)) = &self.panel {
             match k.code {
-                K::Down => self.scroll += 1,
+                K::Tab | K::BackTab | K::Left | K::Right if title == "Usage" => {
+                    self.usage_metric
+                        .cycle(matches!(k.code, K::BackTab | K::Left));
+                }
+                K::Home => self.scroll = 0,
+                K::End => self.scroll = usize::MAX,
+                K::Down => self.scroll = self.scroll.saturating_add(1),
                 K::Up => self.scroll = self.scroll.saturating_sub(1),
                 _ => {
                     self.review = None;
@@ -2557,6 +2568,57 @@ mod tests {
         let text = screen(&mut a, 82, 30);
         assert!(text.contains("$0.002500 partial") && text.contains("100 tokens have no price"));
         assert!(screen(&mut a, 36, 30).contains("Estimated cost"));
+    }
+
+    #[test]
+    fn full_screen_usage_ranks_live_rows_and_preserves_the_draft() {
+        let (_dir, mut a) = fixture();
+        a.insert("draft");
+        a.command("/usage".into()).unwrap();
+        let empty = screen(&mut a, 90, 32);
+        assert!(empty.contains("No requests tracked"));
+        assert!(
+            empty
+                .lines()
+                .next()
+                .unwrap()
+                .trim_start()
+                .starts_with("Usage")
+        );
+        assert!(empty.lines().last().unwrap().contains("Esc"));
+        for (model, requests, input, estimated_usd) in [
+            ("pricey", 2, 1000, 1.25),
+            ("busy", 1, 8000, 0.5),
+            ("frequent", 5, 3000, 0.1),
+        ] {
+            a.event(Event::ModelUsage(ultron_core::ModelUsage {
+                model: model.into(),
+                requests,
+                input,
+                estimated_usd,
+                cache_read: input / 2,
+                ..Default::default()
+            }));
+        }
+        let wide = screen(&mut a, 112, 35);
+        assert!(wide.contains("$1.8500") && wide.contains("50.0%") && wide.contains("Token mix"));
+        assert!(wide.find("pricey").unwrap() < wide.find("busy").unwrap());
+        press(&mut a, K::Tab);
+        let tokens = screen(&mut a, 112, 35);
+        assert!(tokens.find("busy").unwrap() < tokens.find("pricey").unwrap());
+        press(&mut a, K::Right);
+        let requests = screen(&mut a, 112, 35);
+        assert!(requests.find("frequent").unwrap() < requests.find("busy").unwrap());
+        for (w, h) in [(22, 7), (36, 18), (60, 16), (80, 24), (144, 55)] {
+            press(&mut a, K::Home);
+            let top = screen(&mut a, w, h);
+            assert!(top.contains("Estimated cost") && top.lines().last().unwrap().contains("Esc"));
+            press(&mut a, K::End);
+            assert!(screen(&mut a, w, h).contains("busy"));
+        }
+        press(&mut a, K::Esc);
+        assert!(a.panel.is_none());
+        assert_eq!(a.input, "draft");
     }
 
     #[test]
@@ -3248,13 +3310,7 @@ mod tests {
     fn dialogs_center_the_header_content_and_actions_as_one_group() {
         let (_dir, mut a) = fixture();
         a.insert("unsent draft");
-        for cmd in [
-            "/settings",
-            "/model",
-            "/theme",
-            "/agents reviewer",
-            "/usage",
-        ] {
+        for cmd in ["/settings", "/model", "/theme", "/agents reviewer"] {
             a.command(cmd.into()).unwrap();
             for (w, h) in [(44, 63), (144, 52)] {
                 let text = screen(&mut a, w, h);
