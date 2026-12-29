@@ -92,23 +92,21 @@ impl Model {
     }
     async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse<()>> {
         let images = std::mem::take(&mut *self.turn.images.lock().unwrap());
-        // Take follow-ups once, before budgeting. Keep them out of Rig's saved
-        // prefix and replay the exact same input on a rejected handshake.
-        let followup = if let Some(p) = &self.turn.progress {
+        // Take one batch for this inference, including any HTTP retries.
+        let followups = if let Some(p) = &self.turn.progress {
             let mut progress = p.lock().unwrap();
             progress.check()?;
             progress.preview.clear();
-            progress.instructions()
+            progress.take_instructions()
         } else if !request.tools.is_empty() {
-            self.turn.followup_input()
+            self.turn.take_followups()
         } else {
-            None
-        }
-        .map(Message::user);
+            vec![]
+        };
         let mut r = request.clone();
-        self.prepare_request(&mut r, &images, followup.as_ref(), false)
+        self.prepare_request(&mut r, &images, &followups, false)
             .await?;
-        match self.send(r, false).await {
+        let result = match self.send(r, false).await {
             Err(e) if e.is::<retry::LongRequest>() || compaction::overflow(&e.to_string()) => {
                 self.turn.log(
                     "WARNING",
@@ -127,12 +125,16 @@ impl Model {
                     self.turn.emit(Event::Notice(notice.into()));
                 }
                 let mut retry = request;
-                self.prepare_request(&mut retry, &images, followup.as_ref(), true)
+                self.prepare_request(&mut retry, &images, &followups, true)
                     .await?;
                 self.send(retry, false).await
             }
             result => result,
+        };
+        if result.is_ok() && !followups.is_empty() {
+            self.checkpoint.lock().unwrap().commit_followups(followups);
         }
+        result
     }
 
     // Signed reasoning is added after Rig builds the history. Measure only
@@ -1098,3 +1100,5 @@ mod tests {
 
 #[cfg(test)]
 mod claude_tests;
+#[cfg(test)]
+mod followup_tests;

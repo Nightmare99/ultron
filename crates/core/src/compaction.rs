@@ -214,12 +214,19 @@ pub(super) struct Checkpoint {
     seen: usize,
     fixed: usize,
     guidance: String,
-    temporary_input: bool,
+    had_images: bool,
     pub(super) reducible: bool,
     pub(super) reduced: bool,
     history: Vec<Message>,
 }
 impl Checkpoint {
+    // Rig never sees the extra messages injected into the wire request.
+    // Pin them after the tool results they followed, ahead of Rig's next
+    // assistant message. `seen` still counts only the original Rig messages.
+    pub(super) fn commit_followups(&mut self, messages: Vec<Message>) {
+        self.history.extend(messages);
+    }
+
     pub(super) fn apply(&self, raw: &mut Vec<Message>) {
         if self.seen > 0 && self.seen <= raw.len() {
             raw.splice(..self.seen, self.history.clone());
@@ -513,7 +520,7 @@ impl providers::Model {
         &self,
         r: &mut CompletionRequest,
         attachments: &[String],
-        followup: Option<&Message>,
+        followups: &[Message],
         retry: bool,
     ) -> Result<()> {
         let (mut system, mut history): (Vec<_>, Vec<_>) = r
@@ -526,13 +533,12 @@ impl providers::Model {
         let (previous_fixed, reset) = {
             let checkpoint = self.checkpoint.lock().unwrap();
             checkpoint.apply(&mut history);
-            // Images and steering text are appended only to the wire request.
-            // They disappear or move when Rig appends the next tool exchange.
+            // Image previews only live for a single inference.
             let reset = if checkpoint.seen == 0 || retry {
                 None
             } else if checkpoint.guidance != guidance {
                 Some("guidance_changed")
-            } else if checkpoint.temporary_input {
+            } else if checkpoint.had_images {
                 Some("temporary_input")
             } else {
                 None
@@ -549,13 +555,15 @@ impl providers::Model {
         }
         clean(&mut history);
         let fixed = size(&system)
-            + followup.map_or(0, |m| size(std::slice::from_ref(m)))
             + serde_json::to_vec(&r.tools)?.len()
             + r.preamble.as_ref().map_or(0, String::len);
+        // Reserve fresh instructions outside the compactable prefix until
+        // this request succeeds. Include them even in the byte-budget mode.
+        let pending_bytes = size(followups);
         let app = &self.turn.app;
         let before = self.history_size(&history);
         let budget = app.measure_context(None, before, fixed);
-        let available = budget.available(fixed);
+        let available = budget.available(fixed).saturating_sub(pending_bytes);
         let mut room = available;
         // Each child has its own Shared and cannot consume the parent reading.
         let reported = app.shared.context_tokens.lock().unwrap().take();
@@ -588,6 +596,7 @@ impl providers::Model {
                 .rposition(|m| matches!(m, Message::Assistant { .. }))
                 .map_or(0, |i| i + 1);
             let added = size(&history[start..])
+                + pending_bytes
                 + image_bytes
                 + fixed.saturating_sub(previous_fixed.unwrap_or(fixed));
             tokens.saturating_add(added.div_ceil(3) as u64)
@@ -616,14 +625,14 @@ impl providers::Model {
             "tokens"
         };
         let estimate = if budget.history_bytes {
-            before + image_bytes
+            before + pending_bytes + image_bytes
         } else {
-            (before + fixed + image_bytes).div_ceil(3)
+            (before + pending_bytes + fixed + image_bytes).div_ceil(3)
         } as u64;
         self.turn.log(
             if compact { "INFO" } else { "DEBUG" },
             &format!(
-                "context.check history_bytes={before} fixed_bytes={fixed} images={} projected={} capacity={} units={units} trigger_pct={} retry={retry} compact={compact}",
+                "context.check history_bytes={before} fixed_bytes={fixed} followup_bytes={pending_bytes} images={} projected={} capacity={} units={units} trigger_pct={} retry={retry} compact={compact}",
                 attachments.len(),projected.unwrap_or(0).max(estimate),budget.capacity,budget.compact_percent
             ),
         );
@@ -640,7 +649,11 @@ impl providers::Model {
             "The current request exceeds the estimated input budget. Shorten the prompt or adjust the model input limit."
         );
         if self.turn.progress.is_none() {
-            let mut usage = app.measure_context(None, after, fixed.saturating_add(image_bytes));
+            let mut usage = app.measure_context(
+                None,
+                after + pending_bytes,
+                fixed.saturating_add(image_bytes),
+            );
             if !compact && let Some(n) = projected {
                 usage.used = usage.used.max(n);
             }
@@ -650,7 +663,7 @@ impl providers::Model {
             seen,
             fixed,
             guidance,
-            temporary_input: !pictures.is_empty() || followup.is_some(),
+            had_images: !pictures.is_empty(),
             reduced: retry,
             reducible: history.len() > 1 && after >= 32 * 1024,
             history: history.clone(),
@@ -661,7 +674,7 @@ impl providers::Model {
                 content: OneOrMany::many(pictures)?,
             });
         }
-        system.extend(followup.cloned());
+        system.extend_from_slice(followups);
         r.chat_history = OneOrMany::many(system)?;
         Ok(())
     }

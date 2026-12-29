@@ -1,0 +1,184 @@
+//! Inspect the ordered messages sent across real Rig tool rounds.
+use super::*;
+use crate::test_provider::*;
+
+fn sequence(req: &V) -> Vec<String> {
+    req["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|msg| match msg["role"].as_str()? {
+            "user" => Some(msg["content"].as_str().unwrap().to_owned()),
+            "tool" => Some(format!("result {}", msg["tool_call_id"].as_str().unwrap())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn followups_stay_at_their_original_tool_boundary_and_survive_resume() {
+    let (_dir, app, server) = setup().await;
+    let (tx, mut rx) = channel();
+    let mock = async {
+        let run = |id| call(id, "todo_read", json!({}));
+        respond(&server, run("one"), 200).await;
+        app.queue_followup("check tests".into());
+        let first = respond(&server, run("two"), 200).await;
+        let next = respond(&server, run("three"), 200).await;
+        assert_eq!(sequence(&first), ["start", "result one", "check tests"]);
+        assert_eq!(
+            sequence(&next),
+            ["start", "result one", "check tests", "result two"]
+        );
+        // Both messages are intentional, including the repeated text.
+        app.queue_followup("check tests".into());
+        app.queue_followup("also lint".into());
+        let last = respond(&server, json!({"content":"Done"}), 200).await;
+        assert_eq!(
+            sequence(&last),
+            [
+                "start",
+                "result one",
+                "check tests",
+                "result two",
+                "result three",
+                "check tests",
+                "also lint"
+            ]
+        );
+    };
+    let (reply, ()) = tokio::join!(app.turn("start".into(), None, tx.clone()), mock);
+    assert_eq!(reply.unwrap(), "Done");
+    let mut consumed = vec![];
+    while let Ok(event) = rx.try_recv() {
+        if let Event::FollowUp(text) = event {
+            consumed.push(text)
+        }
+    }
+    assert_eq!(consumed, ["check tests", "check tests", "also lint"]);
+    assert!(app.take_pending().is_empty());
+    let session = app.store.session(&app.session).unwrap();
+    assert_eq!(
+        session
+            .transcript
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>(),
+        ["start", "check tests", "check tests", "also lint", "Done"]
+    );
+    let (reply, next) = tokio::join!(
+        app.turn("continue".into(), None, tx),
+        respond(&server, json!({"content":"OK"}), 200)
+    );
+    assert_eq!(reply.unwrap(), "OK");
+    assert_eq!(
+        sequence(&next),
+        [
+            "start",
+            "result one",
+            "check tests",
+            "result two",
+            "result three",
+            "check tests",
+            "also lint",
+            "continue"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn steering_a_subagent_does_not_repeat_after_its_next_tool() {
+    let (dir, app, server) = setup().await;
+    fs::write(dir.path().join("input.txt"), "example").unwrap();
+    let (tx, _rx) = channel();
+    let mock = async {
+        let run = |id| call(id, "read_file", json!({"file_path":"input.txt"}));
+        respond(&server, run("one"), 200).await;
+        let id = app.agent_runs()[0].id.clone();
+        app.steer(&id, "inspect this").unwrap();
+        let applied = respond(&server, run("two"), 200).await;
+        assert!(app.agent_runs()[0].pending.is_empty());
+        let next = respond(&server, json!({"content":"Ready"}), 200).await;
+        let mut expected = sequence(&applied);
+        assert_eq!(
+            expected.last().unwrap(),
+            "Follow-up instructions\ninspect this"
+        );
+        expected.push("result two".into());
+        assert_eq!(sequence(&next), expected);
+    };
+    let (reply, ()) = tokio::join!(app.turn("/agent reviewer Review".into(), None, tx), mock);
+    assert!(reply.unwrap().contains("Ready"));
+}
+
+#[tokio::test]
+async fn context_retry_reuses_the_same_batch_and_leaves_later_input_queued() {
+    let (_dir, app, server) = setup().await;
+    let (tx, mut rx) = channel();
+    let mock = async {
+        respond(&server, call("one", "todo_read", json!({})), 200).await;
+        app.queue_followup("first addition".into());
+        let rejected = respond(
+            &server,
+            json!({"error":{"code":"context_length_exceeded"}}),
+            400,
+        )
+        .await;
+        assert_eq!(sequence(&rejected).last().unwrap(), "first addition");
+        app.queue_followup("during recovery".into());
+        let summary = respond(&server, json!({"content":"prior context"}), 200).await;
+        assert!(!summary.to_string().contains("first addition"));
+        let retry = respond(&server, call("two", "todo_read", json!({})), 200).await;
+        assert_eq!(&sequence(&retry)[1..], ["result one", "first addition"]);
+        let next = respond(&server, json!({"content":"Done"}), 200).await;
+        app.queue_followup("next turn".into());
+        assert_eq!(
+            &sequence(&next)[1..],
+            [
+                "result one",
+                "first addition",
+                "result two",
+                "during recovery"
+            ]
+        );
+    };
+    let (reply, ()) = tokio::join!(app.turn("earlier task ".repeat(1500), None, tx), mock);
+    assert_eq!(reply.unwrap(), "Done");
+    let mut events = vec![];
+    while let Ok(e) = rx.try_recv() {
+        if let Event::FollowUp(s) = e {
+            events.push(s);
+        }
+    }
+    assert_eq!(events, ["first addition", "during recovery"]);
+    assert_eq!(app.take_pending(), ["next turn"]);
+}
+
+#[tokio::test]
+async fn failed_turn_recovers_delivered_messages_once() {
+    let (_dir, app, server) = setup().await;
+    let (tx, _rx) = channel();
+    let mock = async {
+        respond(&server, call("one", "todo_read", json!({})), 200).await;
+        app.queue_followup("recover this".into());
+        respond(&server, json!({"error":{"message":"rejected"}}), 400).await;
+    };
+    let (reply, ()) = tokio::join!(app.turn("task".into(), None, tx), mock);
+    assert!(reply.is_err());
+    let saved = app.store.session(&app.session).unwrap();
+    assert_eq!(
+        json!(saved.history)
+            .to_string()
+            .matches("recover this")
+            .count(),
+        1
+    );
+    assert_eq!(
+        saved
+            .transcript
+            .iter()
+            .filter(|(_, s)| s == "recover this")
+            .count(),
+        1
+    );
+}

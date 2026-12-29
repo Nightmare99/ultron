@@ -586,7 +586,7 @@ mod tests {
             ])
             .build();
         model
-            .prepare_request(&mut request, &[], None, false)
+            .prepare_request(&mut request, &[], &[], false)
             .await
             .unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());

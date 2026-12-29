@@ -1358,13 +1358,14 @@ mod tests {
         assert_eq!(session.transcript, vec![("You".into(), "request".into())]);
     }
     #[test]
-    fn followups_consumed_once_and_retained_for_later_calls() {
+    fn delivered_followups_are_not_new_input() {
         let (_dir, mut t) = fixture();
         let (tx, mut rx) = channel();
         t.tx = tx;
         t.app.queue_followup("also run tests".into());
-        assert_eq!(t.followup_input().unwrap(), "also run tests");
-        assert_eq!(t.followup_input().unwrap(), "also run tests");
+        assert_eq!(t.take_followups().len(), 1);
+        assert!(t.take_followups().is_empty());
+        assert_eq!(*t.followups.lock().unwrap(), ["also run tests"]);
         assert!(matches!(rx.try_recv(),Ok(Event::FollowUp(text)) if text=="also run tests"));
         assert!(rx.try_recv().is_err());
         assert!(t.app.take_pending().is_empty());

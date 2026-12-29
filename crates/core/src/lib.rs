@@ -144,14 +144,19 @@ struct Turn {
     cancel: CancellationToken,
 }
 impl Turn {
-    fn followup_input(&self) -> Option<String> {
-        let mut pending = self.app.shared.pending.lock().unwrap();
-        let mut seen = self.followups.lock().unwrap();
-        for msg in pending.drain(..) {
-            self.emit(Event::FollowUp(msg.clone()));
-            seen.push(msg);
+    fn take_followups(&self) -> Vec<Message> {
+        let pending = self.app.take_pending();
+        if pending.is_empty() {
+            return Vec::new();
         }
-        (!seen.is_empty()).then(|| seen.join("\n\n"))
+        // The transcript and interruption recovery need a record of delivered
+        // messages. Only the pending queue can supply new model input.
+        let mut delivered = self.followups.lock().unwrap();
+        for msg in &pending {
+            self.emit(Event::FollowUp(msg.clone()));
+            delivered.push(msg.clone());
+        }
+        pending.into_iter().map(Message::user).collect()
     }
     fn emit(&self, e: Event) {
         if self.progress.is_some()
@@ -650,7 +655,6 @@ impl Backend {
         };
         session.transcript.push(("You".into(), input.clone()));
         for msg in t.followups.lock().unwrap().iter() {
-            history.insert(history.len().saturating_sub(1), Message::user(msg.clone()));
             session.transcript.push(("You".into(), msg.clone()));
         }
         session.history = history;

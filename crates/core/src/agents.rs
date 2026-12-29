@@ -89,7 +89,6 @@ pub(super) struct Progress {
     start: Option<Instant>,
     elapsed: Option<Duration>,
     pending: Vec<String>,
-    applied: Vec<String>,
     history: Vec<AgentActivity>,
     pub(super) current_tool: Option<String>,
     pub(super) preview: String,
@@ -97,10 +96,11 @@ pub(super) struct Progress {
     failure: Option<(String, usize)>,
 }
 impl Progress {
-    pub fn instructions(&mut self) -> Option<String> {
-        self.applied.append(&mut self.pending);
-        (!self.applied.is_empty())
-            .then(|| format!("Follow-up instructions\n{}", self.applied.join("\n")))
+    pub fn take_instructions(&mut self) -> Vec<Message> {
+        self.pending
+            .drain(..)
+            .map(|text| Message::user(format!("Follow-up instructions\n{text}")))
+            .collect()
     }
     pub fn charge(&mut self, i: u64, o: u64) -> Result<()> {
         self.tokens = self.tokens.saturating_add(i).saturating_add(o);

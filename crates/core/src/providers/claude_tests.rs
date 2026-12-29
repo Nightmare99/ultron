@@ -179,3 +179,29 @@ async fn dropping_a_temporary_image_also_invalidates_its_thinking() {
             .contains("replay.reset reason=temporary_input")
     );
 }
+
+#[tokio::test]
+async fn followup_keeps_the_signed_prefix_stable_between_tool_rounds() {
+    let (_dir, app, server) = fixture().await;
+    let (tx, _rx) = channel();
+    let mock = async {
+        tool(&server, "one", 100).await;
+        app.queue_followup("Check the tests".into());
+        let first = tool(&server, "two", 100).await;
+        assert_eq!(
+            first["messages"][3]["content"][0]["text"],
+            "Check the tests"
+        );
+        let next = answer(&server, "Done").await;
+        assert_eq!(next["messages"][3]["content"][0]["text"], "Check the tests");
+        assert_eq!(
+            next["messages"][4]["content"][0]["signature"],
+            "private-two"
+        );
+        assert_eq!(next["messages"][5]["content"][0]["tool_use_id"], "two");
+        assert_eq!(next["messages"].as_array().unwrap().len(), 6);
+    };
+    let (reply, ()) = tokio::join!(app.turn("Review".into(), None, tx), mock);
+    assert_eq!(reply.unwrap(), "Done");
+    assert!(!app.logs().unwrap().contains("replay.reset"));
+}
