@@ -8,8 +8,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-15-intel, windows-latest]
-    # Keep normal push checks in the opposite pool from release builds.
-    runs-on: ${{ matrix.os == 'macos-15-intel' && github.run_attempt != '1' && 'macos-latest' || matrix.os }}
+    # Match the release workflow's Intel default and ARM fallback.
+    runs-on: ${{ matrix.os == 'macos-15-intel' && github.run_attempt == '2' && 'macos-latest' || matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

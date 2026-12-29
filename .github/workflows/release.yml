@@ -27,13 +27,13 @@ jobs:
             platform: linux-amd64
           - os: ubuntu-24.04-arm
             platform: linux-arm64
-          - os: macos-latest
+          - os: macos-15-intel
             platform: darwin
           - os: windows-latest
             platform: windows-amd64
-    # One Mac builds both architectures. A retry uses the other pool
-    # even when the first job timed out before acquiring a runner.
-    runs-on: ${{ matrix.platform == 'darwin' && github.run_attempt != '1' && 'macos-15-intel' || matrix.os }}
+    # Prefer Intel for both targets. Try ARM on the first retry, even
+    # if the original job timed out before acquiring a runner.
+    runs-on: ${{ matrix.platform == 'darwin' && github.run_attempt == '2' && 'macos-latest' || matrix.os }}
     env:
       PLATFORM: ${{ matrix.platform }}
     steps:
