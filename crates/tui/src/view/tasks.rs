@@ -511,7 +511,7 @@ impl Monitor {
             );
             return;
         }
-        let outer = center_rows(bounds, 37);
+        let outer = Rect::new(bounds.x, f.area().y, bounds.width, f.area().height);
         let active = self.runs.iter().filter(|r| r.status.active()).count();
         let count = format!("{} / {}", self.selected + 1, self.runs.len());
         let w = outer.width;
@@ -818,6 +818,23 @@ mod tests {
         ] {
             let still = screen(&mut m, w, h, false);
             assert!(still.contains("Esc") && still.contains("Running"));
+            assert!(
+                still
+                    .chars()
+                    .take(w as usize)
+                    .collect::<String>()
+                    .contains("Subagents")
+            );
+            assert!(
+                still
+                    .chars()
+                    .skip((h as usize - 1) * w as usize)
+                    .collect::<String>()
+                    .contains("Esc")
+            );
+            if h > 40 {
+                assert!(m.page >= h as usize - 14);
+            }
             assert!(!still.contains('◐'));
             assert!(screen(&mut m, w, h, true).contains('◐'));
             m.key(K::Char('s'), &b);

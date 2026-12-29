@@ -43,6 +43,8 @@ Use `Event::Usage(input, output)` for the total tokens consumed on each provider
 
 Render `Event::Result` for successful, empty and failed calls. Long results can use an inline preview and an activity view. Questions and notifications have dedicated events. Successful file operations emit `Event::FileChange` with counts, numbered lines and preview state. Use `Change::review()` to display a stored edit in full. The model receives the unified diff.
 
+For successful `load_skill` and `load_agent` calls, the first two lines of `Event::Result` contain the source and path, then the description. A blank line separates them from the Markdown body. The model receives the extension metadata with its instructions.
+
 For `execute_shell`, `Event::Tool` carries the complete command. `Event::Result` carries the exit status and captured tail (up to 64 KiB) or the failure message. The agent's context budget is independent of the activity view.
 
 Use `store.todos(&agent.session)` to restore the current workspace's session plan. Each `Todo` has `content`, `status` and an optional `active_form` for in-progress work. The TUI routes `todo_write`, `todo_update` and `todo_read` events to the plan above the composer. If the JSON result is truncated, read the plan from the store.

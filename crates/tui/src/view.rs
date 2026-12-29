@@ -471,6 +471,21 @@ fn thinking_style(accent: Color, p: &Palette) -> Style {
 
 fn format_entry(name: &str, text: &str, width: u16, accent: Color, p: &Palette) -> Formatted {
     let mut lines = Formatted::default();
+    if matches!(name, "› load_skill" | "› load_agent") {
+        let label = if name == "› load_skill" {
+            "› Skill  "
+        } else {
+            "› Agent  "
+        };
+        lines.wrap(
+            Line::from(vec![
+                Span::styled(label, accent),
+                Span::styled(text.replace('\n', " "), p.fg).bold(),
+            ]),
+            width as usize,
+        );
+        return lines;
+    }
     if name == "› execute_shell" {
         let label = if width < 31 {
             "$ "
@@ -519,6 +534,7 @@ fn format_entry(name: &str, text: &str, width: u16, accent: Color, p: &Palette) 
         let style = thinking_style(accent, p);
         let ink = style.fg.unwrap_or(p.sub);
         let rail = blend(ink, BG, 0.20);
+        let border = Style::default().fg(blend(p.panel, rail, 0.55)).not_bold();
         let inner = width.saturating_sub(3).max(1);
         // Keep the opening stable while new deltas arrive. F3 reads the
         // original log, so even a single huge line only needs a short prefix.
@@ -540,7 +556,7 @@ fn format_entry(name: &str, text: &str, width: u16, accent: Color, p: &Palette) 
             }
         }
         let mut header = Line::from(vec![
-            Span::styled("╭  ", rail),
+            Span::styled("╭  ", border),
             Span::styled("Thinking", ink).bold(),
         ]);
         if lines.len() > ROWS || end < text.len() {
@@ -572,8 +588,7 @@ fn format_entry(name: &str, text: &str, width: u16, accent: Color, p: &Palette) 
                 span.style = span.style.patch(style);
                 span.style.bg = None;
             }
-            line.spans
-                .insert(0, Span::styled("│  ", blend(p.panel, rail, 0.55)));
+            line.spans.insert(0, Span::styled("│  ", border));
         }
         lines.header(header);
         lines.omit_gutter(3);
@@ -586,7 +601,40 @@ fn format_entry(name: &str, text: &str, width: u16, accent: Color, p: &Palette) 
     {
         let clean = result_text(tool, text);
         let text = clean.as_str();
-        if matches!(tool, "recall" | "list_memories") {
+        if matches!(tool, "load_skill" | "load_agent")
+            && let Some((origin, body)) = text.split_once('\n')
+            && let Some((source, _)) = origin.split_once(" · ")
+        {
+            let hint = if width >= 40 {
+                "  ·  F3 instructions"
+            } else {
+                "  ·  F3"
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(
+                        "  {}",
+                        elide(source, width.saturating_sub(2 + hint.width() as u16))
+                    ),
+                    p.sub,
+                ),
+                Span::styled(hint, accent),
+            ]));
+            let description = body.lines().next().unwrap_or_default();
+            if !description.is_empty() {
+                let room = width.saturating_sub(2).max(1);
+                let mut summary = Formatted::default();
+                summary.wrap(
+                    Line::from(elide(description, room.saturating_mul(2))).fg(p.sub),
+                    room as usize,
+                );
+                for line in &mut summary.lines {
+                    line.spans.insert(0, Span::raw("  "));
+                }
+                summary.omit_gutter(2);
+                lines.extend(summary);
+            }
+        } else if matches!(tool, "recall" | "list_memories") {
             let mut results = text.lines();
             for result in results.by_ref().take(5) {
                 let body = result.splitn(3, "  ").nth(2).unwrap_or(result);
@@ -1139,6 +1187,13 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
             for (role, body) in &a.log {
                 if matches!(role.as_str(), "You" | "Ultron" | "Ultron ·") {
                     lines.extend(format_entry(role, body, inner, accent, &p));
+                } else if matches!(role.as_str(), "↳ load_skill" | "↳ load_agent")
+                    && !body.starts_with("Error:")
+                    && let Some((origin, content)) = body.split_once('\n')
+                {
+                    lines.wrap(Line::from(origin).fg(p.sub), inner as usize);
+                    lines.extend(markdown(content, inner, accent, p.fg));
+                    lines.push(Line::default());
                 } else {
                     // Keep complete tool output and thinking visible in the activity log.
                     let body = body.replace('\t', "    ");
@@ -1647,6 +1702,23 @@ mod tests {
         }
     }
     #[test]
+    fn loaded_skill_preview_keeps_instructions_in_activity() {
+        let palette = Palette::new(&Default::default());
+        let text =
+            "Built in · bundled/skills/help/SKILL.md\nGuide the user.\n\n# Full instructions";
+        for width in [22, 80] {
+            let rows = format_entry("↳ load_skill", text, width, CYAN, &palette);
+            let shown = rows.iter().map(ToString::to_string).collect::<String>();
+            assert!(shown.contains("Guide the user.") && shown.contains("F3"));
+            assert!(
+                shown.contains("Built in")
+                    && !shown.contains("bundled")
+                    && !shown.contains("Full instructions")
+            );
+            assert!(rows.iter().all(|r| r.width() <= width as usize));
+        }
+    }
+    #[test]
     fn every_visible_tool_has_a_result_or_an_empty_state() {
         let palette = Palette::new(&Default::default());
         for tool in ultron_core::builtin_tools().chain(["mcp_sample"]) {
@@ -1745,6 +1817,15 @@ mod tests {
         let text = format!("Opening {} end", "界".repeat(3000));
         let preview = format_entry("Thinking", &text, 23, CYAN, &p);
         assert_eq!(preview.len(), 7);
+        let corner = preview[0].spans[0].style;
+        assert!(corner.sub_modifier.contains(Modifier::BOLD));
+        assert!(
+            preview[0].spans[1]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        assert!(preview[1..6].iter().all(|row| row.spans[0].style == corner));
         assert!(preview[1].to_string().contains("Opening"));
         assert!(preview[5].to_string().ends_with('…'));
         assert!(preview.iter().all(|line| line.width() <= 23));

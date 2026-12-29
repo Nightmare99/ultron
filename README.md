@@ -220,7 +220,7 @@ $agent-creation Define a read-only API compatibility reviewer
 /agent reviewer Check the error handling in the login flow
 ```
 
-Use `ultron skill NAME "task"` or `ultron agent NAME "task"` from the shell. A skill adds instructions for the current turn. An agent runs a separate task and reports the outcome to the conversation. The main model can also delegate tasks using `spawn_subagent`.
+Use `ultron skill NAME "task"` or `ultron agent NAME "task"` from the shell. A skill adds instructions for the current turn. An agent runs a separate task and reports the outcome to the conversation. The main model can also delegate tasks using `spawn_subagent`. When the model loads a skill or agent, chat shows its name, source and description. Open F3 for the path and Markdown instructions.
 
 Extension paths relative to each configuration directory include the following.
 
@@ -239,7 +239,7 @@ tools: [read_file, grep_search, glob_search, outline_file]
 Trace affected callers. Report concrete breaking changes with file paths and line numbers.
 ```
 
-Open **F2** or `/tasks` to follow subagents in this conversation. The monitor opens on an active run. Wide terminals show the run list beside the selected task. Narrow terminals show one run at a time. With no runs, press Enter to browse available agents.
+Open **F2** or `/tasks` to follow subagents in this conversation. The monitor uses the full terminal height and opens on an active run. Wide terminals show the run list beside the selected task. Narrow terminals show one run at a time. With no runs, press Enter to browse available agents.
 
 | Key | In the subagent monitor |
 | --- | --- |

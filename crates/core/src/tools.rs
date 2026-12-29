@@ -89,7 +89,7 @@ impl ToolDyn for Tool {
                 && self.remote.is_none()
                 && matches!(
                     self.def.name.as_str(),
-                    "write_file" | "edit_file" | "append_file"
+                    "write_file" | "edit_file" | "append_file" | "load_skill" | "load_agent"
                 );
             let failure = result.as_ref().err().map(logging::failure);
             let report = result.unwrap_or_else(|e| format!("Error: {e:#}"));
@@ -630,13 +630,22 @@ async fn dispatch(t: &Turn, n: &str, a: V) -> Result<String> {
                 "agents"
             };
             let entry = s.entry(kind, arg(&a, "name")?)?;
-            Ok(format!(
-                "{} · {}\n{}\n{}",
-                entry.source,
-                entry.path.display(),
-                entry.meta,
-                entry.text
-            ))
+            let origin = format!("{} · {}", entry.source, entry.path.display());
+            let description = entry
+                .description()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            // Keep the full front matter for the model. Only the description
+            // and Markdown instructions belong in the activity view.
+            t.emit(Event::Result(
+                n.to_owned(),
+                clip(
+                    &format!("{origin}\n{description}\n\n{}", entry.text),
+                    48_000,
+                ),
+            ));
+            Ok(format!("{origin}\n{}\n{}", entry.meta, entry.text))
         }
         "web_read" | "web_search" => web::run(n, &a).await,
         n if n.starts_with("bash_") || n == "execute_shell" => jobs::execute(t, n, &a).await,
@@ -707,6 +716,26 @@ mod tests {
                 cancel: Default::default(),
             },
         )
+    }
+    #[tokio::test]
+    async fn extension_metadata_only_goes_to_the_model() {
+        let (_dir, mut t) = fixture();
+        let (tx, mut rx) = channel();
+        t.tx = tx;
+        for (tool, name) in [("load_skill", "skill-creation"), ("load_agent", "reviewer")] {
+            let load = list(&t).into_iter().find(|x| x.name() == tool).unwrap();
+            let raw = load.call(json!({"name":name}).to_string()).await.unwrap();
+            let meta: V = serde_json::from_str(raw.lines().nth(1).unwrap()).unwrap();
+            assert!(matches!(rx.try_recv(), Ok(Event::Tool(n, arg)) if n == tool && arg == name));
+            let Event::Result(n, display) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(n, tool);
+            assert_eq!(display.lines().nth(1).unwrap(), meta["description"]);
+            assert!(display.ends_with(raw.splitn(3, '\n').nth(2).unwrap()));
+            assert!(!display.contains("\"description\":"));
+            assert!(rx.try_recv().is_err());
+        }
     }
     #[test]
     fn guidance_obeys_directory_scope_and_protects_first_writes() {
