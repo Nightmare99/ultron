@@ -12,7 +12,8 @@ pub(crate) fn tab_at((row, col): (u16, u16)) -> Option<bool> {
 }
 
 pub(super) fn render(f: &mut Frame, a: &mut App, accent: Color, p: &Palette) {
-    let (w, h) = (f.area().width, f.area().height);
+    let bounds = content_bounds(f.area());
+    let (w, h) = (f.area().width, bounds.bottom());
     let preview = a.composer.preview();
     let top = if h >= 10 { 4 } else { 3 };
     let height = h - top - 3;
@@ -77,7 +78,8 @@ pub(super) fn render(f: &mut Frame, a: &mut App, accent: Color, p: &Palette) {
             Rect::new(3, top, width, height),
         );
         if a.input.is_empty() {
-            draw(f, 4, top, width - 1, "Write a message in Markdown…", p.sub);
+            let hint = shortcuts(width - 1, &["Write a message in Markdown…", "Write here…"]);
+            draw(f, 4, top, width - 1, hint, p.sub);
         }
         f.set_cursor_position((3 + column, top + (row - skip) as u16));
     }
@@ -113,9 +115,9 @@ pub(super) fn render(f: &mut Frame, a: &mut App, accent: Color, p: &Palette) {
     };
     let meter = context_meter(a.context, if w >= 90 { 23 } else { 12 }, accent, p.sub);
     let mw = meter.width() as u16;
-    let help = shortcuts(w - 2, hints);
-    draw(f, 1, h - 1, w - 2, help, p.sub);
-    if a.b.has_model() && help.width() + mw as usize + 4 <= w as usize {
-        f.render_widget(meter, Rect::new(w - mw - 1, h - 1, mw, 1));
+    let help = shortcuts(bounds.width, hints);
+    draw(f, bounds.x, h - 1, bounds.width, help, p.sub);
+    if a.b.has_model() && help.width() + mw as usize + 2 <= bounds.width as usize {
+        f.render_widget(meter, Rect::new(bounds.right() - mw, h - 1, mw, 1));
     }
 }

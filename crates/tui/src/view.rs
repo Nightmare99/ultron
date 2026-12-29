@@ -103,6 +103,16 @@ pub fn draw(f: &mut Frame, x: u16, y: u16, width: u16, text: &str, c: Color) {
         f.render_widget(Paragraph::new(text).fg(c), Rect::new(x, y, width, 1))
     }
 }
+
+// Align the header and footer with the transcript. Keep the last row
+// available for controls in short terminals.
+fn content_bounds(screen: Rect) -> Rect {
+    screen.inner(Margin {
+        horizontal: if screen.width < 50 { 1 } else { 2 },
+        vertical: u16::from(screen.height >= 24),
+    })
+}
+
 /// Keep screen-sized views away from the edges when there is room. Measure
 /// wrapped content at this width before centering the actual number of rows.
 pub(super) fn dialog_bounds(screen: Rect, max_width: u16) -> Rect {
@@ -1226,13 +1236,17 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
     }
     let width = w;
     let x = 0;
+    let bounds = content_bounds(full);
+    let h = bounds.bottom();
+    let pad = bounds.x;
+    let model_room = bounds.width - bounds.width / 3;
     let path =
         a.b.store
             .root
             .file_name()
             .unwrap_or_default()
             .to_string_lossy();
-    let left = if !a.branch.is_empty() && width >= 60 {
+    let left = if !a.branch.is_empty() && bounds.width >= 60 {
         format!("◆  {path}   ⎇ {}", a.branch)
     } else {
         format!("◆  {path}")
@@ -1244,14 +1258,13 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
     };
     let model = if a.switching() {
         let running = a.running_model.as_deref().unwrap_or_default();
-        let room = width - width / 3;
-        if running.width() + 3 + a.b.model.width() <= room as usize {
+        if running.width() + 3 + a.b.model.width() <= model_room as usize {
             format!("{running} → {}", a.b.model)
         } else {
-            format!("Next {}", elide(&a.b.model, room.saturating_sub(5)))
+            format!("Next {}", elide(&a.b.model, model_room.saturating_sub(5)))
         }
     } else if !a.b.has_model() {
-        if width >= 40 {
+        if bounds.width >= 40 {
             "No model selected"
         } else {
             "No model"
@@ -1262,10 +1275,11 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
     } else {
         a.b.model.clone()
     };
-    let model = fit(&model, width - width / 3);
+    let model = elide(&model, model_room);
     let mw = model.width() as u16;
-    draw(f, x, 1, width - mw - 1, &left, p.fg);
-    draw(f, x + width - mw, 1, mw, &model, accent);
+    let left_width = bounds.width - mw - 1;
+    draw(f, pad, 1, left_width, &elide(&left, left_width), p.fg);
+    draw(f, bounds.right() - mw, 1, mw, &model, accent);
 
     if a.composer.expanded() {
         composer::render(f, a, accent, &p);
@@ -1274,12 +1288,12 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
     if a.b.settings.check_updates
         && let Some(tag) = &a.available_release
     {
-        let message = if w >= 42 {
+        let message = if bounds.width >= 42 {
             format!("↑  Ultron {tag} available    /updates")
         } else {
             format!("↑ {tag}  /updates")
         };
-        draw(f, x, 0, width, &message, accent);
+        draw(f, pad, 0, bounds.width, &message, accent);
     }
     let available = (width - 6) as usize;
     let (input, row, column) = draft_rows(&a.input, a.cursor, available);
@@ -1326,16 +1340,25 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
         if a.input.is_empty() {
             let hint = if let Some(q) = &a.question {
                 if picking {
-                    "Or type your own answer…"
+                    shortcuts(width - 6, &["Or type your own answer…", "Or type here…"])
                 } else if q.approval {
-                    "Approve?  y / N  ·  Enter to confirm"
+                    shortcuts(
+                        width - 6,
+                        &["Approve?  y / N  ·  Enter to confirm", "Approve?  y / N"],
+                    )
                 } else {
                     "Your answer…"
                 }
             } else if a.png.is_some() {
-                "Image attached · add a prompt…"
+                shortcuts(
+                    width - 6,
+                    &["Image attached · add a prompt…", "Add a prompt…"],
+                )
             } else if a.switching() {
-                "Queue a message for the next model…"
+                shortcuts(
+                    width - 6,
+                    &["Queue a message for the next model…", "Queue message…"],
+                )
             } else if a.task.is_some() {
                 "Working…"
             } else if !a.b.has_model() {
@@ -1344,7 +1367,10 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
                     &["Draft a prompt or type / for commands…", "Draft a prompt…"],
                 )
             } else {
-                "Ask Ultron to build, fix, or explain…"
+                shortcuts(
+                    width - 6,
+                    &["Ask Ultron to build, fix, or explain…", "Ask Ultron…"],
+                )
             };
             draw(f, x + 5, y, width - 6, hint, p.sub);
         }
@@ -1363,7 +1389,6 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
         box_area.y
     };
     let body_y = if a.question.is_some() && h < 18 { 2 } else { 3 };
-    let pad = if width < 50 { 1 } else { 2 };
     let count = a
         .choices
         .len()
@@ -1483,6 +1508,7 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
             }
         }
     }
+    let width = bounds.width;
     let footer = if let Some(q) = &a.question {
         question::footer(q, width)
     } else if !a.choices.is_empty() {
@@ -1519,7 +1545,7 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
         "◈  PNG attached".into()
     } else if !a.b.has_model() {
         shortcuts(
-            width - 2,
+            width,
             &[
                 "↵ choose model    / commands    F8 settings",
                 "↵ choose model   / commands",
@@ -1537,7 +1563,7 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
         "↵ send".into()
     };
     if a.question.is_some() {
-        draw(f, x + 1, h - 1, width - 2, &footer, p.sub);
+        draw(f, pad, h - 1, width, &footer, p.sub);
     } else {
         let meter = if a.b.has_model() {
             context_meter(
@@ -1555,7 +1581,7 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
             Line::default()
         };
         let mw = meter.width() as u16;
-        let room = width.saturating_sub(if mw == 0 { 2 } else { mw + 4 });
+        let room = width.saturating_sub(if mw == 0 { 0 } else { mw + 2 });
         let totals = a.usage.total();
         let status = if a.b.yolo {
             "YOLO".to_owned()
@@ -1581,16 +1607,16 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
             help_width -= sw + 2;
             draw(
                 f,
-                x + room - sw + 1,
+                pad + room - sw,
                 h - 1,
                 sw,
                 &status,
                 if a.b.shell_approved() { accent } else { p.sub },
             );
         }
-        draw(f, x + 1, h - 1, help_width, &footer, p.sub);
+        draw(f, pad, h - 1, help_width, &footer, p.sub);
         if mw > 0 {
-            f.render_widget(meter, Rect::new(x + width - mw - 1, h - 1, mw, 1));
+            f.render_widget(meter, Rect::new(bounds.right() - mw, h - 1, mw, 1));
         }
     }
     if !picking {

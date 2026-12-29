@@ -2636,15 +2636,8 @@ mod tests {
         a.command("/usage".into()).unwrap();
         let empty = screen(&mut a, 90, 32);
         assert!(empty.contains("No requests tracked"));
-        assert!(
-            empty
-                .lines()
-                .next()
-                .unwrap()
-                .trim_start()
-                .starts_with("Usage")
-        );
-        assert!(empty.lines().last().unwrap().contains("Esc"));
+        assert!(empty.starts_with("\n  Usage"));
+        assert!(empty.ends_with('\n') && empty.lines().last().unwrap().contains("Esc"));
         for (model, requests, input, estimated_usd) in [
             ("pricey", 2, 1000, 1.25),
             ("busy", 1, 8000, 0.5),
@@ -3690,6 +3683,34 @@ mod tests {
         }
     }
     #[test]
+    fn header_and_footer_leave_space_without_shrinking_the_draft() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (_dir, mut a) = fixture();
+        a.command("/model ollama:alpha".into()).unwrap();
+        a.title = "界".repeat(100);
+        for (w, h, inset, footer) in [(22, 7, 1, 6), (38, 40, 1, 38), (100, 30, 2, 28)] {
+            for mode in [Composer::Compact, Composer::Write] {
+                a.composer = mode;
+                let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+                t.draw(|f| view::render(f, &mut a)).unwrap();
+                let buf = t.backend().buffer();
+                assert_eq!(buf[(inset, 1)].symbol(), "◆");
+                assert_eq!(buf[(w - inset - 1, 1)].symbol(), "a");
+                assert_ne!(buf[(inset, footer)].symbol(), " ");
+                for y in [1, footer] {
+                    for x in 0..inset {
+                        assert_eq!(buf[(x, y)].symbol(), " ");
+                        assert_eq!(buf[(w - x - 1, y)].symbol(), " ");
+                    }
+                }
+                if h >= 24 {
+                    assert!((0..w).all(|x| buf[(x, h - 1)].symbol() == " "));
+                }
+                assert_eq!(buf[(0, footer - 2)].symbol(), "▎");
+            }
+        }
+    }
+    #[test]
     fn black_background_edge_to_edge_and_wheel_stays_inside() {
         use event::{MouseEvent, MouseEventKind::*};
         use ratatui::{Terminal, backend::TestBackend, style::Color};
@@ -3701,7 +3722,7 @@ mod tests {
         assert_eq!(buf[(0, 0)].bg, Color::Rgb(0, 0, 0));
         assert_eq!(buf[(79, 0)].bg, Color::Rgb(0, 0, 0));
         assert_eq!(buf[(0, 20)].symbol(), "▎");
-        assert_ne!(buf[(79, 1)].symbol(), " ");
+        assert_ne!(buf[(77, 1)].symbol(), " ");
         for kind in [ScrollUp, ScrollDown] {
             for _ in 0..200 {
                 a.mouse(MouseEvent {

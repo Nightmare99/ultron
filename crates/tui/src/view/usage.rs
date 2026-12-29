@@ -394,9 +394,8 @@ impl Chart<'_> {
 }
 
 pub(super) fn render(f: &mut Frame, a: &mut App, accent: Color, p: &Palette) {
-    let full = f.area();
-    let margin = (full.width / 40).clamp(1, 3);
-    let width = full.width - margin * 2;
+    let full = content_bounds(f.area());
+    let width = full.width;
     let w = width as usize;
     let chart = Chart { w, accent, p };
     let total = a.usage.total();
@@ -453,7 +452,7 @@ pub(super) fn render(f: &mut Frame, a: &mut App, accent: Color, p: &Palette) {
             p.sub,
         ));
     }
-    let x = full.x + margin;
+    let x = full.x;
     f.render_widget(
         pair(header, Line::from(pos).fg(p.sub), w),
         Rect::new(x, full.y, width, 1),

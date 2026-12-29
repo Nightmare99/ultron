@@ -474,11 +474,11 @@ impl Monitor {
         motion: bool,
         copy: &mut [Option<CopyRow>],
     ) {
-        let bounds = dialog_bounds(f.area(), 116);
+        let outer = dialog_bounds(f.area(), 116);
         self.list.clear();
         self.tabs = Rect::default();
         if self.runs.is_empty() {
-            let r = center_rows(bounds, 7);
+            let r = center_rows(outer, 7);
             center(f, r, r.y, "Subagents", accent);
             center(f, r, r.y + 2, "No runs yet", p.fg);
             center(
@@ -511,7 +511,6 @@ impl Monitor {
             );
             return;
         }
-        let outer = Rect::new(bounds.x, f.area().y, bounds.width, f.area().height);
         let active = self.runs.iter().filter(|r| r.status.active()).count();
         let count = format!("{} / {}", self.selected + 1, self.runs.len());
         let w = outer.width;
@@ -818,9 +817,11 @@ mod tests {
         ] {
             let still = screen(&mut m, w, h, false);
             assert!(still.contains("Esc") && still.contains("Running"));
+            let margin = usize::from(h >= 24);
             assert!(
                 still
                     .chars()
+                    .skip(margin * w as usize)
                     .take(w as usize)
                     .collect::<String>()
                     .contains("Subagents")
@@ -828,7 +829,8 @@ mod tests {
             assert!(
                 still
                     .chars()
-                    .skip((h as usize - 1) * w as usize)
+                    .skip((h as usize - 1 - margin) * w as usize)
+                    .take(w as usize)
                     .collect::<String>()
                     .contains("Esc")
             );
