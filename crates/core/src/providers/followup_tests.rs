@@ -182,3 +182,51 @@ async fn failed_turn_recovers_delivered_messages_once() {
         1
     );
 }
+
+#[tokio::test]
+async fn display_activity_survives_a_fork_at_the_original_message_boundaries() {
+    let (dir, app, server) = setup().await;
+    fs::write(dir.path().join("sample.txt"), "alpha\nbeta").unwrap();
+    let (tx, _rx) = channel();
+    let mock = async {
+        let mut first = call("one", "read_file", json!({"file_path":"sample.txt"}));
+        first["content"] = json!("Reading **sample.txt**");
+        first["reasoning_text"] = json!("ephemeral thinking");
+        respond(&server, first, 200).await;
+        app.queue_followup("check formatting".into());
+        respond(
+            &server,
+            call(
+                "two",
+                "notify",
+                json!({"level":"success","message":"**Passed**"}),
+            ),
+            200,
+        )
+        .await;
+        respond(&server, call("three", "todo_read", json!({})), 200).await;
+        respond(&server, json!({"content":"# Done"}), 200).await;
+    };
+    let (reply, ()) = tokio::join!(app.turn("start".into(), None, tx), mock);
+    assert_eq!(reply.unwrap(), "# Done");
+    let session = app.store.session(&app.session).unwrap();
+    assert!(!json!(&session).to_string().contains("ephemeral thinking"));
+    let fork = app.store.fork(&session.id, None).unwrap();
+    for saved in [session, fork] {
+        let items = saved.into_activity().collect::<Vec<_>>();
+        assert!(
+            matches!(&items[..], [
+            Activity::Message(a, start),
+            Activity::Message(b, prose),
+            Activity::Tool(name, path),
+            Activity::Result(_, result),
+            Activity::Message(c, extra),
+            Activity::Notification(Level::Success, note),
+            Activity::Message(d, answer)
+        ] if a == "You" && start == "start" && b == "Ultron" && prose == "Reading **sample.txt**"
+        && name == "read_file" && path == "sample.txt" && result.starts_with("Read 2 lines")
+        && c == "You" && extra == "check formatting" && note == "**Passed**" && d == "Ultron" && answer == "# Done"),
+            "{items:?}"
+        );
+    }
+}

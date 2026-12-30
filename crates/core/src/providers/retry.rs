@@ -510,7 +510,7 @@ mod tests {
             tx,
             id: id(),
             progress: None,
-            followups: Default::default(),
+            recording: Default::default(),
             evidence: Default::default(),
             images: Default::default(),
             guidance: Default::default(),

@@ -398,7 +398,7 @@ pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
         child.progress = Some(progress.clone());
         child.images = Default::default();
         child.evidence = Default::default();
-        child.followups = Default::default();
+        child.recording = Default::default();
         child.guidance = Default::default();
         child.cancel = Default::default();
         child.app.session = id();

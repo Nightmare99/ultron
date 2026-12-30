@@ -2,18 +2,18 @@
 use super::*;
 use similar::{ChangeTag, TextDiff};
 
-#[derive(Debug, Hash)]
+#[derive(Debug, Clone, Hash, Serialize, Deserialize)]
 pub struct FileUpdate {
     pub tool: String,
     pub path: String,
-    pub action: &'static str,
+    pub action: String,
     pub added: usize,
     pub removed: usize,
     pub lines: Vec<DiffLine>,
     pub omitted: usize,
     pub preview: bool,
 }
-#[derive(Debug, Hash)]
+#[derive(Debug, Clone, Hash, Serialize, Deserialize)]
 pub struct DiffLine {
     pub number: usize,
     pub sign: char,
@@ -103,7 +103,7 @@ impl Change {
         FileUpdate {
             tool: tool.into(),
             path: self.path.display().to_string(),
-            action,
+            action: action.into(),
             added,
             removed,
             omitted: total - lines.len(),
@@ -128,7 +128,7 @@ mod tests {
         let c = example(None, &"a\n".repeat(3000));
         let (_, view) = c.report("write_file", false);
         assert_eq!(
-            (view.action, view.added, view.removed, view.omitted),
+            (view.action.as_str(), view.added, view.removed, view.omitted),
             ("Created", 3000, 0, 2990)
         );
         assert_eq!(c.review().lines.len(), 3000);

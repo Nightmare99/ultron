@@ -737,7 +737,7 @@ mod tests {
                 tx,
                 id: id(),
                 progress: None,
-                followups: Default::default(),
+                recording: Default::default(),
                 evidence: Default::default(),
                 images: Default::default(),
                 guidance: Default::default(),
@@ -1493,7 +1493,7 @@ mod tests {
         t.app.queue_followup("also run tests".into());
         assert_eq!(t.take_followups().len(), 1);
         assert!(t.take_followups().is_empty());
-        assert_eq!(*t.followups.lock().unwrap(), ["also run tests"]);
+        assert_eq!(t.recording.lock().unwrap().followups, ["also run tests"]);
         assert!(matches!(rx.try_recv(),Ok(Event::FollowUp(text)) if text=="also run tests"));
         assert!(rx.try_recv().is_err());
         assert!(t.app.take_pending().is_empty());

@@ -95,6 +95,8 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
     pub transcript: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) activity: Vec<(usize, Activity)>,
     pub(super) history: Vec<Message>,
 }
 #[derive(Serialize, Deserialize, Clone, PartialEq)]

@@ -51,6 +51,8 @@ Use `/rename Parser cleanup` to give the current conversation a name, even befor
 
 Use `/fork` to continue the current conversation in a new copy or `/fork Alternative parser` to name it. The copy starts with the same saved transcript and model context, including any compaction summary. Resume either version from `/history`. File edits remain in the same workspace. Undo records, shell approvals and running tasks do not transfer. Finish or interrupt an active turn before forking.
 
+When you resume or fork, Ultron restores Markdown replies, follow-ups, tool previews, file changes and notifications in their original order. Older conversations and imports show the messages they saved. Thinking and approval dialogs stay temporary.
+
 Conversations live in `~/.ultron/sessions/`. Ultron copies older per-workspace sessions there on startup and keeps the originals for rollback. IDs remain stable through renames. Both names and IDs work with `--resume`. Open the same conversation in another directory to continue there. The current working directory determines where tools run. Undo records and workspace memories stay with the project that created them.
 
 ↑ and ↓ recall submitted prompts and slash commands across launches. Down past the newest entry restores the draft. Use Alt+↑ or Alt+↓ when a completion menu is open. Type part of a command and press Ctrl+R repeatedly to search backward. The last 1,000 entries are stored in `~/.ultron/history.json`. Adjacent duplicates, inputs over 128 KiB, attachments and approval answers are excluded.
@@ -95,7 +97,7 @@ Ultron separates thinking from the answer, including on Copilot Claude tool call
 
 ### Configuring models without leaving the terminal
 
-Open **F7** or `/model`. An empty picker offers sign-in with ChatGPT, GitHub Copilot or Google Antigravity. Press `a` to enter an Ollama or API model manually. After your first sign-in, select one of the discovered models. Ultron saves that choice. Deleting the last local model or signing out of the active account clears the selection.
+Open **F7** or `/model`. An empty picker offers sign-in with ChatGPT, GitHub Copilot or Google Antigravity. Press `a` to enter an Ollama or API model manually. The **Copilot API mode** field appears only when adding or editing a GitHub Copilot model. After your first sign-in, select one of the discovered models. Ultron saves that choice. Deleting the last local model or signing out of the active account clears the selection.
 
 To switch models in the same conversation, press **F7**, select a model and press **Enter**, or type `/model NAME`. This also works during a turn. The current model finishes its response and tools. The header shows the next model, and follow-ups sent after the switch wait for the new turn. The selection becomes your saved default. Editing model settings still requires an idle session.
 

@@ -15,7 +15,103 @@ fn normalized(name: &str) -> String {
     name.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Display-only entries. Never replay these into the model or dispatch them as tools.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Activity {
+    Message(String, String),
+    Tool(String, String),
+    Result(String, String),
+    Notification(Level, String),
+    FileChange(FileUpdate),
+    Compacted { summarized: usize, kept: usize },
+}
+
+/// Anchor intermediate entries to the next user or assistant message. This
+/// survives compaction without copying provider history, hidden tool arguments,
+/// credentials from login notices or ephemeral reasoning into the display log.
+#[derive(Default)]
+pub(super) struct Recording {
+    pub followups: Vec<String>,
+    entries: Vec<(usize, Activity)>,
+    text: String,
+}
+impl Recording {
+    pub fn record(&mut self, event: &Event) {
+        // A tool boundary ends intermediate prose. Leave the final
+        // streaming buffer out: Rig saves that answer in transcript.
+        if !self.text.is_empty()
+            && matches!(
+                event,
+                Event::Tool(..)
+                    | Event::Question { .. }
+                    | Event::Notification(..)
+                    | Event::FollowUp(..)
+                    | Event::Compaction(Compaction::Finished { .. })
+            )
+        {
+            self.entries.push((
+                self.followups.len(),
+                Activity::Message("Ultron".into(), std::mem::take(&mut self.text)),
+            ));
+        }
+        let entry = match event {
+            Event::Text(delta) => {
+                self.text.push_str(delta);
+                return;
+            }
+            Event::FollowUp(msg) => {
+                self.followups.push(msg.clone());
+                return;
+            }
+            Event::Tool(name, args) if !name.starts_with("todo_") => {
+                Activity::Tool(name.clone(), clip(args, 65536))
+            }
+            Event::Notification(level, body) => Activity::Notification(*level, clip(body, 65536)),
+            Event::Compaction(Compaction::Finished { summarized, kept }) => Activity::Compacted {
+                summarized: *summarized,
+                kept: *kept,
+            },
+            Event::Result(name, body) if !name.starts_with("todo_") => {
+                Activity::Result(name.clone(), clip(body, 68 * 1024))
+            }
+            Event::FileChange(update) => Activity::FileChange(update.clone()),
+            _ => return,
+        };
+        self.entries.push((self.followups.len(), entry));
+    }
+
+    pub fn save(&mut self, session: &mut Session, input: String) {
+        session.transcript.push(("You".into(), input));
+        let base = session.transcript.len();
+        session
+            .activity
+            .extend(self.entries.drain(..).map(|(i, entry)| (base + i, entry)));
+        session.transcript.extend(
+            self.followups
+                .iter()
+                .cloned()
+                .map(|msg| ("You".into(), msg)),
+        );
+    }
+}
+
 impl Session {
+    /// Merge the saved messages and display entries in delivery order. Older
+    /// sessions and imported conversations have only their original messages.
+    pub fn into_activity(self) -> impl Iterator<Item = Activity> {
+        let mut messages = self.transcript.into_iter();
+        let mut extra = self.activity.into_iter().peekable();
+        let mut index = 0;
+        std::iter::from_fn(move || {
+            if extra.peek().is_some_and(|(at, _)| *at <= index) {
+                return extra.next().map(|(_, item)| item);
+            }
+            let (name, text) = messages.next()?;
+            index += 1;
+            Some(Activity::Message(name, text))
+        })
+    }
+
     /// Use the same title in an import picker and on first save. Leave room
     /// for a numeric suffix if another conversation already has this name.
     pub(super) fn suggested_name(&self) -> String {
@@ -295,14 +391,11 @@ impl Drop for TurnGuard<'_> {
             }
         }
         session.history.push(Message::user(self.input));
-        session
-            .transcript
-            .push(("You".into(), self.input.to_owned()));
-        if let Ok(messages) = t.followups.lock() {
-            for msg in messages.iter() {
-                session.history.push(Message::user(msg.clone()));
-                session.transcript.push(("You".into(), msg.clone()));
-            }
+        if let Ok(mut recording) = t.recording.lock() {
+            session
+                .history
+                .extend(recording.followups.iter().cloned().map(Message::user));
+            recording.save(&mut session, self.input.to_owned());
         }
         session
             .history

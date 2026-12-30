@@ -199,10 +199,10 @@ fn build_app(b: Backend, no_motion: bool) -> Result<App> {
         .unwrap_or_default();
     let session = b.store.load_or_new(&b.session)?;
     let context = b.context_usage(&session);
-    let log = session.transcript;
     let mut history = b.store.command_history()?;
     if history.is_empty() {
-        history = log
+        history = session
+            .transcript
             .iter()
             .filter(|(r, _)| r == "You")
             .map(|(_, t)| t.clone())
@@ -210,7 +210,7 @@ fn build_app(b: Backend, no_motion: bool) -> Result<App> {
     }
     let reduced = no_motion || std::env::var_os("REDUCE_MOTION").is_some();
     let motion = b.settings.motion && !reduced;
-    Ok(App {
+    let mut app = App {
         available_release: None,
         update_check: None,
         review: None,
@@ -234,7 +234,7 @@ fn build_app(b: Backend, no_motion: bool) -> Result<App> {
         usage_metric: Default::default(),
         cell_aspect: 2.0,
         b,
-        log,
+        log: Vec::new(),
         input: String::new(),
         cursor: 0,
         choices: vec![],
@@ -271,14 +271,16 @@ fn build_app(b: Backend, no_motion: bool) -> Result<App> {
         rx,
         retiring: None,
         hist: history.len(),
-        title: session.name,
+        title: String::new(),
         unsent: String::new(),
         history,
         streaming: false,
         quit: false,
         reload: false,
         draft: Default::default(),
-    })
+    };
+    app.restore(session);
+    Ok(app)
 }
 fn terminal_title(name: &str) -> String {
     // Session names may come from imported files. OSC must never contain
@@ -729,6 +731,28 @@ impl App {
         self.typing = None;
         self.log.push(("Ultron ·".into(), s));
         self.streaming = false
+    }
+    fn restore(&mut self, mut session: ultron_core::Session) {
+        use ultron_core::Activity;
+        self.title = std::mem::take(&mut session.name);
+        self.log.clear();
+        self.updates.clear();
+        self.streaming = false;
+        self.typing = None;
+        self.scroll = 0;
+        for item in session.into_activity() {
+            match item {
+                Activity::Message(label, body) => self.log.push((label, body)),
+                Activity::Tool(name, args) => self.event(Event::Tool(name, args)),
+                Activity::Result(name, text) => self.event(Event::Result(name, text)),
+                Activity::Notification(level, body) => self.event(Event::Notification(level, body)),
+                Activity::FileChange(update) => self.event(Event::FileChange(update)),
+                Activity::Compacted { summarized, kept } => {
+                    self.event(Event::Compaction(Compaction::Finished { summarized, kept }))
+                }
+            }
+        }
+        self.feedback = Default::default();
     }
     fn stream(&mut self, label: &str, delta: String) {
         if delta.is_empty() {
@@ -1546,16 +1570,11 @@ impl App {
                 };
                 self.b.reset(Some(session.id.clone()))?;
                 self.context = self.b.context_usage(&session);
-                self.title = session.name;
+                self.restore(session);
                 if cmd == "/fork" {
                     self.toast = Some((Instant::now(), format!("Forked · {}", self.title)));
                 }
-                self.streaming = false;
-                self.updates.clear();
                 self.todos = s.todos(&self.b.session).unwrap_or_default();
-                self.log = session.transcript;
-                self.feedback = Default::default();
-                self.scroll = 0;
                 self.usage = self.b.usage().unwrap_or_default();
                 self.tokens = 0;
                 self.input_tokens = 0;
@@ -2177,6 +2196,42 @@ mod tests {
         let a = build_app(backend, true).unwrap();
         (tmp, a)
     }
+    #[test]
+    fn resume_rebuilds_file_previews_and_markdown_without_replaying_actions() {
+        let (_dir, mut a) = fixture();
+        let session = serde_json::from_value(json!({
+            "id":a.b.session, "name":"Report", "model":"", "history":[], "updated":0,
+            "transcript":[["You", "Create **report**"], ["Ultron", "## Finished"]],
+            "activity":[
+                [1, {"Tool":["write_file", "report.txt"]}],
+                [1, {"FileChange":{"tool":"write_file", "action":"Created", "path":"report.txt",
+                    "added":1, "removed":0, "omitted":0, "preview":false,
+                    "lines":[{"number":1,"sign":"+","text":"sample","new_hunk":false}]}}],
+                [1, {"Notification":["Success","**Saved**"]}]
+            ]
+        }))
+        .unwrap();
+        a.b.store.save(&session).unwrap();
+        let mut startup = build_app(a.b.clone(), true).unwrap();
+        a.command("/new".into()).unwrap();
+        a.command("/resume Report".into()).unwrap();
+        assert_eq!(startup.log, a.log);
+        assert_eq!(a.log.len(), 4);
+        assert_eq!(a.updates[&1].path, "report.txt");
+        assert!(!a.b.store.root.join("report.txt").exists());
+        for app in [&mut startup, &mut a] {
+            let text = screen(app, 78, 32);
+            assert!(
+                text.contains("Create report")
+                    && text.contains("sample")
+                    && text.contains("Saved")
+                    && text.contains("Finished"),
+                "{text}"
+            );
+            assert!(!text.contains("**") && !text.contains("##") && !text.contains("write_file"));
+        }
+    }
+
     #[test]
     fn import_clanker_filters_titles_and_opens_the_selected_copy() {
         let (_tmp, mut a) = fixture();
@@ -3481,7 +3536,7 @@ mod tests {
         a.review_update = Some(ultron_core::FileUpdate {
             tool: "write_file".into(),
             path: "check.sh".into(),
-            action: "Created",
+            action: "Created".into(),
             added: 1,
             removed: 0,
             lines: vec![ultron_core::DiffLine {

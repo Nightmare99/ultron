@@ -41,6 +41,7 @@ mod guidance;
 mod mcp;
 mod providers;
 mod sessions;
+pub use sessions::Activity;
 mod storage;
 #[cfg(test)]
 mod test_provider;
@@ -63,7 +64,7 @@ pub struct Choices {
     pub allow_other: bool,
     pub allow_cancel: bool,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Level {
     Info,
     Success,
@@ -140,7 +141,7 @@ struct Turn {
     tx: Sender,
     id: String,
     progress: Option<Arc<Mutex<agents::Progress>>>,
-    followups: Arc<Mutex<Vec<String>>>,
+    recording: Arc<Mutex<sessions::Recording>>,
     evidence: Arc<Mutex<Vec<String>>>,
     images: Arc<Mutex<Vec<String>>>,
     guidance: Arc<Mutex<guidance::Guidance>>,
@@ -154,10 +155,8 @@ impl Turn {
         }
         // The transcript and interruption recovery need a record of delivered
         // messages. Only the pending queue can supply new model input.
-        let mut delivered = self.followups.lock().unwrap();
         for msg in &pending {
             self.emit(Event::FollowUp(msg.clone()));
-            delivered.push(msg.clone());
         }
         pending.into_iter().map(Message::user).collect()
     }
@@ -182,6 +181,9 @@ impl Turn {
                 clip(result.lines().next().unwrap_or(""), 120)
             )),
             _ => {}
+        }
+        if self.progress.is_none() {
+            self.recording.lock().unwrap().record(&e);
         }
         let _ = self.tx.send(e);
     }
@@ -581,7 +583,7 @@ impl Backend {
             tx,
             id: turn_id,
             progress: None,
-            followups: Default::default(),
+            recording: Default::default(),
             evidence: Default::default(),
             images: Default::default(),
             guidance: Default::default(),
@@ -661,10 +663,10 @@ impl Backend {
             };
             t.run(&mut history, msg, instructions, None).await?
         };
-        session.transcript.push(("You".into(), input.clone()));
-        for msg in t.followups.lock().unwrap().iter() {
-            session.transcript.push(("You".into(), msg.clone()));
-        }
+        t.recording
+            .lock()
+            .unwrap()
+            .save(&mut session, input.clone());
         session.history = history;
         session.context_tokens = *self.shared.context_tokens.lock().unwrap();
         session.transcript.push(("Ultron".into(), reply.clone()));
