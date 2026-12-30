@@ -175,23 +175,24 @@ impl Model {
             .sum()
     }
 
-    // Native thinking blocks are tied to the messages *before* their tool use.
+    // Both native blocks and Copilot reasoning fields are tied to the prefix.
     // A client-written summary changes that prefix even in the retained tail.
     // Rig holds tool calls, text and results separately from this private state.
     pub(super) fn prefix_bound_thinking(&self) -> bool {
-        self.provider == "anthropic" && thinking::claude_five(&self.name.to_ascii_lowercase())
+        matches!(self.provider.as_str(), "anthropic" | "copilot")
+            && thinking::claude_five(&self.name.to_ascii_lowercase())
     }
 
-    pub(super) fn clear_claude_replay(&self, reason: &str) {
-        debug_assert_eq!(self.provider, "anthropic");
+    pub(super) fn clear_replay(&self, reason: &str) {
         let mut replay = self.replay.lock().unwrap();
         let blocks: usize = replay.values().map(|r| r.blocks.len()).sum();
+        let fields: usize = replay.values().map(|r| r.fields.len()).sum();
         replay.clear();
         drop(replay);
-        if blocks > 0 {
+        if blocks + fields > 0 {
             self.turn.log(
                 "INFO",
-                &format!("replay.reset reason={reason} blocks={blocks}"),
+                &format!("replay.reset reason={reason} blocks={blocks} fields={fields}"),
             );
         }
     }
@@ -324,13 +325,20 @@ impl Model {
                 ))
                 .header("x-api-key", env("ANTHROPIC_API_KEY")?)
                 .header("anthropic-version", "2023-06-01"),
-            "copilot" => auth::account(
-                client.post(format!("{}/{suffix}", auth::COPILOT)),
-                p,
-                &cache,
-            )?,
-            "chatgpt" => {
-                auth::account(client.post(format!("{}/{suffix}", auth::CODEX)), p, &cache)?
+            "copilot" | "chatgpt" => {
+                // Account credentials never follow a configurable API base URL.
+                #[cfg(not(test))]
+                let host = if p == "copilot" {
+                    auth::COPILOT
+                } else {
+                    auth::CODEX
+                };
+                #[cfg(test)]
+                let host = {
+                    assert!(options.base_url.starts_with("http://127.0.0.1:"));
+                    &options.base_url
+                };
+                auth::account(client.post(format!("{host}/{suffix}")), p, &cache)?
             }
             "antigravity" => auth::account(
                 client.post(format!(
@@ -726,6 +734,8 @@ struct Call {
     args: String,
     sig: Option<String>,
 }
+const CHAT_REASONING: [&str; 3] = ["reasoning_text", "reasoning_opaque", "reasoning_content"];
+
 #[derive(Default)]
 struct Replay {
     fields: BTreeMap<String, String>,
@@ -764,7 +774,7 @@ impl Decoder {
                     .unwrap_or(v);
                 let choice = &chunk["choices"][0];
                 let d = choice.get("delta").unwrap_or(&choice["message"]);
-                for field in ["reasoning_text", "reasoning_opaque", "reasoning_content"] {
+                for field in CHAT_REASONING {
                     if let Some(part) = d[field].as_str() {
                         self.replay
                             .fields

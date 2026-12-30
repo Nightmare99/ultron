@@ -150,8 +150,9 @@ fn claude_rejection(lower: &str) -> Option<&'static str> {
         || lower.contains("prefix_mismatch_behavior")
     {
         Some("thinking_prefix")
-    } else if lower.contains("thinking")
-        && (lower.contains("signature") || lower.contains("cannot be modified"))
+    } else if lower.contains("reasoning_opaque")
+        || (lower.contains("thinking") || lower.contains("reasoning"))
+            && (lower.contains("signature") || lower.contains("cannot be modified"))
     {
         Some("thinking_signature")
     } else if lower.contains("tool_use_id") || lower.contains("tool_result") {
@@ -161,12 +162,17 @@ fn claude_rejection(lower: &str) -> Option<&'static str> {
     }
 }
 
-fn remove_claude_thinking(body: &mut V) -> bool {
+fn remove_claude_thinking(body: &mut V, wire: Wire) -> bool {
     let mut removed = false;
     for message in body["messages"].as_array_mut().into_iter().flatten() {
-        if message["role"] == "assistant"
-            && let Some(parts) = message["content"].as_array_mut()
-        {
+        if message["role"] != "assistant" {
+            continue;
+        }
+        if wire == Chat {
+            for key in CHAT_REASONING {
+                removed |= message.as_object_mut().unwrap().remove(key).is_some();
+            }
+        } else if let Some(parts) = message["content"].as_array_mut() {
             let len = parts.len();
             parts.retain(|block| {
                 !matches!(
@@ -306,11 +312,14 @@ impl Model {
                     let raw = String::from_utf8_lossy(&bytes);
                     let lower = raw.to_ascii_lowercase();
                     let request_id = request_id(res.headers());
-                    let claude_issue = if wire == Claude && matches!(code, 400 | 422) {
-                        claude_rejection(&lower)
-                    } else {
-                        None
-                    };
+                    let copilot_claude =
+                        wire == Chat && self.provider == "copilot" && self.prefix_bound_thinking();
+                    let claude_issue =
+                        if (wire == Claude || copilot_claude) && matches!(code, 400 | 422) {
+                            claude_rejection(&lower)
+                        } else {
+                            None
+                        };
                     let category = if code == 413 || compaction::overflow(&lower) {
                         "context_limit"
                     } else if let Some(issue) = claude_issue {
@@ -335,9 +344,9 @@ impl Model {
                     // disable adaptive thinking on the fresh response.
                     if matches!(claude_issue, Some("thinking_prefix" | "thinking_signature"))
                         && body["thinking"]["type"] != "enabled"
-                        && remove_claude_thinking(&mut body)
+                        && remove_claude_thinking(&mut body, wire)
                     {
-                        self.clear_claude_replay(category);
+                        self.clear_replay(category);
                         fallback = None;
                         request = next.context("Cannot rebuild provider request")?.json(&body);
                         continue;

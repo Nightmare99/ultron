@@ -510,7 +510,7 @@ impl providers::Model {
         }
         h.splice(..cut, prefix);
         if reset {
-            self.clear_claude_replay("compaction");
+            self.clear_replay("compaction");
         }
         turn.log("INFO",&format!("compaction.complete elapsed_ms={} before_bytes={before} after_bytes={} summary_bytes={}",started.elapsed().as_millis(),self.history_size(h),summary.len()));
         Ok(summary)
@@ -548,7 +548,7 @@ impl providers::Model {
         if let Some(reason) = reset
             && self.prefix_bound_thinking()
         {
-            self.clear_claude_replay(reason);
+            self.clear_replay(reason);
         }
         if !guidance.is_empty() {
             system.push(Message::system(guidance.as_str()));

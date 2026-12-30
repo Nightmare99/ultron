@@ -205,3 +205,150 @@ async fn followup_keeps_the_signed_prefix_stable_between_tool_rounds() {
     assert_eq!(reply.unwrap(), "Done");
     assert!(!app.logs().unwrap().contains("replay.reset"));
 }
+
+// Exercise the Copilot Chat and ChatGPT Responses adapters independently.
+// Distinct listeners also catch a summary worker leaking into the main loop.
+async fn copilot_fixture() -> (tempfile::TempDir, Backend, TcpListener, TcpListener) {
+    let (dir, mut app, chat) = setup().await;
+    let worker = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut opts = app.settings.options.remove(&app.model).unwrap();
+    opts.max_input_tokens = Some(250_000);
+    app.settings.compact_percent = 60;
+    app.model = "copilot:claude-sonnet-5.6".into();
+    app.settings.model = app.model.clone();
+    app.settings.options.insert(app.model.clone(), opts);
+    app.settings.effort.insert(app.model.clone(), "high".into());
+    app.settings
+        .models
+        .insert("luna".into(), "chatgpt:gpt-6-luna".into());
+    app.settings.compaction_model = "luna".into();
+    app.settings.options.insert(
+        "luna".into(),
+        ModelOptions {
+            base_url: format!("http://{}", worker.local_addr().unwrap()),
+            timeout: Some(5),
+            max_input_tokens: Some(128000),
+            ..Default::default()
+        },
+    );
+    for provider in ["copilot", "chatgpt"] {
+        write(
+            &app.store.home.join(format!("{provider}.json")),
+            &json!({"access_token":"mock","account_id":"fixture","expires_at":now()+3600}),
+        )
+        .unwrap();
+    }
+    app.store.configure(&app.settings).unwrap();
+    (dir, app, chat, worker)
+}
+
+fn signed_call(id: &str) -> V {
+    let mut c = call(id, "todo_read", json!({}));
+    c["reasoning_text"] = json!(format!("display-{id}"));
+    c["reasoning_opaque"] = json!(format!("private-{id}"));
+    c["reasoning_content"] = json!(format!("content-{id}"));
+    c
+}
+
+async fn luna_reply(worker: &TcpListener, text: &str) -> V {
+    let (body,headers) = respond_events(worker,&[
+        json!({"type":"response.output_text.delta","delta":text}),
+        json!({"type":"response.completed","response":{"usage":{"input_tokens":300,"output_tokens":20}}}),
+    ]).await;
+    assert!(headers.starts_with("post /responses "));
+    assert_eq!(body["model"], "gpt-6-luna");
+    body
+}
+
+#[tokio::test]
+async fn copilot_sonnet_with_luna_compaction_resets_only_stale_reasoning() {
+    let (_dir, app, chat, worker) = copilot_fixture().await;
+    let (tx, mut rx) = channel();
+    let server = async {
+        respond(&chat, signed_call("one"), 200).await;
+        let (original, _) = respond_with_usage(
+            &chat,
+            signed_call("two"),
+            200,
+            json!({"prompt_tokens":149950,"completion_tokens":100}),
+        )
+        .await;
+        assert_eq!(original["messages"][2]["reasoning_opaque"], "private-one");
+        let summary = luna_reply(&worker, "Continue with the latest result.").await;
+        assert!(summary["tools"].is_null() && summary["input"].to_string().contains("Called one"));
+        assert!(!summary.to_string().contains("private-"));
+        assert!(summary["reasoning_effort"].is_null());
+        let after = respond(&chat, signed_call("three"), 200).await;
+        assert_eq!(after["model"], "claude-sonnet-5.6");
+        assert_eq!(after["reasoning_effort"], "high");
+        let messages = after["messages"].as_array().unwrap();
+        assert!(
+            messages[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Continue with the latest result.")
+        );
+        assert_eq!(messages[2]["tool_calls"][0]["id"], "two");
+        assert_eq!(messages[3]["tool_call_id"], "two");
+        for key in ["reasoning_text", "reasoning_opaque", "reasoning_content"] {
+            assert!(
+                messages[2].get(key).is_none(),
+                "stale {key} after compaction"
+            );
+        }
+        let next = respond(&chat, json!({"content":"Done"}), 200).await;
+        assert_eq!(next["messages"][4]["reasoning_opaque"], "private-three");
+        assert!(!next.to_string().contains("private-two"));
+    };
+    let (reply, ()) = tokio::join!(app.turn("Review".into(), None, tx), server);
+    assert_eq!(reply.unwrap(), "Done");
+    let mut calls = 0;
+    while let Ok(e) = rx.try_recv() {
+        calls += usize::from(matches!(e, Event::Tool(..)));
+    }
+    assert_eq!(calls, 3);
+    let saved = app.store.session(&app.session).unwrap();
+    assert_eq!(saved.model, app.model);
+    assert!(!json!(saved).to_string().contains("private-"));
+    assert!(
+        app.usage()
+            .unwrap()
+            .rows
+            .iter()
+            .any(|r| r.kind == UsageKind::Compaction && r.model == "chatgpt:gpt-6-luna")
+    );
+}
+
+#[tokio::test]
+async fn copilot_signature_retry_removes_only_assistant_reasoning_once() {
+    let (_dir, app, chat, _worker) = copilot_fixture().await;
+    let (tx, mut rx) = channel();
+    let server = async {
+        respond(&chat, signed_call("tool"), 200).await;
+        let mut original = respond(
+            &chat,
+            json!({"error":{"message":"Invalid reasoning_opaque signature"}}),
+            400,
+        )
+        .await;
+        let msg = original["messages"][2].as_object_mut().unwrap();
+        for key in CHAT_REASONING {
+            assert!(msg.remove(key).is_some());
+        }
+        let retry = respond(&chat, json!({"content":"Done"}), 200).await;
+        assert_eq!(retry, original);
+    };
+    let (reply, ()) = tokio::join!(
+        app.turn("Keep the literal reasoning_text".into(), None, tx),
+        server
+    );
+    assert_eq!(reply.unwrap(), "Done");
+    let mut calls = 0;
+    while let Ok(e) = rx.try_recv() {
+        calls += usize::from(matches!(e, Event::Tool(..)));
+    }
+    assert_eq!(calls, 1);
+    let log = app.logs().unwrap();
+    assert!(log.contains("replay.reset reason=thinking_signature blocks=0 fields=3"));
+    assert!(!log.contains("private-tool"));
+}
