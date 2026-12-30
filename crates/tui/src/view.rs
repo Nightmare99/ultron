@@ -1,3 +1,4 @@
+pub(crate) mod activity;
 pub(crate) mod bash;
 mod copy;
 use copy::Formatted;
@@ -481,6 +482,81 @@ fn thinking_style(accent: Color, p: &Palette) -> Style {
         .italic()
 }
 
+fn thinking(text: &str, width: u16, accent: Color, p: &Palette, full: bool) -> Formatted {
+    let mut lines = Formatted::default();
+    let style = thinking_style(accent, p);
+    let ink = style.fg.unwrap_or(p.sub);
+    let rail = blend(ink, BG, 0.20);
+    let border = Style::default().fg(blend(p.panel, rail, 0.55)).not_bold();
+    let inner = width.saturating_sub(3).max(1);
+    // Keep the opening stable while new deltas arrive. F3 reads the
+    // original log, so even a single huge line only needs a short prefix.
+    const ROWS: usize = 5;
+    let text = text.trim();
+    let end = if full {
+        text.len()
+    } else {
+        text.floor_char_boundary(text.len().min(4096))
+    };
+    if full {
+        lines = markdown(text, inner, rail, ink);
+    } else {
+        let clean = text[..end].replace('\t', "    ");
+        let options = tui_markdown::Options::new(Markdown(rail)).table_width(inner);
+        for row in clean.lines() {
+            if lines.len() > ROWS {
+                break;
+            }
+            if row.trim().is_empty() {
+                lines.push(Line::default());
+                continue;
+            }
+            for line in tui_markdown::from_str_with_options(row, &options).lines {
+                lines.wrap(line, inner as usize);
+            }
+        }
+    }
+    let mut header = Line::from(vec![
+        Span::styled("╭  ", border),
+        Span::styled("Thinking", ink).bold(),
+    ]);
+    if !full && (lines.len() > ROWS || end < text.len()) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let hint = if width >= 30 {
+            "   ·   F3 full text"
+        } else {
+            " · F3"
+        };
+        header.push_span(Span::styled(hint, p.sub));
+        lines.truncate(ROWS);
+        if let Some(last) = lines.lines.last_mut() {
+            // Leave one cell for the ellipsis without dropping styling.
+            while last.width() >= inner as usize {
+                let span = last.spans.last_mut().unwrap();
+                let content = span.content.to_mut();
+                if let Some((i, _)) = content.grapheme_indices(true).next_back() {
+                    content.truncate(i);
+                }
+                if content.is_empty() {
+                    last.spans.pop();
+                }
+            }
+            last.push_span("…");
+        }
+    }
+    for line in &mut lines.lines {
+        for span in &mut line.spans {
+            span.style = span.style.patch(style);
+            span.style.bg = None;
+        }
+        line.spans.insert(0, Span::styled("│  ", border));
+    }
+    lines.header(header);
+    lines.omit_gutter(3);
+    lines.push(Line::default());
+    lines
+}
+
 fn format_entry(name: &str, text: &str, width: u16, accent: Color, p: &Palette) -> Formatted {
     let mut lines = Formatted::default();
     if matches!(name, "› load_skill" | "› load_agent") {
@@ -543,69 +619,7 @@ fn format_entry(name: &str, text: &str, width: u16, accent: Color, p: &Palette) 
         return lines;
     }
     if name == "Thinking" {
-        let style = thinking_style(accent, p);
-        let ink = style.fg.unwrap_or(p.sub);
-        let rail = blend(ink, BG, 0.20);
-        let border = Style::default().fg(blend(p.panel, rail, 0.55)).not_bold();
-        let inner = width.saturating_sub(3).max(1);
-        // Keep the opening stable while new deltas arrive. F3 reads the
-        // original log, so even a single huge line only needs a short prefix.
-        const ROWS: usize = 5;
-        let text = text.trim();
-        let end = text.floor_char_boundary(text.len().min(4096));
-        let clean = text[..end].replace('\t', "    ");
-        let options = tui_markdown::Options::new(Markdown(rail)).table_width(inner);
-        for row in clean.lines() {
-            if lines.len() > ROWS {
-                break;
-            }
-            if row.trim().is_empty() {
-                lines.push(Line::default());
-                continue;
-            }
-            for line in tui_markdown::from_str_with_options(row, &options).lines {
-                lines.wrap(line, inner as usize);
-            }
-        }
-        let mut header = Line::from(vec![
-            Span::styled("╭  ", border),
-            Span::styled("Thinking", ink).bold(),
-        ]);
-        if lines.len() > ROWS || end < text.len() {
-            use unicode_segmentation::UnicodeSegmentation;
-            let hint = if width >= 30 {
-                "   ·   F3 full text"
-            } else {
-                " · F3"
-            };
-            header.push_span(Span::styled(hint, p.sub));
-            lines.truncate(ROWS);
-            if let Some(last) = lines.lines.last_mut() {
-                // Leave one cell for the ellipsis without dropping styling.
-                while last.width() >= inner as usize {
-                    let span = last.spans.last_mut().unwrap();
-                    let content = span.content.to_mut();
-                    if let Some((i, _)) = content.grapheme_indices(true).next_back() {
-                        content.truncate(i);
-                    }
-                    if content.is_empty() {
-                        last.spans.pop();
-                    }
-                }
-                last.push_span("…");
-            }
-        }
-        for line in &mut lines.lines {
-            for span in &mut line.spans {
-                span.style = span.style.patch(style);
-                span.style.bg = None;
-            }
-            line.spans.insert(0, Span::styled("│  ", border));
-        }
-        lines.header(header);
-        lines.omit_gutter(3);
-        lines.push(Line::default());
-        return lines;
+        return thinking(text, width, accent, p, false);
     }
     let result = name.strip_prefix("↳ ");
     if let Some(tool) = result
@@ -1133,6 +1147,10 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
         return;
     }
     if let Some((title, text)) = &a.panel {
+        if title == "Activity" {
+            activity::render(f, a, accent, &p);
+            return;
+        }
         if title == "Usage" {
             usage::render(f, a, accent, &p);
             return;
@@ -1146,76 +1164,45 @@ pub(crate) fn render_at(f: &mut Frame, a: &mut App, now: std::time::Instant) {
         let bounds = dialog_bounds(full, preferred);
         let inner = bounds.width - 4;
         let mut lines = Formatted::default();
-        if title == "Activity" && !a.log.is_empty() {
-            for (role, body) in &a.log {
-                if matches!(role.as_str(), "You" | "Ultron" | "Ultron ·") {
-                    lines.extend(format_entry(role, body, inner, accent, &p));
-                } else if matches!(role.as_str(), "↳ load_skill" | "↳ load_agent")
-                    && !body.starts_with("Error:")
-                    && let Some((origin, content)) = body.split_once('\n')
-                {
-                    lines.wrap(Line::from(origin).fg(p.sub), inner as usize);
-                    lines.extend(markdown(content, inner, accent, p.fg));
-                    lines.push(Line::default());
-                } else {
-                    // Keep complete tool output and thinking visible in the activity log.
-                    let body = body.replace('\t', "    ");
-                    lines.wrap(
-                        Line::from(role.as_str()).fg(diff_color(role, &p)),
-                        inner as usize,
-                    );
-                    for line in body.lines() {
-                        let style = if role == "Thinking" {
-                            thinking_style(accent, &p)
-                        } else {
-                            Style::default().fg(diff_color(line, &p))
-                        };
-                        lines.wrap(Line::styled(line, style), inner as usize);
+        for line in text.split('\n') {
+            if title == "Logs"
+                && let Some((when, rest)) = line.split_once(' ')
+                && when.ends_with('Z')
+                && let Some((level, body)) = rest.split_once(' ')
+            {
+                let ink = match level {
+                    "CRITICAL" | "ERROR" => p.red,
+                    "WARNING" => Color::Rgb(235, 188, 101),
+                    "DEBUG" => p.sub,
+                    _ => accent,
+                };
+                let (event, fields) = body.split_once(' ').unwrap_or((body, ""));
+                lines.wrap(
+                    Line::from(vec![
+                        Span::styled(format!("{}  ", when.replace('T', " ")), p.sub),
+                        Span::styled(format!("{level}  "), ink),
+                        Span::styled(event, p.fg).bold(),
+                    ]),
+                    inner as usize,
+                );
+                // Keep key=value pairs together at the right edge.
+                let mut row = String::new();
+                for field in fields.split_whitespace() {
+                    if !row.is_empty() && row.width() + field.width() + 1 > inner as usize {
+                        lines.wrap(
+                            Line::from(std::mem::take(&mut row)).fg(p.sub),
+                            inner as usize,
+                        );
                     }
-                    lines.push(Line::default());
-                }
-            }
-        } else {
-            for line in text.split('\n') {
-                if title == "Logs"
-                    && let Some((when, rest)) = line.split_once(' ')
-                    && when.ends_with('Z')
-                    && let Some((level, body)) = rest.split_once(' ')
-                {
-                    let ink = match level {
-                        "CRITICAL" | "ERROR" => p.red,
-                        "WARNING" => Color::Rgb(235, 188, 101),
-                        "DEBUG" => p.sub,
-                        _ => accent,
-                    };
-                    let (event, fields) = body.split_once(' ').unwrap_or((body, ""));
-                    lines.wrap(
-                        Line::from(vec![
-                            Span::styled(format!("{}  ", when.replace('T', " ")), p.sub),
-                            Span::styled(format!("{level}  "), ink),
-                            Span::styled(event, p.fg).bold(),
-                        ]),
-                        inner as usize,
-                    );
-                    // Keep key=value pairs together at the right edge.
-                    let mut row = String::new();
-                    for field in fields.split_whitespace() {
-                        if !row.is_empty() && row.width() + field.width() + 1 > inner as usize {
-                            lines.wrap(
-                                Line::from(std::mem::take(&mut row)).fg(p.sub),
-                                inner as usize,
-                            );
-                        }
-                        if !row.is_empty() {
-                            row.push(' ');
-                        }
-                        row.push_str(field);
+                    if !row.is_empty() {
+                        row.push(' ');
                     }
-                    lines.wrap(Line::from(row).fg(p.sub), inner as usize);
-                    lines.push(Line::default());
-                } else {
-                    lines.wrap(Line::from(line).fg(diff_color(line, &p)), inner as usize);
+                    row.push_str(field);
                 }
+                lines.wrap(Line::from(row).fg(p.sub), inner as usize);
+                lines.push(Line::default());
+            } else {
+                lines.wrap(Line::from(line).fg(diff_color(line, &p)), inner as usize);
             }
         }
         if let Some(c) = &a.review_update {

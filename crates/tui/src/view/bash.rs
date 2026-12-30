@@ -463,11 +463,24 @@ fn timestamp(run: &ShellRun, full: bool) -> String {
     }
 }
 
-fn clean(text: &str) -> String {
+pub(super) fn clean(text: &str) -> String {
     text.replace('\t', "    ")
         .chars()
         .filter(|c| !c.is_control() || *c == '\n')
         .collect()
+}
+
+pub(super) fn terminal_lines(text: &str) -> Vec<Line<'static>> {
+    let mut parsed = text
+        .as_bytes()
+        .into_text()
+        .unwrap_or_else(|_| Text::raw(clean(text)));
+    for line in &mut parsed.lines {
+        for span in &mut line.spans {
+            span.content = clean(&span.content).into();
+        }
+    }
+    parsed.lines
 }
 
 fn output(run: &ShellRun, data: ShellOutput, width: u16, accent: Color, p: &Palette) -> Output {
@@ -487,15 +500,7 @@ fn output(run: &ShellRun, data: ShellOutput, width: u16, accent: Color, p: &Pale
         };
         rows.push(Line::from(text).fg(p.sub));
     } else {
-        let parsed = data
-            .text
-            .as_bytes()
-            .into_text()
-            .unwrap_or_else(|_| Text::raw(clean(&data.text)));
-        for mut line in parsed.lines {
-            for span in &mut line.spans {
-                span.content = clean(&span.content).into();
-            }
+        for line in terminal_lines(&data.text) {
             rows.wrap(line, w);
         }
     }

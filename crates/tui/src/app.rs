@@ -129,6 +129,7 @@ pub struct App {
     toast: Option<(Instant, String)>,
     pub b: Backend,
     pub cache: view::ChatCache,
+    pub activity: view::activity::View,
     pub copy: Vec<Option<view::CopyRow>>,
     pub typing: Option<view::Typing>,
     pub library: Option<library::Library>,
@@ -219,6 +220,7 @@ fn build_app(b: Backend, no_motion: bool) -> Result<App> {
         toast: None,
         logo: view::load_logo(&b.settings.logo).ok(),
         cache: Default::default(),
+        activity: Default::default(),
         copy: vec![],
         typing: None,
         library: None,
@@ -1621,14 +1623,10 @@ impl App {
                 self.panel("Usage", String::new());
             }
             "/logs" => self.panel("Logs", self.b.filtered_logs(arg)?),
-            "/transcript" => self.panel(
-                "Activity",
-                self.log
-                    .iter()
-                    .map(|(k, t)| format!("{k}\n{t}\n"))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            ),
+            "/transcript" => {
+                self.activity = Default::default();
+                self.panel("Activity", String::new());
+            }
             "/agent" => {
                 if self.png.is_some() {
                     bail!("Agent tasks accept text only. Remove the attachment first.")
@@ -1947,7 +1945,16 @@ impl App {
             }
         }
         if matches!(k.code, K::PageDown | K::PageUp) {
-            self.scroll_by(k.code == K::PageUp, 8);
+            let step = if self
+                .panel
+                .as_ref()
+                .is_some_and(|(title, _)| title == "Activity")
+            {
+                self.activity.page.saturating_sub(1).max(1)
+            } else {
+                8
+            };
+            self.scroll_by(k.code == K::PageUp, step);
             return Ok(());
         }
         if let Some(r) = &mut self.review
@@ -1999,6 +2006,10 @@ impl App {
                     self.usage_metric
                         .cycle(matches!(k.code, K::BackTab | K::Left));
                 }
+                K::Tab | K::BackTab if title == "Activity" => {
+                    self.activity.oldest_first = !self.activity.oldest_first;
+                    self.scroll = 0;
+                }
                 K::Home => self.scroll = 0,
                 K::End => self.scroll = usize::MAX,
                 K::Down => self.scroll = self.scroll.saturating_add(1),
@@ -2006,6 +2017,7 @@ impl App {
                 _ => {
                     self.review = None;
                     self.review_update = None;
+                    self.activity = Default::default();
                     self.panel = None;
                     self.scroll = 0
                 }
@@ -3443,6 +3455,63 @@ mod tests {
     }
 
     #[test]
+    fn activity_is_full_screen_and_reverses_groups_without_reversing_output() {
+        let (_dir, mut a) = fixture();
+        a.event(Event::FollowUp("**Original request**".into()));
+        a.event(Event::Tool("execute_shell".into(), "echo hello".into()));
+        a.event(Event::Result(
+            "execute_shell".into(),
+            "exit 0\nfirst row\n\x1b[32msecond row\x1b[0m".into(),
+        ));
+        a.event(Event::Notification(
+            ultron_core::Level::Info,
+            "**Verified**".into(),
+        ));
+        a.event(Event::Text("# Most recent".into()));
+        press(&mut a, K::F(3));
+        let text = screen(&mut a, 148, 50);
+        let mut rest = text.as_str();
+        for expected in [
+            "Newest first",
+            "Most recent",
+            "Verified",
+            "execute_shell",
+            "echo hello",
+            "exit 0",
+            "first row",
+            "second row",
+            "Original request",
+            "Esc Back",
+        ] {
+            rest = rest
+                .split_once(expected)
+                .unwrap_or_else(|| panic!("{expected} missing or out of sequence in {text}"))
+                .1;
+        }
+        assert!(text.lines().nth(1).unwrap().starts_with("  Activity"));
+        assert!(!text.contains("**") && !text.contains("[32m") && !text.contains("↳"));
+        press(&mut a, K::Tab);
+        let text = screen(&mut a, 64, 32);
+        assert!(
+            text.contains("Oldest first")
+                && text.find("Original request") < text.find("Most recent")
+        );
+        press(&mut a, K::F(3));
+        press(&mut a, K::F(3));
+        assert!(screen(&mut a, 22, 7).contains("Most recent"));
+        press(&mut a, K::End);
+        assert!(screen(&mut a, 32, 9).contains("Original request"));
+        press(&mut a, K::Home);
+        assert!(screen(&mut a, 40, 16).contains("Most recent"));
+        a.event(Event::Tool("read_file".into(), "sample".into()));
+        assert!(screen(&mut a, 40, 16).contains("sample"));
+        a.event(Event::Result("read_file".into(), "Read 2 lines".into()));
+        let text = screen(&mut a, 40, 16);
+        assert_eq!(text.matches("read_file").count(), 1);
+        assert!(text.contains("Read 2 lines"));
+    }
+
+    #[test]
     fn shell_preview_is_physically_bounded_and_activity_keeps_the_report() {
         let (_dir, mut a) = fixture();
         let command = format!("printf 'λ'\n{}", "界".repeat(90));
@@ -3463,8 +3532,13 @@ mod tests {
             assert!(!text.contains("third") && !text.contains("last"));
         }
         press(&mut a, K::F(3));
-        let (_, body) = a.panel.unwrap();
-        assert!(body.contains(&command) && body.contains(&report));
+        let body = screen(&mut a, 94, 28);
+        assert!(
+            body.contains("printf 'λ'") && body.contains("exit 1") && body.contains("last"),
+            "{body}"
+        );
+        assert_eq!(body.matches('界').count(), 90);
+        assert!(body.matches('x').count() >= 200);
     }
 
     #[test]
@@ -3832,8 +3906,11 @@ mod tests {
         term.draw(|f| view::render(f, &mut a)).unwrap();
         assert!(term.backend().buffer().content.iter().any(colored));
         a.command("/transcript".into()).unwrap();
-        assert!(a.panel.as_ref().unwrap().1.contains("First"));
-        assert!(a.panel.as_ref().unwrap().1.contains("**Final** note"));
+        let body = screen(&mut a, 80, 28);
+        assert!(
+            body.contains("First step") && body.contains("Final note") && !body.contains("**"),
+            "{body}"
+        );
         let mut term = Terminal::new(TestBackend::new(80, 28)).unwrap();
         term.draw(|f| view::render(f, &mut a)).unwrap();
         let b = term.backend().buffer();
