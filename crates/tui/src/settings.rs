@@ -23,7 +23,7 @@ const MODEL_FIELDS: &[&str] = &[
     "Output tokens",
     "Timeout (s)",
     "Temperature",
-    "Copilot API",
+    "Copilot API mode",
     "Input $/M",
     "Output $/M",
     "Cache read $/M",
@@ -181,6 +181,13 @@ impl Editor {
     fn end(&mut self) {
         self.cursor = self.values[self.field].len()
     }
+    // The backing indices are stable for validation and saving. Navigation
+    // and layout both use this ordered list of visible fields.
+    fn fields(&self) -> Vec<usize> {
+        (0..self.values.len())
+            .filter(|&i| self.mode != Mode::Model || i != 10 || self.values[0] == "copilot")
+            .collect()
+    }
     fn options(&self) -> Vec<&str> {
         match (&self.mode, self.field) {
             (Mode::Form(Section::Agent), 4) => std::iter::once("")
@@ -322,7 +329,11 @@ impl Editor {
                     max_tokens: number(&v[7], "output limit")?,
                     timeout: number(&v[8], "timeout")?,
                     temperature: number(&v[9], "temperature")?,
-                    endpoint: v[10].clone(),
+                    endpoint: if provider == "copilot" {
+                        v[10].clone()
+                    } else {
+                        String::new()
+                    },
                     cost_input: rate(11)?,
                     cost_output: rate(12)?,
                     cost_cache_read: rate(13)?,
@@ -510,17 +521,21 @@ impl Editor {
             return Ok(Action::Stay);
         }
         let i = self.field;
-        let count = self.values.len();
         match key {
             K::Esc if self.mode == Mode::Model => *self = Self::models(b),
             K::Esc => return Ok(Action::Close),
             K::Enter | K::Char('s') if key == K::Enter || ctrl => return self.save(b),
             K::Tab | K::Down | K::BackTab | K::Up => {
-                self.field = (i + if matches!(key, K::Tab | K::Down) {
-                    1
-                } else {
-                    count - 1
-                }) % count;
+                let fields = self.fields();
+                let count = fields.len();
+                let at = fields.iter().position(|&idx| idx == i).unwrap_or_default();
+                self.field = fields[(at
+                    + if matches!(key, K::Tab | K::Down) {
+                        1
+                    } else {
+                        count - 1
+                    })
+                    % count];
                 if self.mode == Mode::Model && self.field == 3 {
                     self.levels = b
                         .store
@@ -660,12 +675,16 @@ impl Editor {
             Mode::Model if self.original.is_some() => "Edit model",
             _ => "Add model",
         };
-        let total = if list {
-            self.items.len()
+        let fields = self.fields();
+        let total = if list { self.items.len() } else { fields.len() };
+        let current = if list {
+            self.selected
         } else {
-            self.values.len()
+            fields
+                .iter()
+                .position(|&idx| idx == self.field)
+                .unwrap_or_default()
         };
-        let current = if list { self.selected } else { self.field };
         let bounds = dialog_bounds(f.area(), if list { 76 } else { 68 });
         let hint_rows = if bounds.width < 64 && bounds.height >= 12 {
             2
@@ -742,6 +761,7 @@ impl Editor {
                     draw(f, x + end, y, 10, effort, SUB)
                 }
             } else {
+                let i = fields[i];
                 let labels = if let Mode::Form(s) = self.mode {
                     s.labels()
                 } else if self.mode == Mode::Model {

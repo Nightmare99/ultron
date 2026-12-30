@@ -2662,11 +2662,38 @@ mod tests {
     }
 
     #[test]
+    fn copilot_protocol_is_visible_only_for_copilot_on_add_and_edit() {
+        let (_dir, mut a) = fixture();
+        a.command("/model add".into()).unwrap();
+        assert!(!screen(&mut a, 84, 30).contains("Copilot API"));
+        press(&mut a, K::Left);
+        press(&mut a, K::Left);
+        assert!(screen(&mut a, 84, 30).contains("Copilot API mode"));
+        press(&mut a, K::Tab);
+        a.editor.as_mut().unwrap().paste("sample");
+        for _ in 0..9 {
+            press(&mut a, K::Tab);
+        }
+        press(&mut a, K::Right);
+        press(&mut a, K::Enter);
+        assert_eq!(a.b.options().endpoint, "chat");
+        a.command("/model edit".into()).unwrap();
+        assert!(screen(&mut a, 84, 30).contains("Copilot API mode"));
+        for _ in 0..3 {
+            press(&mut a, K::Up);
+        }
+        press(&mut a, K::Right);
+        assert!(!screen(&mut a, 84, 30).contains("Copilot API"));
+        press(&mut a, K::Enter);
+        assert_eq!(a.b.options().endpoint, "");
+    }
+
+    #[test]
     fn pricing_editor_validates_rates_and_usage_marks_incomplete_totals() {
         let (_dir, mut a) = fixture();
         a.command("/model ollama:fixture".into()).unwrap();
         a.command("/model edit".into()).unwrap();
-        for _ in 0..8 {
+        for _ in 0..7 {
             press(&mut a, K::Tab);
         }
         a.editor.as_mut().unwrap().paste("-1");
