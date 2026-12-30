@@ -162,6 +162,7 @@ pub struct App {
     pub context: ultron_core::ContextUsage,
     pub usage: ultron_core::UsageReport,
     pub usage_metric: view::usage::Metric,
+    pub cell_aspect: f64,
     pub tokens: u64,
     pub input_tokens: u64,
     pub cache_read: u64,
@@ -231,6 +232,7 @@ fn build_app(b: Backend, no_motion: bool) -> Result<App> {
         todos: b.store.todos(&b.session).unwrap_or_default(),
         usage: b.usage().unwrap_or_default(),
         usage_metric: Default::default(),
+        cell_aspect: 2.0,
         b,
         log,
         input: String::new(),
@@ -300,6 +302,7 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
         a.check_updates(false);
     }
     let mut terminal = ratatui::init();
+    a.cell_aspect = view::usage::cell_aspect();
     struct Capture {
         enhanced_keys: bool,
         saved_title: bool,
@@ -433,6 +436,7 @@ pub async fn start(b: Backend, no_motion: bool, settings: bool) -> Result<()> {
                     }
                     event::Event::Mouse(m) => a.mouse(m),
                     event::Event::Resize(..) => {
+                        a.cell_aspect = view::usage::cell_aspect();
                         // draw() already autoresizes on the next frame.
                         repaint_at = Some(Instant::now() + Duration::from_millis(80));
                     }
@@ -2692,6 +2696,46 @@ mod tests {
         let text = screen(&mut a, 82, 30);
         assert!(text.contains("$0.002500 partial") && text.contains("100 tokens have no price"));
         assert!(screen(&mut a, 36, 30).contains("Estimated cost"));
+    }
+
+    #[test]
+    fn portrait_usage_shows_token_and_task_shares_without_clipping_the_ledger() {
+        use ultron_core::{ModelUsage, UsageKind};
+        let (_dir, mut a) = fixture();
+        for (kind, requests, usd) in [
+            (UsageKind::Chat, 70, 1.),
+            (UsageKind::Compaction, 10, 2.),
+            (UsageKind::Subagent, 15, 3.),
+            (UsageKind::SubagentCompaction, 5, 4.),
+        ] {
+            a.event(Event::ModelUsage(ModelUsage {
+                model: "model".into(),
+                kind,
+                requests,
+                estimated_usd: usd,
+                input: 1000,
+                cache_read: 800,
+                cache_written: 100,
+                output: 100,
+                ..Default::default()
+            }));
+        }
+        a.command("/cost".into()).unwrap();
+        for aspect in [1.5, 2., 2.7] {
+            a.cell_aspect = aspect;
+            let wide = screen(&mut a, 128, 84);
+            assert!(wide.contains("Cost by task") && wide.contains("40.0%") && wide.contains('▀'));
+            assert!(
+                wide.contains("80.0%") && wide.contains("72.7%") && wide.contains("70 requests")
+            );
+            assert!(wide.contains("Subagent summary") && wide.contains("By model and task"));
+        }
+        press(&mut a, K::Tab);
+        assert!(screen(&mut a, 128, 84).contains("Tokens by task"));
+        press(&mut a, K::Tab);
+        assert!(screen(&mut a, 128, 84).contains("70.0%"));
+        assert!(!screen(&mut a, 128, 25).contains('▀'));
+        assert!(screen(&mut a, 42, 84).contains("Cache reads"));
     }
 
     #[test]

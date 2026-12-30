@@ -161,7 +161,7 @@ Command history stays local to the open session. Large captures use temporary fi
 
 ## Cost and token usage
 
-Open `/cost` or `/usage` for a full-screen view of the conversation. Check the token breakdown, cache use and context remaining. Press **Tab** to compare cost, tokens or requests by model and task, including compaction and subagents. Use **↑/↓** to scroll and **Esc** to return to chat.
+Open `/cost` or `/usage` for a full-screen view of the conversation. Taller windows show donut charts with exact counts and shares. **Cached input** is the percentage of input read from cache. The token mix includes output too. Press **Tab** to compare cost, tokens or requests by model and task, including compaction and subagents. Use **↑/↓** to scroll and **Esc** to return to chat.
 
 In **F7 → e**, enter USD per million tokens for input, output, cache reads and cache writes. Zero means free. Blank means unknown. Estimates use the rates configured when each response arrived. Missing rates or missing provider counts mark the total as partial. Subscription allowances and credits remain separate in F10.
 

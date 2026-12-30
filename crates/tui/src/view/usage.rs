@@ -1,9 +1,34 @@
 //! Full-screen conversation totals and directly labelled comparisons.
 //! The ledger records aggregates, so the graphs compare categories over
 //! the same conversation, without inventing a time series.
+mod charts;
+mod ring;
 use super::*;
 use crate::cost;
 use ultron_core::ModelUsage;
+
+// PTYs and multiplexers sometimes report only rows and columns.
+pub(crate) fn cell_aspect() -> f64 {
+    if let Ok(size) = crossterm::terminal::window_size() {
+        let ratio =
+            (size.height as f64 * size.columns as f64) / (size.width as f64 * size.rows as f64);
+        if (1.2..=3.0).contains(&ratio) {
+            return ratio;
+        }
+    }
+    2.
+}
+
+fn token_parts(t: &ModelUsage) -> [(&'static str, u64); 4] {
+    let read = t.cache_read.min(t.input);
+    let written = t.cache_written.min(t.input - read);
+    [
+        ("Fresh input", t.input - read - written),
+        ("Cache reads", read),
+        ("Cache writes", written),
+        ("Output", t.output),
+    ]
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Metric {
@@ -194,14 +219,7 @@ impl Chart<'_> {
 
     fn mix(&self, t: &ModelUsage, w: usize) -> Formatted {
         let mut out = Formatted::default();
-        let read = t.cache_read.min(t.input);
-        let written = t.cache_written.min(t.input - read);
-        let parts = [
-            ("Fresh input", t.input - read - written),
-            ("Cache reads", read),
-            ("Cache writes", written),
-            ("Output", t.output),
-        ];
+        let parts = token_parts(t);
         let most = parts.iter().map(|x| x.1).max().unwrap_or(0);
         let digits = count(most).len();
         let title = self.heading("Token mix");
@@ -263,10 +281,16 @@ impl Chart<'_> {
             }
         }
         out.push(line);
-        out.wrap(
-            Line::from(format!("Compact at {}% used", c.compact_percent)).fg(self.p.sub),
-            w,
-        );
+        let trigger = Line::from(format!("Compact at {}% used", c.compact_percent)).fg(self.p.sub);
+        let threshold = (c.capacity as u128 * c.compact_percent as u128 / 100) as u64;
+        let room = threshold.saturating_sub(c.used);
+        let unit = if c.history_bytes { "bytes" } else { "tokens" };
+        let left = Line::from(format!("{} {unit} until compaction", count(room))).fg(self.p.sub);
+        if w >= trigger.width() + left.width() + 4 && c.capacity > 0 {
+            out.push(pair(trigger, left, w));
+        } else {
+            out.wrap(trigger, w);
+        }
         let worker = &a.b.settings.compaction_model;
         let model = if worker.is_empty() {
             "Follow chat model"
@@ -283,9 +307,7 @@ impl Chart<'_> {
         out
     }
 
-    fn breakdown(&self, out: &mut Formatted, a: &App) {
-        let w = self.w;
-        let metric = a.usage_metric;
+    fn tabs(&self, metric: Metric) -> Line<'static> {
         let mut tabs = Line::default();
         for item in Metric::ALL {
             if !tabs.spans.is_empty() {
@@ -298,6 +320,13 @@ impl Chart<'_> {
             };
             tabs.push_span(Span::styled(item.name(), style));
         }
+        tabs
+    }
+
+    fn breakdown(&self, out: &mut Formatted, a: &App, spacious: bool) {
+        let w = self.w;
+        let metric = a.usage_metric;
+        let tabs = self.tabs(metric);
         let title = self.heading("By model and task");
         if title.width() + tabs.width() + 2 <= w {
             out.push(pair(title, tabs, w));
@@ -308,6 +337,9 @@ impl Chart<'_> {
             } else {
                 out.push(Line::from(metric.name()).fg(self.accent))
             }
+        }
+        if spacious {
+            out.push(Line::default());
         }
         let mut rows: Vec<_> = a.usage.rows.iter().collect();
         rows.sort_by(|x, y| metric.value(y).total_cmp(&metric.value(x)));
@@ -322,7 +354,7 @@ impl Chart<'_> {
             .map(|r| metric.label(r).width())
             .max()
             .unwrap_or(0);
-        let stacked = label_width + digits + 20 > w;
+        let stacked = spacious || label_width + digits + 20 > w;
         for (index, row) in rows.iter().enumerate() {
             let mut line = Line::from(vec![
                 Span::styled(row.model.clone(), self.p.fg).bold(),
@@ -399,33 +431,16 @@ pub(super) fn render(f: &mut Frame, a: &mut App, accent: Color, p: &Palette) {
     let w = width as usize;
     let chart = Chart { w, accent, p };
     let total = a.usage.total();
+    let top = if full.height >= 16 { 2 } else { 1 };
+    let cap = (full.height - top - 1) as usize;
     let mut body = Formatted::default();
     chart.totals(&mut body, &total);
     body.push(Line::default());
-    if w >= 74 && total.tokens() > 0 {
-        let left_width = (w - 6) / 2;
-        let mix = chart.mix(&total, left_width);
-        let context = chart.context(a, w - left_width - 6);
-        for i in 0..mix.len().max(context.len()) {
-            let mut line = mix.get(i).cloned().unwrap_or_default();
-            line.push_span(gap((left_width + 6).saturating_sub(line.width())));
-            if let Some(other) = context.get(i) {
-                line.spans.extend(other.spans.clone());
-            }
-            body.push(line);
-        }
-    } else {
-        if total.tokens() > 0 {
-            body.extend(chart.mix(&total, w));
-            body.push(Line::default());
-        }
-        body.extend(chart.context(a, w));
-    }
-    body.push(Line::default());
+    let mut details = Formatted::default();
     if total.requests > 0 {
-        chart.breakdown(&mut body, a);
+        chart.breakdown(&mut details, a, cap >= 48 && w >= 48);
     } else {
-        body.wrap(
+        details.wrap(
             Line::from(
                 "Set token prices with F7 → e. Usage appears here after the first response.",
             )
@@ -433,8 +448,49 @@ pub(super) fn render(f: &mut Frame, a: &mut App, accent: Color, p: &Palette) {
             w,
         );
     }
-    let top = if full.height >= 16 { 2 } else { 1 };
-    let cap = (full.height - top - 1) as usize;
+    let context = chart.context(a, w);
+    let reserved = body.len() + context.len() + 5 + details.len();
+    // With a long, already-scrollable list, keep room for an overview.
+    let budget = cap
+        .saturating_sub(reserved)
+        .max(if cap >= 48 { cap / 3 } else { 0 });
+    if let Some(charts) = chart.overview(a, &total, budget) {
+        let spare = budget.saturating_sub(charts.len());
+        let pad = (spare / 4).min(4);
+        for _ in 0..pad {
+            body.push(Line::default());
+        }
+        body.extend(context);
+        for _ in 0..2 + pad {
+            body.push(Line::default());
+        }
+        body.extend(charts);
+        for _ in 0..2 + pad {
+            body.push(Line::default());
+        }
+    } else {
+        if w >= 74 && total.tokens() > 0 {
+            let left_width = (w - 6) / 2;
+            let mix = chart.mix(&total, left_width);
+            let context = chart.context(a, w - left_width - 6);
+            for i in 0..mix.len().max(context.len()) {
+                let mut line = mix.get(i).cloned().unwrap_or_default();
+                line.push_span(gap((left_width + 6).saturating_sub(line.width())));
+                if let Some(other) = context.get(i) {
+                    line.spans.extend(other.spans.clone());
+                }
+                body.push(line);
+            }
+        } else {
+            if total.tokens() > 0 {
+                body.extend(chart.mix(&total, w));
+                body.push(Line::default());
+            }
+            body.extend(chart.context(a, w));
+        }
+        body.push(Line::default());
+    }
+    body.extend(details);
     let max = body.len().saturating_sub(cap);
     a.scroll = a.scroll.min(max);
     let pos = if max > 0 {
