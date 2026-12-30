@@ -23,7 +23,35 @@ pub enum Activity {
     Result(String, String),
     Notification(Level, String),
     FileChange(FileUpdate),
-    Compacted { summarized: usize, kept: usize },
+    Compacted {
+        summarized: usize,
+        kept: usize,
+    },
+    /// A failed or cancelled turn. Tool evidence belongs to model history.
+    Interrupted,
+}
+
+const RECOVERY_HEADER: &str = "Turn interrupted or failed. Check the workspace before continuing.";
+
+// Older versions copied the model's entire recovery message into the visible
+// transcript. Match the generated header and first evidence line only. Tool
+// snippets may span multiple lines or start halfway through an exchange.
+fn recovery_message(body: &str) -> bool {
+    let Some((header, notes)) = body.split_once('\n') else {
+        return body == RECOVERY_HEADER;
+    };
+    header == RECOVERY_HEADER
+        && [
+            "Started ",
+            "Returned ",
+            "Created ",
+            "Updated ",
+            "Appended ",
+            "Unchanged ",
+            "Preview ",
+        ]
+        .iter()
+        .any(|prefix| notes.starts_with(prefix))
 }
 
 /// Anchor intermediate entries to the next user or assistant message. This
@@ -108,6 +136,9 @@ impl Session {
             }
             let (name, text) = messages.next()?;
             index += 1;
+            if name == "Ultron" && recovery_message(&text) {
+                return Some(Activity::Interrupted);
+            }
             Some(Activity::Message(name, text))
         })
     }
@@ -382,8 +413,7 @@ impl Drop for TurnGuard<'_> {
         let Ok(mut session) = b.store.load_or_new(&b.session) else {
             return;
         };
-        let mut interrupted =
-            "Turn interrupted or failed. Check the workspace before continuing.".to_string();
+        let mut interrupted = RECOVERY_HEADER.to_owned();
         if let Ok(notes) = t.evidence.lock() {
             for line in notes.iter().rev().take(32).rev() {
                 interrupted.push('\n');
@@ -397,10 +427,12 @@ impl Drop for TurnGuard<'_> {
                 .extend(recording.followups.iter().cloned().map(Message::user));
             recording.save(&mut session, self.input.to_owned());
         }
+        // The display log already has the structured tool events. Keep the
+        // clipped, unpaired recovery notes exclusively in the model context.
+        session.history.push(Message::assistant(interrupted));
         session
-            .history
-            .push(Message::assistant(interrupted.clone()));
-        session.transcript.push(("Ultron".into(), interrupted));
+            .transcript
+            .push(("Ultron".into(), RECOVERY_HEADER.into()));
         session.model = b.model.clone();
         if b.store.save(&session).is_err() {
             t.log("ERROR", "turn.recovery_failed");
@@ -413,6 +445,32 @@ impl Drop for TurnGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_filter_is_scoped_to_system_generated_assistant_records() {
+        let legacy = format!(
+            "{RECOVERY_HEADER}\nReturned bash_wait status · exit 0\nStarted execute_shell cat <<'EOF'\n*example*\n… truncated"
+        );
+        let prose = format!("{RECOVERY_HEADER}\nHere is how to resume.");
+        let session = Session {
+            transcript: vec![
+                ("You".into(), legacy.clone()),
+                ("Ultron".into(), legacy.clone()),
+                (
+                    "Ultron".into(),
+                    format!("{RECOVERY_HEADER}\nUpdated foo  +2 -1"),
+                ),
+                ("Ultron".into(), prose.clone()),
+                ("Ultron".into(), "Started execute_shell demo".into()),
+            ],
+            ..Default::default()
+        };
+        let items = session.into_activity().collect::<Vec<_>>();
+        assert!(matches!(&items[..], [
+            Activity::Message(_, prompt), Activity::Interrupted, Activity::Interrupted,
+            Activity::Message(_, answer), Activity::Message(_, example)
+        ] if prompt == &legacy && answer == &prose && example == "Started execute_shell demo"));
+    }
+
     #[test]
     fn sessions_move_to_profile_without_losing_names_or_workspace_boundaries() {
         let dir = tempfile::tempdir().unwrap();

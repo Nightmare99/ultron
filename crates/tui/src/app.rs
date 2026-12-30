@@ -752,6 +752,9 @@ impl App {
                 Activity::Compacted { summarized, kept } => {
                     self.event(Event::Compaction(Compaction::Finished { summarized, kept }))
                 }
+                Activity::Interrupted => {
+                    self.note("Turn ended early. Check the workspace before continuing.".into())
+                }
             }
         }
         self.feedback = Default::default();
@@ -2208,6 +2211,38 @@ mod tests {
         let a = build_app(backend, true).unwrap();
         (tmp, a)
     }
+    #[test]
+    fn legacy_recovery_notes_never_render_as_assistant_markdown() {
+        let (_dir, mut a) = fixture();
+        let mut session = a.b.store.load_or_new(&a.b.session).unwrap();
+        let recovery = "Turn interrupted or failed. Check the workspace before continuing.\nStarted execute_shell grep '[0-9]+' *.log\n… truncated\nReturned execute_shell exit 0";
+        session.name = "Recovered".into();
+        session.transcript = vec![
+            ("You".into(), "Run **checks**".into()),
+            ("Ultron".into(), recovery.into()),
+        ];
+        a.b.store.save(&session).unwrap();
+        a.command("/resume Recovered".into()).unwrap();
+        for key in [None, Some(K::F(3))] {
+            if let Some(key) = key {
+                press(&mut a, key);
+            }
+            let text = screen(&mut a, 42, 24);
+            assert!(
+                text.contains("Run checks") && text.contains("Turn ended early"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("execute_shell") && !text.contains("truncated"),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            a.b.store.session("Recovered").unwrap().transcript,
+            session.transcript
+        );
+    }
+
     #[test]
     fn resume_rebuilds_file_previews_and_markdown_without_replaying_actions() {
         let (_dir, mut a) = fixture();

@@ -51,7 +51,7 @@ Use `/rename Parser cleanup` to give the current conversation a name, even befor
 
 Use `/fork` to continue the current conversation in a new copy or `/fork Alternative parser` to name it. The copy starts with the same saved transcript and model context, including any compaction summary. Resume either version from `/history`. File edits remain in the same workspace. Undo records, shell approvals and running tasks do not transfer. Finish or interrupt an active turn before forking.
 
-When you resume or fork, Ultron restores Markdown replies, follow-ups, tool previews, file changes and notifications in their original order. Older conversations and imports show the messages they saved. Thinking and approval dialogs stay temporary.
+When you resume or fork, Ultron restores Markdown replies, follow-ups, tool previews, file changes and notifications in their original order. For interrupted turns, a short status replaces the raw recovery notes in chat and F3, including in older conversations. Previously saved messages stay intact. Thinking and approval dialogs stay temporary.
 
 Conversations live in `~/.ultron/sessions/`. Ultron copies older per-workspace sessions there on startup and keeps the originals for rollback. IDs remain stable through renames. Both names and IDs work with `--resume`. Open the same conversation in another directory to continue there. The current working directory determines where tools run. Undo records and workspace memories stay with the project that created them.
 

@@ -1534,11 +1534,20 @@ mod tests {
             saved: false,
         };
         t.emit(Event::Tool("read_file".into(), "parser.rs".into()));
+        t.emit(Event::Result("read_file".into(), "Read 2 lines".into()));
         drop(guard);
         drop(lease);
         let session = t.app.store.session("Review the parser").unwrap();
         assert_eq!(session.history.len(), 2);
-        assert!(session.transcript.last().unwrap().1.contains("parser.rs"));
+        let history = json!(&session.history).to_string();
+        assert!(history.contains("Started read_file parser.rs"));
+        assert!(history.contains("Returned read_file Read 2 lines"));
+        assert!(!session.transcript.last().unwrap().1.contains("parser.rs"));
+        let items = session.into_activity().collect::<Vec<_>>();
+        assert!(matches!(&items[..], [
+            Activity::Message(_, prompt), Activity::Tool(_, path),
+            Activity::Result(_, output), Activity::Interrupted
+        ] if prompt == "Review the parser" && path == "parser.rs" && output == "Read 2 lines"));
         assert!(t.app.store.turn_lock(&t.app.session).is_ok());
     }
 }
