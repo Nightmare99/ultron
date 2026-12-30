@@ -100,6 +100,8 @@ pub enum Event {
     Usage(u64, u64),
     /// Per-response attribution for the same tokens counted by Usage.
     ModelUsage(ModelUsage),
+    /// The main agent adopted a new selection for this request.
+    ModelChanged(String),
     /// Provider-reported cache reads and writes, already included in Usage.
     CacheUsage {
         read: u64,
@@ -119,13 +121,22 @@ pub struct Backend {
     pub session: String,
     pub model: String,
     pub yolo: bool,
+    model_revision: u64,
     shared: Arc<Shared>,
+}
+// Each backend clone observes selections made since it was created. An idle
+// editor or CLI override can still set Backend::model directly.
+#[derive(Default)]
+struct Selection {
+    revision: u64,
+    name: String,
 }
 #[derive(Default)]
 struct Shared {
     parent_session: Option<String>,
     interrupt: Mutex<CancellationToken>,
     pending: Mutex<Vec<String>>,
+    selection: Mutex<Selection>,
     context_tokens: Mutex<Option<u64>>,
     approved_shell: std::sync::atomic::AtomicBool,
     jobs: Mutex<BTreeMap<String, jobs::Handle>>,
@@ -149,6 +160,26 @@ struct Turn {
     cancel: CancellationToken,
 }
 impl Turn {
+    fn active_model(&self) -> String {
+        self.recording
+            .lock()
+            .unwrap()
+            .model
+            .clone()
+            .unwrap_or_else(|| self.app.model.clone())
+    }
+    // Rig holds the original tool objects throughout the loop. Tools, child
+    // agents and the final log entry follow the last model that issued a request.
+    fn active(&self) -> std::borrow::Cow<'_, Self> {
+        use std::borrow::Cow;
+        let name = self.active_model();
+        if name == self.app.model {
+            return Cow::Borrowed(self);
+        }
+        let mut turn = self.clone();
+        turn.app.model = name;
+        Cow::Owned(turn)
+    }
     fn take_followups(&self) -> Vec<Message> {
         let pending = self.app.take_pending();
         if pending.is_empty() {
@@ -379,6 +410,7 @@ impl Backend {
             model,
             session: id(),
             yolo: false,
+            model_revision: 0,
             shared: Default::default(),
         })
     }
@@ -390,6 +422,7 @@ impl Backend {
         }
         self.interrupt();
         self.shared = Default::default();
+        self.model_revision = 0;
         Ok(())
     }
     pub fn shell_approved(&self) -> bool {
@@ -465,8 +498,16 @@ impl Backend {
                     )
             })
     }
-    /// Change the default for future turns. A running clone retains its
-    /// provider, tool state, credentials and token accounting until it finishes.
+    fn next_model(&self) -> String {
+        let selected = self.shared.selection.lock().unwrap();
+        if selected.revision > self.model_revision {
+            selected.name.clone()
+        } else {
+            self.model.clone()
+        }
+    }
+    /// Persist the default and publish it for the next main-agent inference.
+    /// An in-flight request and its retries keep their original configuration.
     pub fn select_model(&mut self, name: &str) -> Result<()> {
         ensure!(
             self.valid_model_choice(name),
@@ -478,6 +519,12 @@ impl Backend {
         let previous = logging::identifier(self.target());
         self.settings = settings;
         self.model = name.into();
+        {
+            let mut selection = self.shared.selection.lock().unwrap();
+            selection.name = name.into();
+            selection.revision += 1;
+            self.model_revision = selection.revision;
+        }
         self.log("INFO", &format!("model.select previous={previous}"));
         Ok(())
     }
@@ -549,35 +596,6 @@ impl Backend {
             ),
         );
         let cancel = self.shared.interrupt.lock().unwrap().child_token();
-        let result = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(anyhow::anyhow!("Interrupted")),
-            result = self.run_turn(input, image, tx, cancel.clone(),turn_id.clone()) => result,
-        };
-        let (level, event) = match &result {
-            Ok(_) => ("INFO", "turn.complete".to_owned()),
-            Err(e) => (
-                "ERROR",
-                format!("turn.failed reason={}", logging::failure(e)),
-            ),
-        };
-        self.log(
-            level,
-            &format!(
-                "{event} turn={turn_id} elapsed_ms={}",
-                start.elapsed().as_millis()
-            ),
-        );
-        result
-    }
-    async fn run_turn(
-        &self,
-        input: String,
-        image: Option<Vec<u8>>,
-        tx: Sender,
-        cancel: CancellationToken,
-        turn_id: String,
-    ) -> Result<String> {
         let t = Turn {
             app: self.clone(),
             tx,
@@ -590,6 +608,25 @@ impl Backend {
             guidance: Default::default(),
             cancel,
         };
+        let result = tokio::select! {
+            biased;
+            _ = t.cancel.cancelled() => Err(anyhow::anyhow!("Interrupted")),
+            result = self.run_turn(input, image, &t) => result,
+        };
+        let (level, event) = match &result {
+            Ok(_) => ("INFO", "turn.complete".to_owned()),
+            Err(e) => (
+                "ERROR",
+                format!("turn.failed reason={}", logging::failure(e)),
+            ),
+        };
+        t.active().log(
+            level,
+            &format!("{event} elapsed_ms={}", start.elapsed().as_millis()),
+        );
+        result
+    }
+    async fn run_turn(&self, input: String, image: Option<Vec<u8>>, t: &Turn) -> Result<String> {
         let _cancel_on_drop = t.cancel.clone().drop_guard();
         let _lease = self.store.turn_lock(&self.session)?;
         let mut session = self.store.load_or_new(&self.session)?;
@@ -635,7 +672,7 @@ impl Backend {
             None
         };
         let mut guard = sessions::TurnGuard {
-            turn: &t,
+            turn: t,
             input: &input,
             history,
             saved: false,
@@ -644,7 +681,7 @@ impl Backend {
             && input.starts_with("/agent ")
         {
             let report =
-                agents::delegate(&t, "spawn_subagent", &json!({"name":name,"task":task})).await?;
+                agents::delegate(t, "spawn_subagent", &json!({"name":name,"task":task})).await?;
             guard.history.push(Message::user(input.clone()));
             guard.history.push(Message::assistant(report.clone()));
             t.emit(Event::Text(report.clone()));
@@ -672,7 +709,7 @@ impl Backend {
         session.history = std::mem::take(&mut guard.history);
         session.context_tokens = *self.shared.context_tokens.lock().unwrap();
         session.transcript.push(("Ultron".into(), reply.clone()));
-        session.model = self.model.clone();
+        session.model = t.active_model();
         self.store.save(&session)?;
         guard.saved = true;
         Ok(reply)

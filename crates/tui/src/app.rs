@@ -173,7 +173,6 @@ pub struct App {
     pub loop_goal: Option<String>,
     pub pending: VecDeque<String>,
     pub running_model: Option<String>,
-    deferred: Vec<String>,
     accepting: bool,
     account_task: bool,
     pub elapsed: Instant,
@@ -264,7 +263,6 @@ fn build_app(b: Backend, no_motion: bool) -> Result<App> {
         loop_goal: None,
         pending: Default::default(),
         running_model: None,
-        deferred: vec![],
         accepting: false,
         account_task: false,
         elapsed: Instant::now(),
@@ -860,6 +858,12 @@ impl App {
             }
             Event::Context(usage) => self.context = usage,
             Event::ModelUsage(row) => self.usage.record(row),
+            Event::ModelChanged(name) => {
+                if name == self.b.model {
+                    self.toast = Some((Instant::now(), format!("Using {name}")));
+                }
+                self.running_model = Some(name);
+            }
             Event::Usage(i, o) => {
                 self.tokens += i + o;
                 self.input_tokens += i;
@@ -930,8 +934,7 @@ impl App {
                 self.accepting = false;
                 let account_task = std::mem::take(&mut self.account_task);
                 self.running_model = None;
-                let mut pending = self.b.take_pending();
-                pending.append(&mut self.deferred);
+                let pending = self.b.take_pending();
                 self.pending.clear();
                 let _ = self.refresh_context();
                 self.streaming = false;
@@ -1018,7 +1021,7 @@ impl App {
         if self.b.model != old && self.task.is_some() {
             self.running_model.get_or_insert(old);
             let message = if self.switching() {
-                format!("Next turn · {}", self.b.model)
+                format!("Next request · {}", self.b.model)
             } else {
                 format!("Staying on {}", self.b.model)
             };
@@ -1051,9 +1054,8 @@ impl App {
             && self.choices.is_empty()
     }
     fn edit_queued(&mut self) {
-        // Messages deferred by a model switch always follow the active
-        // model's queue. The visible queue can lag behind a FollowUp event.
-        if let Some(text) = self.deferred.pop().or_else(|| self.b.pop_followup()) {
+        // The visible queue can lag behind a FollowUp event.
+        if let Some(text) = self.b.pop_followup() {
             self.pending.pop_back();
             self.hist = self
                 .history
@@ -1694,6 +1696,7 @@ impl App {
             task.abort();
             self.retiring = Some(task);
         }
+        let unclaimed = self.b.take_pending();
         let background = self.b.interrupt();
         if !running && !background {
             self.set(String::new());
@@ -1723,9 +1726,8 @@ impl App {
         if self.composer.preview() {
             self.composer = Composer::Write;
         }
-        if !self.deferred.is_empty() {
-            let queued = std::mem::take(&mut self.deferred).join("\n\n");
-            self.insert(&queued);
+        if self.input.is_empty() && !unclaimed.is_empty() {
+            self.set(unclaimed.join("\n\n"));
         }
         self.note("Interrupted".into());
     }
@@ -2140,13 +2142,7 @@ impl App {
                     if self.accepting && !text.starts_with(['/', '$']) && self.png.is_none() {
                         self.record_input(&text)?;
                         self.pending.push_back(text.clone());
-                        // Follow-ups submitted after switching must not enter
-                        // a tool round on the old provider.
-                        if self.switching() || !self.deferred.is_empty() {
-                            self.deferred.push(text);
-                        } else {
-                            self.b.queue_followup(text);
-                        }
+                        self.b.queue_followup(text);
                         self.set(String::new());
                         self.composer = Composer::Compact;
                         return Ok(());
@@ -2621,7 +2617,7 @@ mod tests {
         press(&mut a, K::Down);
         for k in [K::Char('a'), K::Char('r'), K::Char('d'), K::Char('y')] {
             press(&mut a, k);
-            assert!(screen(&mut a, 64, 18).contains("switch next turn"));
+            assert!(screen(&mut a, 64, 18).contains("switch next request"));
         }
         assert_eq!(a.b.model, "ollama:fixture");
         press(&mut a, K::Char('e'));
@@ -2726,7 +2722,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn switching_defers_new_input_and_preserves_the_current_turn() {
+    async fn switching_routes_the_next_batch_and_preserves_the_current_turn() {
         let (_dir, mut a) = fixture();
         a.command("/model ollama:alpha".into()).unwrap();
         a.b.settings
@@ -2749,16 +2745,21 @@ mod tests {
         assert_eq!(a.task.as_ref().unwrap().id(), id);
         assert!(screen(&mut a, 90, 25).contains("→ second"));
         press(&mut a, K::Enter);
-        assert!(active.take_pending().is_empty());
-        assert_eq!(a.deferred, ["unsent"]);
+        assert_eq!(a.pending, ["unsent"]);
         press(&mut a, K::Up);
         assert_eq!(a.input, "unsent");
-        assert!(a.deferred.is_empty() && a.pending.is_empty());
+        assert!(active.take_pending().is_empty() && a.pending.is_empty());
         press(&mut a, K::Enter);
-        assert_eq!(a.deferred, ["unsent"]);
+        assert_eq!(active.take_pending(), ["unsent"]);
+        a.event(Event::FollowUp("unsent".into()));
+        a.event(Event::ModelChanged("second".into()));
+        assert!(!a.switching() && a.pending.is_empty());
+        assert!(!screen(&mut a, 90, 25).contains("→ second"));
         a.set("/model ollama:alpha".into());
         press(&mut a, K::Enter);
-        assert!(!a.switching());
+        assert!(a.switching());
+        a.insert("unsent");
+        press(&mut a, K::Enter);
         a.interrupt();
         assert_eq!(a.input, "unsent");
     }

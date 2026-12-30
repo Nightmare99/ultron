@@ -356,7 +356,7 @@ async fn copilot_signature_retry_removes_only_assistant_reasoning_once() {
 #[tokio::test]
 async fn continue_after_copilot_400_keeps_luna_summary_and_completed_exchange() {
     let (_dir, app, chat, worker) = copilot_fixture().await;
-    let (tx, _rx) = channel();
+    let (tx, mut rx) = channel();
     let server = async {
         respond(&chat, signed_call("early"), 200).await;
         respond_with_usage(
@@ -372,6 +372,9 @@ async fn continue_after_copilot_400_keeps_luna_summary_and_completed_exchange() 
     };
     let (reply, rejected) = tokio::join!(app.turn("Review".into(), None, tx.clone()), server);
     assert!(reply.unwrap_err().to_string().contains("400"));
+    assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(
+        |e| matches!(e, Event::Notice(s) if s.contains("Progress saved") && s.contains("continue"))
+    ));
     let mut reopened = Backend::open(app.store.clone()).unwrap();
     reopened.reset(Some(app.session.clone())).unwrap();
     let (answer, next) = tokio::join!(
@@ -400,4 +403,111 @@ async fn continue_after_copilot_400_keeps_luna_summary_and_completed_exchange() 
         1
     );
     assert!(!next.to_string().contains("private-"));
+}
+
+#[tokio::test]
+async fn switch_between_copilot_and_responses_within_one_tool_loop() {
+    let (_dir, mut ui, chat, worker) = copilot_fixture().await;
+    let sonnet = ui.model.clone();
+    let agent = ui.clone();
+    let (tx, mut rx) = channel();
+    let server = async {
+        // This reading would trigger compaction on the smaller model if reused.
+        let (first, _) = respond_with_usage(
+            &chat,
+            signed_call("one"),
+            200,
+            json!({"prompt_tokens":120000,"completion_tokens":100}),
+        )
+        .await;
+        assert_eq!(first["model"], "claude-sonnet-5.6");
+        ui.select_model("luna").unwrap();
+        ui.queue_followup("check the queue".into());
+        let (second,_) = respond_events(&worker,&[
+            json!({"type":"response.output_item.done","output_index":0,
+                "item":{"type":"reasoning","encrypted_content":"ciphertext"}}),
+            json!({"type":"response.output_item.done","output_index":1,
+                "item":{"type":"function_call","name":"todo_read","arguments":"{}","call_id":"two"}}),
+            json!({"type":"response.completed","response":{"usage":{"input_tokens":900,"output_tokens":80}}}),
+        ]).await;
+        assert_eq!(second["model"], "gpt-6-luna");
+        assert!(!second["tools"].is_null());
+        assert!(second["reasoning_effort"].is_null());
+        assert_eq!(second["input"][1]["call_id"], "one");
+        assert_eq!(second["input"][2]["type"], "function_call_output");
+        assert_eq!(second["input"][2]["call_id"], "one");
+        assert!(second["input"][3].to_string().contains("check the queue"));
+        assert!(!second.to_string().contains("private-one"));
+        ui.select_model(&sonnet).unwrap();
+        let third = respond(&chat, signed_call("three"), 200).await;
+        assert_eq!(third["model"], "claude-sonnet-5.6");
+        assert_eq!(third["reasoning_effort"], "high");
+        assert_eq!(third["messages"][6]["tool_call_id"], "two");
+        let raw = third.to_string();
+        assert!(!raw.contains("private-one") && !raw.contains("ciphertext"));
+        assert_eq!(raw.matches("check the queue").count(), 1);
+        ui.select_model("luna").unwrap();
+        let last = luna_reply(&worker, "Done").await;
+        assert!(!last.to_string().contains("ciphertext"));
+        assert!(
+            last["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["type"] == "function_call_output" && m["call_id"] == "three")
+        );
+    };
+    let (result, ()) = tokio::join!(agent.turn("start".into(), None, tx), server);
+    assert_eq!(result.unwrap(), "Done");
+    let saved = ui.store.session(&ui.session).unwrap();
+    assert_eq!(saved.model, "luna");
+    assert_eq!(saved.context_tokens, Some(320));
+    assert_eq!(saved.transcript.len(), 3);
+    let mut changes = vec![];
+    let mut tools = 0;
+    while let Ok(e) = rx.try_recv() {
+        match e {
+            Event::ModelChanged(name) => changes.push(name),
+            Event::Tool(..) => tools += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(changes, ["luna", sonnet.as_str(), "luna"]);
+    assert_eq!(tools, 3);
+    assert!(ui.logs().unwrap().lines().any(|line| line.contains("turn.complete") && line.contains("model=chatgpt:gpt-6-luna")));
+    let usage = ui.usage().unwrap();
+    assert_eq!(usage.rows.len(), 2);
+    assert!(
+        usage
+            .rows
+            .iter()
+            .all(|r| r.requests == 2 && r.kind == UsageKind::Chat)
+    );
+}
+
+#[tokio::test]
+async fn switch_during_summary_keeps_the_summary_and_uses_the_new_main_model() {
+    let (_dir, mut ui, chat, worker) = copilot_fixture().await;
+    let agent = ui.clone();
+    let (tx, _rx) = channel();
+    let server = async {
+        respond_with_usage(
+            &chat,
+            signed_call("recent"),
+            200,
+            json!({"prompt_tokens":155000}),
+        )
+        .await;
+        let summary = luna_reply(&worker, "Continue the job.").await;
+        assert!(summary["tools"].is_null());
+        ui.select_model("luna").unwrap();
+        let next = luna_reply(&worker, "Done").await;
+        assert!(next["tools"].is_array());
+        assert!(next["input"][0].to_string().contains("Continue the job."));
+        assert_eq!(next["input"][2]["call_id"], "recent");
+    };
+    let (result, ()) = tokio::join!(agent.turn("Review".into(), None, tx), server);
+    assert_eq!(result.unwrap(), "Done");
+    assert_eq!(ui.store.session(&ui.session).unwrap().model, "luna");
+    assert_eq!(ui.usage().unwrap().total().requests, 3);
 }

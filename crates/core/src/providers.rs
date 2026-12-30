@@ -88,6 +88,38 @@ impl Model {
             turn,
         })
     }
+    // Rig holds the same CompletionModel for the entire tool loop. Resolve
+    // the live choice per inference, sharing only the turn and checkpoint.
+    fn for_request(&self) -> Result<std::borrow::Cow<'_, Self>> {
+        use std::borrow::Cow;
+        if self.turn.progress.is_some() {
+            return Ok(Cow::Borrowed(self));
+        }
+        let name = self.turn.app.next_model();
+        let previous = self.turn.active_model();
+        let model = if name == self.turn.app.model {
+            Cow::Borrowed(self)
+        } else {
+            let mut turn = self.turn.clone();
+            turn.app.model = name.clone();
+            let mut model = Self::new(turn)?;
+            model.replay = self.replay.clone();
+            Cow::Owned(model)
+        };
+        if previous != name {
+            // Only the plain Rig exchange is portable. The next provider
+            // measures context and accounts for usage with its own options.
+            self.clear_replay("model_change");
+            self.turn.app.shared.context_tokens.lock().unwrap().take();
+            self.turn.recording.lock().unwrap().model = Some(name.clone());
+            model.turn.log(
+                "INFO",
+                &format!("model.applied previous={}", logging::identifier(&previous)),
+            );
+            model.turn.emit(Event::ModelChanged(name));
+        }
+        Ok(model)
+    }
     async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse<()>> {
         let images = std::mem::take(&mut *self.turn.images.lock().unwrap());
         // Take one batch for this inference, including any HTTP retries.
@@ -117,12 +149,25 @@ impl Model {
                     }),
             );
         }
+        // Drain the queue before taking the selection snapshot. A message
+        // submitted after a switch cannot go to the previous model.
+        let mut model = self.for_request()?;
         let mut r = request.clone();
-        self.prepare_request(&mut r, &images, &followups, false)
+        model
+            .prepare_request(&mut r, &images, &followups, false)
             .await?;
-        let result = match self.send(r, false).await {
+        // Summarizing can take minutes. If the user switched meanwhile,
+        // reuse the new checkpoint and size it for the destination once.
+        if model.turn.progress.is_none() && self.turn.app.next_model() != model.turn.app.model {
+            model = self.for_request()?;
+            r = request.clone();
+            model
+                .prepare_request(&mut r, &images, &followups, false)
+                .await?;
+        }
+        let result = match model.send(r, false).await {
             Err(e) if e.is::<retry::LongRequest>() || compaction::overflow(&e.to_string()) => {
-                self.turn.log(
+                model.turn.log(
                     "WARNING",
                     if e.is::<retry::LongRequest>() {
                         "context.retry reason=opaque_400"
@@ -130,18 +175,19 @@ impl Model {
                         "context.retry reason=context_limit"
                     },
                 );
-                if self.turn.progress.is_none() {
+                if model.turn.progress.is_none() {
                     let notice = if e.is::<retry::LongRequest>() {
                         "Copilot rejected a long request (400). Retrying with less history…"
                     } else {
                         "Context limit reached. Retrying with a smaller request…"
                     };
-                    self.turn.emit(Event::Notice(notice.into()));
+                    model.turn.emit(Event::Notice(notice.into()));
                 }
                 let mut retry = request;
-                self.prepare_request(&mut retry, &images, &followups, true)
+                model
+                    .prepare_request(&mut retry, &images, &followups, true)
                     .await?;
-                self.send(retry, false).await
+                model.send(retry, false).await
             }
             result => result,
         };

@@ -262,6 +262,7 @@ async fn main() -> Result<()> {
                 }
             }
             Event::ModelUsage(row) => usage.record(row),
+            Event::ModelChanged(name) => eprintln!("Using {name}"),
             Event::CacheUsage { read, written } => {
                 eprintln!("    Cache · {read} read · {written} written")
             }

@@ -283,6 +283,35 @@ async fn continue_after_rejection_restores_full_results_and_each_followup_once()
 }
 
 #[tokio::test]
+async fn failed_recovery_warns_without_claiming_progress_was_saved() {
+    let (_dir, app, server) = setup().await;
+    let (tx, mut rx) = channel();
+    let mock = async {
+        respond(&server, call("first", "todo_read", json!({})), 200).await;
+        // Make the session destination unwritable even when testing as root.
+        std::fs::create_dir(
+            app.store
+                .home
+                .join("sessions")
+                .join(format!("{}.json", app.session)),
+        )
+        .unwrap();
+        respond(&server, json!({"error":{"message":"bad request"}}), 400).await
+    };
+    let (result, _) = tokio::join!(app.turn("start".into(), None, tx), mock);
+    assert!(result.unwrap_err().to_string().contains("400"));
+    let notices = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::Notice(text) => Some(text),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(notices.iter().any(|s| s.contains("Could not save")));
+    assert!(!notices.iter().any(|s| s.contains("Progress saved")));
+    assert!(app.logs().unwrap().contains("turn.recovery_failed"));
+}
+
+#[tokio::test]
 async fn broken_stream_saves_only_visible_partial_prose() {
     let (_dir, app, server) = setup().await;
     let (tx, _rx) = channel();

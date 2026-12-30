@@ -59,6 +59,8 @@ fn recovery_message(body: &str) -> bool {
 /// credentials from login notices or ephemeral reasoning into the display log.
 #[derive(Default)]
 pub(super) struct Recording {
+    // The last model to start an inference, independent of a pending selection.
+    pub model: Option<String>,
     pub followups: Vec<String>,
     // Consumed follow-ups already present in the model checkpoint.
     pub committed: usize,
@@ -413,13 +415,34 @@ impl Drop for TurnGuard<'_> {
         if let Ok(mut jobs) = b.shared.jobs.lock() {
             jobs.retain(|_, j| j.lock().unwrap().owner != t.id);
         }
-        let Ok(mut session) = b.store.load_or_new(&b.session) else {
-            return;
+        let notice = match self.recover() {
+            Ok(progress) => {
+                t.active().log("WARNING", "turn.recovery_saved");
+                // First-request validation errors may leave only the user's
+                // prompt. Don't claim that the agent has done any work.
+                if !progress {
+                    return;
+                }
+                "Progress saved. Send `continue` to resume."
+            }
+            Err(_) => {
+                t.active().log("ERROR", "turn.recovery_failed");
+                "Could not save this turn. Check the workspace before continuing."
+            }
         };
+        let _ = t.tx.send(Event::Notice(notice.into()));
+    }
+}
+impl TurnGuard<'_> {
+    fn recover(&mut self) -> Result<bool> {
+        let t = self.turn;
+        let b = &t.app;
+        let mut session = b.store.load_or_new(&b.session)?;
         // Rig appends the prompt and each completed tool batch to our vector.
         // Apply the latest compacted prefix and previously delivered follow-ups
         // exactly as on success. System guidance and preview images are wire-only.
         let mut history = std::mem::take(&mut self.history);
+        let mut progress = history.len() > session.history.len() + 1;
         if history.len() > session.history.len() {
             t.checkpoint.lock().unwrap().apply(&mut history);
             // Rig appends one assistant message before executing a batch and
@@ -441,6 +464,9 @@ impl Drop for TurnGuard<'_> {
             }
         }
         if let Ok(mut recording) = t.recording.lock() {
+            progress |= !recording.entries.is_empty()
+                || !recording.text.is_empty()
+                || !recording.followups.is_empty();
             session.history.extend(
                 recording.followups[recording.committed..]
                     .iter()
@@ -464,12 +490,9 @@ impl Drop for TurnGuard<'_> {
         session
             .transcript
             .push(("Ultron".into(), RECOVERY_HEADER.into()));
-        session.model = b.model.clone();
-        if b.store.save(&session).is_err() {
-            t.log("ERROR", "turn.recovery_failed");
-        } else {
-            t.log("WARNING", "turn.recovery_saved");
-        }
+        session.model = t.active_model();
+        b.store.save(&session)?;
+        Ok(progress)
     }
 }
 

@@ -19,7 +19,8 @@ impl ToolDyn for Tool {
     }
     fn call(&self, args: String) -> WasmBoxedFuture<'_, Result<String, ToolError>> {
         Box::pin(async move {
-            let t = &self.turn;
+            let active = self.turn.active();
+            let t = active.as_ref();
             let a: V = serde_json::from_str(&args).map_err(ToolError::JsonError)?;
             let remember = self.def.name == "remember";
             let scope = if a["scope"] == "global" {

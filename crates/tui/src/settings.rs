@@ -871,8 +871,8 @@ impl Editor {
                 shortcuts(
                     w - 2,
                     &[
-                        "Enter  Switch next turn    e  Inspect    /  Filter    Esc  Back",
-                        "Enter switch next turn   e inspect   Esc back",
+                        "Enter  Switch next request    e  Inspect    /  Filter    Esc  Back",
+                        "Enter switch next request   e inspect   Esc back",
                         "Enter next model   Esc back",
                         "↵ next   Esc",
                     ],
