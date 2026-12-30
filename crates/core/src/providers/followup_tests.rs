@@ -230,3 +230,115 @@ async fn display_activity_survives_a_fork_at_the_original_message_boundaries() {
         );
     }
 }
+
+#[tokio::test]
+async fn continue_after_rejection_restores_full_results_and_each_followup_once() {
+    let (dir, app, server) = setup().await;
+    fs::write(
+        dir.path().join("source.txt"),
+        format!("{}\ndetail past the preview", "x".repeat(8100)),
+    )
+    .unwrap();
+    let (tx, _rx) = channel();
+    let mock = async {
+        let mut inspect = call("read", "read_file", json!({"file_path":"source.txt"}));
+        inspect["content"] = json!("Inspecting source.");
+        respond(&server, inspect, 200).await;
+        app.queue_followup("first request".into());
+        respond(&server, call("plan", "todo_read", json!({})), 200).await;
+        app.queue_followup("second request".into());
+        respond(&server, json!({"error":{"message":"bad request"}}), 400).await
+    };
+    let (result, rejected) = tokio::join!(app.turn("start".into(), None, tx.clone()), mock);
+    assert!(result.unwrap_err().to_string().contains("400"));
+    let (result, continued) = tokio::join!(
+        app.turn("continue".into(), None, tx),
+        respond(&server, json!({"content":"ok"}), 200)
+    );
+    assert_eq!(result.unwrap(), "ok");
+    let messages = &continued["messages"].as_array().unwrap()[1..];
+    assert_eq!(
+        sequence(&continued),
+        [
+            "start",
+            "result read",
+            "first request",
+            "result plan",
+            "second request",
+            "continue"
+        ]
+    );
+    assert_eq!(
+        &messages[..messages.len() - 2],
+        &rejected["messages"].as_array().unwrap()[1..]
+    );
+    assert_eq!(messages[1]["content"], "Inspecting source.");
+    assert!(
+        messages[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("detail past the preview")
+    );
+    assert!(!continued.to_string().contains("Started read_file"));
+}
+
+#[tokio::test]
+async fn broken_stream_saves_only_visible_partial_prose() {
+    let (_dir, app, server) = setup().await;
+    let (tx, _rx) = channel();
+    let frames = [
+        json!({"choices":[{"delta":{"reasoning_text":"hidden fragment","content":"Visible fragment"}}]}),
+    ];
+    let (reply, _) = tokio::join!(
+        app.turn("start".into(), None, tx.clone()),
+        respond_events(&server, &frames)
+    );
+    assert!(reply.is_err());
+    let saved = app.store.session(&app.session).unwrap();
+    assert!(!json!(&saved).to_string().contains("hidden fragment"));
+    assert!(
+        saved
+            .into_activity()
+            .any(|e| matches!(e,Activity::Message(_,t) if t=="Visible fragment"))
+    );
+    let (reply, next) = tokio::join!(
+        app.turn("continue".into(), None, tx),
+        respond(&server, json!({"content":"Done"}), 200)
+    );
+    assert_eq!(reply.unwrap(), "Done");
+    assert_eq!(next.to_string().matches("Visible fragment").count(), 1);
+}
+
+#[tokio::test]
+async fn interrupt_during_a_tool_keeps_prior_results_without_dangling_tool_calls() {
+    let (_dir, app, server) = setup().await;
+    let (tx, mut rx) = channel();
+    let mock = async {
+        respond(&server, call("kept", "todo_read", json!({})), 200).await;
+        respond(
+            &server,
+            call("unfinished", "ask_user", json!({"question":"Proceed?"})),
+            200,
+        )
+        .await;
+        while let Some(e) = rx.recv().await {
+            if let Event::Question { reply, .. } = e {
+                app.interrupt();
+                drop(reply);
+                return;
+            }
+        }
+        panic!("Expected a question");
+    };
+    let (result, ()) = tokio::join!(app.turn("start".into(), None, tx.clone()), mock);
+    assert!(result.is_err());
+    let saved = app.store.session(&app.session).unwrap();
+    let history = json!(saved.history).to_string();
+    assert!(history.contains("kept") && !history.contains("unfinished"));
+    let (result, next) = tokio::join!(
+        app.turn("continue".into(), None, tx),
+        respond(&server, json!({"content":"Done"}), 200)
+    );
+    assert_eq!(result.unwrap(), "Done");
+    assert_eq!(sequence(&next), ["start", "result kept", "continue"]);
+}

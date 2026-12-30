@@ -142,6 +142,7 @@ struct Turn {
     id: String,
     progress: Option<Arc<Mutex<agents::Progress>>>,
     recording: Arc<Mutex<sessions::Recording>>,
+    checkpoint: Arc<Mutex<compaction::Checkpoint>>,
     evidence: Arc<Mutex<Vec<String>>>,
     images: Arc<Mutex<Vec<String>>>,
     guidance: Arc<Mutex<guidance::Guidance>>,
@@ -332,7 +333,6 @@ impl Turn {
             if let Some(names) = allow {
                 tools.retain(|tool| names.contains(&tool.name()));
             }
-            let checkpoint = model.checkpoint.clone();
             let agent = rig::agent::AgentBuilder::new(model)
                 .preamble(&instructions)
                 .tools(tools)
@@ -349,7 +349,7 @@ impl Turn {
                     }
                     other => other.into(),
                 })?;
-            checkpoint.lock().unwrap().apply(history);
+            self.checkpoint.lock().unwrap().apply(history);
             Ok(answer)
         })
     }
@@ -584,6 +584,7 @@ impl Backend {
             id: turn_id,
             progress: None,
             recording: Default::default(),
+            checkpoint: Default::default(),
             evidence: Default::default(),
             images: Default::default(),
             guidance: Default::default(),
@@ -636,6 +637,7 @@ impl Backend {
         let mut guard = sessions::TurnGuard {
             turn: &t,
             input: &input,
+            history,
             saved: false,
         };
         let reply = if let Some((name, _, task)) = &selected
@@ -643,8 +645,8 @@ impl Backend {
         {
             let report =
                 agents::delegate(&t, "spawn_subagent", &json!({"name":name,"task":task})).await?;
-            history.push(Message::user(input.clone()));
-            history.push(Message::assistant(report.clone()));
+            guard.history.push(Message::user(input.clone()));
+            guard.history.push(Message::assistant(report.clone()));
             t.emit(Event::Text(report.clone()));
             report
         } else {
@@ -661,13 +663,13 @@ impl Backend {
             } else {
                 Message::user(input.clone())
             };
-            t.run(&mut history, msg, instructions, None).await?
+            t.run(&mut guard.history, msg, instructions, None).await?
         };
         t.recording
             .lock()
             .unwrap()
             .save(&mut session, input.clone());
-        session.history = history;
+        session.history = std::mem::take(&mut guard.history);
         session.context_tokens = *self.shared.context_tokens.lock().unwrap();
         session.transcript.push(("Ultron".into(), reply.clone()));
         session.model = self.model.clone();

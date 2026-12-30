@@ -379,7 +379,7 @@ impl Model {
                     // long conversation spend its one retry on a smaller
                     // checkpoint and previews, never the identical payload.
                     if !summary && limit == 1 {
-                        let checkpoint = self.checkpoint.lock().unwrap();
+                        let checkpoint = self.turn.checkpoint.lock().unwrap();
                         if checkpoint.reduced {
                             limit = 0;
                         } else if checkpoint.reducible {
@@ -417,7 +417,7 @@ impl Model {
                         if code == 400
                             && self.provider == "copilot"
                             && !summary
-                            && self.checkpoint.lock().unwrap().reduced
+                            && self.turn.checkpoint.lock().unwrap().reduced
                         {
                             detail.push_str(" · smaller request also rejected");
                         }
@@ -520,6 +520,7 @@ mod tests {
             id: id(),
             progress: None,
             recording: Default::default(),
+            checkpoint: Default::default(),
             evidence: Default::default(),
             images: Default::default(),
             guidance: Default::default(),
@@ -600,7 +601,7 @@ mod tests {
             .unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         for second in [false, true] {
-            model.checkpoint.lock().unwrap().reduced = second;
+            model.turn.checkpoint.lock().unwrap().reduced = second;
             let req = reqwest::Client::new()
                 .post(&url)
                 .timeout(Duration::from_secs(2));

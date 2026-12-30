@@ -15,7 +15,6 @@ use std::env::var;
 #[derive(Clone)]
 pub(super) struct Model {
     pub(super) turn: Turn,
-    pub(super) checkpoint: Arc<Mutex<compaction::Checkpoint>>,
     // Signed and encrypted provider state is valid only for this model's
     // live tool round. Keep it out of transcript, disk, and frontend events.
     replay: Arc<Mutex<BTreeMap<String, Replay>>>,
@@ -84,7 +83,6 @@ impl Model {
         ensure!(!name.is_empty(), "Specify provider:model");
         Ok(Self {
             replay: Default::default(),
-            checkpoint: Default::default(),
             provider: provider.into(),
             name: name.into(),
             turn,
@@ -148,7 +146,13 @@ impl Model {
             result => result,
         };
         if result.is_ok() && !followups.is_empty() {
-            self.checkpoint.lock().unwrap().commit_followups(followups);
+            self.turn
+                .checkpoint
+                .lock()
+                .unwrap()
+                .commit_followups(followups);
+            let mut recording = self.turn.recording.lock().unwrap();
+            recording.committed = recording.followups.len();
         }
         result
     }

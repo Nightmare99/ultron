@@ -60,6 +60,8 @@ fn recovery_message(body: &str) -> bool {
 #[derive(Default)]
 pub(super) struct Recording {
     pub followups: Vec<String>,
+    // Consumed follow-ups already present in the model checkpoint.
+    pub committed: usize,
     entries: Vec<(usize, Activity)>,
     text: String,
 }
@@ -392,11 +394,12 @@ impl Store {
     }
 }
 
-/// A cancelled Rig future can leave unpaired tool calls. Preserve the last
-/// complete history plus a plain text interruption record for the next turn.
+/// Own Rig's live history until it has been durably saved. A dropped provider
+/// request must preserve tool results even when no final answer was produced.
 pub(super) struct TurnGuard<'a> {
     pub turn: &'a Turn,
     pub input: &'a str,
+    pub history: Vec<Message>,
     pub saved: bool,
 }
 impl Drop for TurnGuard<'_> {
@@ -413,6 +416,23 @@ impl Drop for TurnGuard<'_> {
         let Ok(mut session) = b.store.load_or_new(&b.session) else {
             return;
         };
+        // Rig appends the prompt and each completed tool batch to our vector.
+        // Apply the latest compacted prefix and previously delivered follow-ups
+        // exactly as on success. System guidance and preview images are wire-only.
+        let mut history = std::mem::take(&mut self.history);
+        if history.len() > session.history.len() {
+            t.checkpoint.lock().unwrap().apply(&mut history);
+            // Rig appends one assistant message before executing a batch and
+            // one user message with ALL the results afterwards. A cancellation
+            // between those writes leaves an invalid, unpaired tool call.
+            if matches!(history.last(),Some(Message::Assistant {content,..}) if content.iter().any(|c| matches!(c, AssistantContent::ToolCall(_))))
+            {
+                history.pop();
+            }
+            session.history = history;
+        } else {
+            session.history.push(Message::user(self.input));
+        }
         let mut interrupted = RECOVERY_HEADER.to_owned();
         if let Ok(notes) = t.evidence.lock() {
             for line in notes.iter().rev().take(32).rev() {
@@ -420,16 +440,27 @@ impl Drop for TurnGuard<'_> {
                 interrupted.push_str(line);
             }
         }
-        session.history.push(Message::user(self.input));
         if let Ok(mut recording) = t.recording.lock() {
-            session
-                .history
-                .extend(recording.followups.iter().cloned().map(Message::user));
+            session.history.extend(
+                recording.followups[recording.committed..]
+                    .iter()
+                    .cloned()
+                    .map(Message::user),
+            );
+            if !recording.text.is_empty() {
+                // Only visible prose from the unfinished answer. Never append
+                // provider thinking, incomplete tool arguments or auth notices.
+                let partial = std::mem::take(&mut recording.text);
+                interrupted = format!("{partial}\n\n{interrupted}");
+                let position = recording.followups.len();
+                recording
+                    .entries
+                    .push((position, Activity::Message("Ultron".into(), partial)));
+            }
             recording.save(&mut session, self.input.to_owned());
         }
-        // The display log already has the structured tool events. Keep the
-        // clipped, unpaired recovery notes exclusively in the model context.
         session.history.push(Message::assistant(interrupted));
+        session.context_tokens = None;
         session
             .transcript
             .push(("Ultron".into(), RECOVERY_HEADER.into()));

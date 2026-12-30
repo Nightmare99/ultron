@@ -399,6 +399,7 @@ pub(super) async fn delegate(t: &Turn, n: &str, a: &V) -> Result<String> {
         child.images = Default::default();
         child.evidence = Default::default();
         child.recording = Default::default();
+        child.checkpoint = Default::default();
         child.guidance = Default::default();
         child.cancel = Default::default();
         child.app.session = id();

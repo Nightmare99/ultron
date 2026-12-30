@@ -738,6 +738,7 @@ mod tests {
                 id: id(),
                 progress: None,
                 recording: Default::default(),
+                checkpoint: Default::default(),
                 evidence: Default::default(),
                 images: Default::default(),
                 guidance: Default::default(),
@@ -1531,6 +1532,7 @@ mod tests {
         let guard = sessions::TurnGuard {
             turn: &t,
             input: "Review the parser",
+            history: vec![],
             saved: false,
         };
         t.emit(Event::Tool("read_file".into(), "parser.rs".into()));

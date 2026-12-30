@@ -474,6 +474,7 @@ impl providers::Model {
         // own endpoint, input budget and effort, and receives text only.
         let override_name = turn.app.settings.compaction_model.trim();
         let mut worker_turn = turn.clone();
+        worker_turn.checkpoint = Default::default();
         let mut unavailable = false;
         if !override_name.is_empty() && override_name != turn.app.model {
             if turn.app.valid_model_choice(override_name) {
@@ -531,7 +532,7 @@ impl providers::Model {
         let guidance = self.turn.guidance.lock().unwrap().render();
         let seen = history.len();
         let (previous_fixed, reset) = {
-            let checkpoint = self.checkpoint.lock().unwrap();
+            let checkpoint = self.turn.checkpoint.lock().unwrap();
             checkpoint.apply(&mut history);
             // Image previews only live for a single inference.
             let reset = if checkpoint.seen == 0 || retry {
@@ -659,7 +660,7 @@ impl providers::Model {
             }
             self.turn.emit(Event::Context(usage));
         }
-        *self.checkpoint.lock().unwrap() = Checkpoint {
+        *self.turn.checkpoint.lock().unwrap() = Checkpoint {
             seen,
             fixed,
             guidance,
@@ -668,6 +669,9 @@ impl providers::Model {
             reducible: history.len() > 1 && after >= 32 * 1024,
             history: history.clone(),
         };
+        // All earlier tool calls and results are now represented in the
+        // checkpoint. Keep fallback notes only for unfinished tool batches.
+        self.turn.evidence.lock().unwrap().clear();
         system.extend(history);
         if !pictures.is_empty() {
             system.push(Message::User {

@@ -352,3 +352,52 @@ async fn copilot_signature_retry_removes_only_assistant_reasoning_once() {
     assert!(log.contains("replay.reset reason=thinking_signature blocks=0 fields=3"));
     assert!(!log.contains("private-tool"));
 }
+
+#[tokio::test]
+async fn continue_after_copilot_400_keeps_luna_summary_and_completed_exchange() {
+    let (_dir, app, chat, worker) = copilot_fixture().await;
+    let (tx, _rx) = channel();
+    let server = async {
+        respond(&chat, signed_call("early"), 200).await;
+        respond_with_usage(
+            &chat,
+            signed_call("recent"),
+            200,
+            json!({"prompt_tokens":151000}),
+        )
+        .await;
+        app.queue_followup("Also verify the results".into());
+        luna_reply(&worker, "Earlier work completed. Finish the review.").await;
+        respond(&chat, json!({"error":{"message":"invalid parameter"}}), 400).await
+    };
+    let (reply, rejected) = tokio::join!(app.turn("Review".into(), None, tx.clone()), server);
+    assert!(reply.unwrap_err().to_string().contains("400"));
+    let mut reopened = Backend::open(app.store.clone()).unwrap();
+    reopened.reset(Some(app.session.clone())).unwrap();
+    let (answer, next) = tokio::join!(
+        reopened.turn("continue".into(), None, tx),
+        respond(&chat, json!({"content":"Done"}), 200)
+    );
+    assert_eq!(answer.unwrap(), "Done");
+    let before = &rejected["messages"].as_array().unwrap()[1..];
+    assert_eq!(
+        &next["messages"].as_array().unwrap()[1..=before.len()],
+        before
+    );
+    assert!(
+        before[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Earlier work completed")
+    );
+    assert_eq!(before[1]["tool_calls"][0]["id"], "recent");
+    assert_eq!(before[2]["tool_call_id"], "recent");
+    assert_eq!(before[3]["content"], "Also verify the results");
+    assert_eq!(next["messages"][5]["role"], "assistant");
+    assert_eq!(next["messages"][6]["content"], "continue");
+    assert_eq!(
+        next.to_string().matches("Also verify the results").count(),
+        1
+    );
+    assert!(!next.to_string().contains("private-"));
+}
