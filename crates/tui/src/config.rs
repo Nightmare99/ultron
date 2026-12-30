@@ -39,7 +39,11 @@ const MENU: &[(Section, &str, &str)] = &[
         "Sign in, refresh or disconnect · F10 account limits",
     ),
     (Appearance, "Appearance", "Colors, logo, title and motion"),
-    (Agent, "Conversation", "Turn limits and context compaction"),
+    (
+        Agent,
+        "Conversation",
+        "Turn limits, compaction and shell timing",
+    ),
     (
         Specialists,
         "Subagents",
@@ -98,6 +102,7 @@ impl Section {
                 "Compact at (%)",
                 "Keep recent turns",
                 "Summary model",
+                "Background after (s)",
             ],
             Specialists => &[
                 "Parallel agents",
@@ -126,6 +131,7 @@ impl Section {
                 "50–99% of the window or history budget",
                 "1–20 turns, subject to available space",
                 "← → choose a model. Summaries send history to its provider.",
+                "Move long shell commands to the background. 0 disables.",
             ][field],
             Specialists => "Limits apply to new subagents.",
             Logging => "Local metadata only   ·   1–100 MB per file   ·   0–10 backups",
@@ -154,6 +160,7 @@ impl Section {
                 s.compact_percent.to_string(),
                 s.keep_recent_turns.to_string(),
                 s.compaction_model.clone(),
+                s.foreground_promote_after_seconds.to_string(),
             ],
             Specialists => {
                 let a = &s.subagents;
@@ -207,6 +214,7 @@ impl Section {
                 s.compact_percent = n(2, 50, 99)?;
                 s.keep_recent_turns = n(3, 1, 20)?;
                 s.compaction_model = v[4].clone();
+                s.foreground_promote_after_seconds = n(5, 0, usize::MAX)? as u64;
             }
             Specialists => {
                 let a = &mut s.subagents;

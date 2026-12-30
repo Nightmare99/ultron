@@ -1,7 +1,13 @@
 //! The session owns the output and metadata, never the process. Keeping an
 //! entry on screen must not keep a cancelled turn or a child process alive.
 use super::*;
-use std::{sync::Weak, time::Instant};
+use std::{
+    sync::{
+        Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 use time::OffsetDateTime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +54,7 @@ pub(crate) struct Record {
     job: Weak<Mutex<Job>>,
     origin: Weak<Shared>,
     command: String,
-    background: bool,
+    background: AtomicBool,
     subagent: Option<String>,
     started_at: OffsetDateTime,
     started: Instant,
@@ -72,7 +78,7 @@ impl Record {
             origin: Arc::downgrade(shared),
             job: Arc::downgrade(&handle),
             command: command.to_owned(),
-            background,
+            background: AtomicBool::new(background),
             subagent: turn.progress.as_ref().map(|_| turn.app.session.clone()),
             started_at: OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc()),
             started: Instant::now(),
@@ -84,6 +90,10 @@ impl Record {
         let key = record.id.clone();
         shared.shell.lock().unwrap().push(record);
         (key, handle)
+    }
+
+    pub(super) fn promote(&self) {
+        self.background.store(true, Ordering::Release);
     }
 
     pub(super) fn finish(&self, status: ShellStatus) {
@@ -107,7 +117,7 @@ impl Record {
         ShellRun {
             id: self.id.clone(),
             command: self.command.clone(),
-            background: self.background,
+            background: self.background.load(Ordering::Acquire),
             subagent: self.subagent.clone(),
             started_at: self.started_at,
             status,
@@ -153,7 +163,7 @@ impl Backend {
             "Command already finished"
         );
         job.terminate(ShellStatus::TerminatedByUser);
-        if record.background
+        if record.background.load(Ordering::Acquire)
             && let Some(origin) = record.origin.upgrade()
         {
             origin.shell_stops.lock().unwrap().push(id.to_owned());

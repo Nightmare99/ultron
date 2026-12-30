@@ -2819,10 +2819,21 @@ mod tests {
         a.b.store.configure(&a.b.settings).unwrap();
         a.editor = Some(Editor::form(&a.b, config::Section::Agent, None));
         press(&mut a, K::Up);
+        assert!(screen(&mut a, 85, 24).contains("0 disables"));
+        a.key(KeyEvent::new(K::Char('u'), M::CONTROL)).unwrap();
+        press(&mut a, K::Char('0'));
+        press(&mut a, K::Up);
         assert!(screen(&mut a, 85, 24).contains("Follow chat model"));
         press(&mut a, K::Left);
         press(&mut a, K::Enter);
         assert_eq!(a.b.store.settings().unwrap().compaction_model, "small");
+        assert_eq!(
+            a.b.store
+                .settings()
+                .unwrap()
+                .foreground_promote_after_seconds,
+            0
+        );
         assert_eq!(a.b.model, "ollama:main");
         a.command("/compact-model default".into()).unwrap();
         assert!(a.b.store.settings().unwrap().compaction_model.is_empty());

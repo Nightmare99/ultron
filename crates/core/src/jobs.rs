@@ -444,50 +444,73 @@ pub async fn execute(turn: &Turn, name: &str, a: &V) -> Result<String> {
                 return Err(e);
             }
         }
-        if background {
-            {
-                let mut jobs = jobs.lock().unwrap();
-                ensure!(!turn.cancel.is_cancelled(), "Interrupted");
-                jobs.insert(key.clone(), handle.clone());
+        let after = turn.app.settings.foreground_promote_after_seconds;
+        if !background {
+            if !pty {
+                handle.lock().unwrap().stdin.take();
             }
-            // Reap and record the end even when nobody is watching the view.
-            let weak = Arc::downgrade(&handle);
-            let timeout = a["timeout"].is_number().then_some(limit);
-            tokio::spawn(async move {
-                loop {
-                    let tick = Duration::from_millis(200);
-                    let wait =
-                        timeout.map_or(tick, |t| t.saturating_sub(start.elapsed()).min(tick));
-                    tokio::time::sleep(wait).await;
-                    let Some(handle) = weak.upgrade() else { break };
+            let soft = Duration::from_secs(after);
+            let promote = after > 0
+                && soft < limit
+                && !pty
+                && a["input"].is_null()
+                && turn.progress.is_none();
+            loop {
+                {
                     let mut job = handle.lock().unwrap();
-                    if !matches!(job.poll(), Ok(false)) || job.stop.is_some() {
-                        break;
+                    if job.poll()? || job.stop == Some(ShellStatus::TerminatedByUser) {
+                        return Ok(job.report());
                     }
-                    if timeout.is_some_and(|max| start.elapsed() >= max) {
+                    if start.elapsed() >= limit {
                         job.terminate(ShellStatus::TimedOut);
+                        bail!("Timeout\n{}", job.report())
+                    }
+                    if promote && start.elapsed() >= soft {
+                        // Transfer the live handle and its existing readers. No
+                        // subprocess restart, second approval or output gap.
+                        if let Some(record) = &job.record {
+                            record.promote();
+                        }
                         break;
                     }
                 }
-            });
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        }
+        {
+            let mut jobs = jobs.lock().unwrap();
+            ensure!(!turn.cancel.is_cancelled(), "Interrupted");
+            jobs.insert(key.clone(), handle.clone());
+        }
+        // Reap and record the end even when nobody is watching the view.
+        let weak = Arc::downgrade(&handle);
+        let timeout = (background && a["timeout"].is_number()).then_some(limit);
+        tokio::spawn(async move {
+            loop {
+                let tick = Duration::from_millis(200);
+                let wait = timeout.map_or(tick, |t| t.saturating_sub(start.elapsed()).min(tick));
+                tokio::time::sleep(wait).await;
+                let Some(handle) = weak.upgrade() else { break };
+                let mut job = handle.lock().unwrap();
+                if !matches!(job.poll(), Ok(false)) || job.stop.is_some() {
+                    break;
+                }
+                if timeout.is_some_and(|max| start.elapsed() >= max) {
+                    job.terminate(ShellStatus::TimedOut);
+                    break;
+                }
+            }
+        });
+        if background {
             return Ok(format!("job_id: {key}"));
         }
-        if !pty {
-            handle.lock().unwrap().stdin.take();
-        }
-        loop {
-            {
-                let mut job = handle.lock().unwrap();
-                if job.poll()? || job.stop == Some(ShellStatus::TerminatedByUser) {
-                    return Ok(job.report());
-                }
-                if start.elapsed() >= limit {
-                    job.terminate(ShellStatus::TimedOut);
-                    bail!("Timeout\n{}", job.report())
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
+        turn.log(
+            "INFO",
+            &format!("shell.promoted job={key} after_seconds={after}"),
+        );
+        return Ok(format!(
+            "Promoted to background after {after}s\njob_id: {key}\nUse bash_status, bash_output or bash_wait to follow this job, or bash_kill to stop it. The foreground timeout no longer applies."
+        ));
     }
     let key = a["job_id"].as_str().context("Missing job_id")?;
     let lookup = || {

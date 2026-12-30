@@ -49,7 +49,7 @@ For a successful text `read_file`, `Event::Result` starts with the number of num
 
 For `execute_shell`, `Event::Tool` carries the complete command. `Event::Result` carries the exit status and captured tail (up to 64 KiB) or the failure message. The agent's context budget is independent of the activity view.
 
-Use `Backend::shell_runs()` to list launched commands newest first, including background jobs and subagents. Keep the selected ID stable across refreshes. `shell_output(id, ShellPage::Tail)` returns the latest page of combined stdout and stderr. Page backward with `ShellPage::Before(page.start)` or forward with `ShellPage::From(page.next)`. These are byte offsets. Treat command output as untrusted terminal text.
+Use `Backend::shell_runs()` to list launched commands newest first, including background jobs and subagents. Keep the selected ID stable across refreshes. When a command crosses `Settings::foreground_promote_after_seconds` (default 30, zero disables), its existing `ShellRun` changes to background and the tool result gives its job ID. `shell_output(id, ShellPage::Tail)` returns the latest page of combined stdout and stderr. Page backward with `ShellPage::Before(page.start)` or forward with `ShellPage::From(page.next)`. These are byte offsets. Treat command output as untrusted terminal text.
 
 After confirming the selected ID with the user, call `stop_shell(id)` to stop one process group. Foreground tools report the stop in their result. Background jobs expose it through their status and notify the owning agent on its next tool-enabled inference. Session snapshots retain captures without keeping processes alive. History ends when the backend releases the session.
 

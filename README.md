@@ -151,6 +151,10 @@ Open `/logs` or run `ultron logs` for the latest 250 matching events in the last
 
 ## Bash commands
 
+By default, a shell command still running after **30 seconds** moves to the background with the same process, output and job ID. The agent can continue working and check the job with `bash_status`, `bash_output` or `bash_wait`. An earlier or equal timeout takes priority. After promotion the foreground timeout no longer applies. Commands with explicit input, PTYs and specialist commands stay in the foreground.
+
+Set **F8 → Conversation → Background after (s)** to a different delay or use `0` to disable automatic promotion.
+
 **F12** or `/bash` opens a full-screen list of commands run since you opened the conversation. It includes foreground commands, background jobs and specialist runs, newest first. The list shows start times and exit status. The selected command shows its output as it arrives. Commands are grouped by invocation, so a pipeline or script stays together.
 
 - Use **↑/↓** or click a command to select it. Press **Enter** for full-width output. Press **Esc** to return to the list or to chat.

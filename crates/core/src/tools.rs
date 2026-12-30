@@ -100,7 +100,12 @@ impl ToolDyn for Tool {
             let report = result.unwrap_or_else(|e| format!("Error: {e:#}"));
             let out = clip(&report, 48000);
             let failed = out.starts_with("Error:")
-                || prefix.is_some() && !out.lines().next().unwrap_or_default().ends_with("exit 0");
+                || prefix.as_deref().is_some_and(|label| {
+                    !out.starts_with("Promoted to background after ")
+                        && !out
+                            .strip_prefix(label)
+                            .is_some_and(|body| body.starts_with("exit 0\n"))
+                });
             let status = if failed {
                 failure.unwrap_or("failed")
             } else {
@@ -163,7 +168,7 @@ pub(super) const SPECS: &[(&str, &str, &str)] = &[
     ),
     (
         "execute_shell",
-        "Run a shell command. Timeout in seconds",
+        "Run a shell command. Timeout in seconds. Long commands may return a running background job ID. Follow it with bash_status, bash_output or bash_wait instead of restarting it.",
         "command input? pty? timeout?",
     ),
     (
@@ -1155,6 +1160,71 @@ mod tests {
             matches!(rx.try_recv(),Ok(Event::Result(_,s)) if s.starts_with("exit 0\n") && s.ends_with("end-of-report\n"))
         );
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn promotion_keeps_one_process_output_and_id_past_the_foreground_timeout() {
+        let (_dir, mut t) = fixture();
+        t.app.yolo = true;
+        assert_eq!(t.app.settings.foreground_promote_after_seconds, 30);
+        t.app.settings.foreground_promote_after_seconds = 1;
+        let out = dispatch(
+            &t,
+            "execute_shell",
+            json!({"command":"echo before; sleep 2; echo after","timeout":1.5}),
+        )
+        .await
+        .unwrap();
+        let key = out
+            .lines()
+            .nth(1)
+            .unwrap()
+            .strip_prefix("job_id: ")
+            .unwrap();
+        let runs = t.app.shell_runs();
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].background && runs[0].id == key);
+        assert!(
+            dispatch(&t, "bash_status", json!({"job_id":key}))
+                .await
+                .unwrap()
+                .contains("running")
+        );
+        let result = dispatch(&t, "bash_wait", json!({"job_id":key,"timeout":5}))
+            .await
+            .unwrap();
+        assert!(result.contains("exit 0"), "{result}");
+        assert_eq!(
+            t.app.shell_output(key, ShellPage::From(0)).unwrap().text,
+            "before\nafter\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_and_disabled_or_interactive_commands_stay_foreground() {
+        let (_dir, mut t) = fixture();
+        t.app.yolo = true;
+        for (seconds, args) in [
+            (1, json!({"command":"sleep 5","timeout":0.1})),
+            (0, json!({"command":"sleep 5","timeout":0.1})),
+            (
+                1,
+                json!({"command":"sleep 5","input":"hello","timeout":1.1}),
+            ),
+        ] {
+            t.app.settings.foreground_promote_after_seconds = seconds;
+            let err = dispatch(&t, "execute_shell", args).await.unwrap_err();
+            assert!(err.to_string().contains("Timeout"));
+        }
+        assert!(
+            t.app
+                .shell_runs()
+                .iter()
+                .all(|run| !run.background && run.status == ShellStatus::TimedOut)
+        );
+        assert!(t.app.shared.jobs.lock().unwrap().is_empty());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn interrupt_stops_prior_background_jobs_even_while_stdin_is_blocked() {
